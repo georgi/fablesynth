@@ -204,10 +204,11 @@ static void testBass() {
         e.setChain(p.chain.data(), (int)p.chain.size());
         e.play();
         int n = (int)(SR * 6);
+        int stopAt = (int)(SR * 5.2);
         std::vector<float> L((size_t)n), R((size_t)n);
         std::vector<Ev> evs;
-        bool gate = false; bool sounding = false;
-        blocked(n, [](int, int) {},
+        bool gate = false; bool sounding = false; bool stopped = false;
+        blocked(n, [&](int at, int) { if (!stopped && at >= stopAt) { e.stop(); stopped = true; } },
                 [&](int at, int len) { e.render(&L[(size_t)at], &R[(size_t)at], len); },
                 [&](int at, int len) {
                     if (e.vizGate != gate) { evs.push_back({at, at + len, e.vizGate ? 'N' : 'G'}); gate = e.vizGate; }

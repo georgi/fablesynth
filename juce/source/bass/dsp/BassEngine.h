@@ -34,12 +34,20 @@ constexpr double BL_SWING_MAX   = 0.667;
 constexpr double BL_DC_R        = 0.9998;
 // Declick slew on the amp level (s). Rounds the corners of a fast attack or
 // release without audibly softening the transient.
-constexpr double BL_AMP_SLEW    = 0.0003;
+constexpr double BL_AMP_SLEW      = 0.0012;
+// Total cutoff slew in log2(Hz) (s): prevents resonant filter chirps when a
+// fast 1 ms filter envelope + accent jumps the cutoff to 20 kHz in one step.
+constexpr double BL_CUT_LOG2_SLEW = 0.002;
+// Non-legato pitch slew (s) when retriggering over a still-sounding release.
+constexpr double BL_PITCH_SLEW    = 0.0015;
+// Accent charge/discharge slew (s): charges cleanly on accented notes and
+// discharges on release without stepping gain or cutoff.
+constexpr double BL_ACC_SLEW      = 0.006;
 // Accent/velocity gain slew (s): time-based, so a gain change never depends
 // on how the host block splits the render.
 // 4 ms: a retrigger that changes accent or velocity on a sounding voice
-// clicked at 1 ms. A note from silence still starts at its own gain.
-constexpr double BL_GAIN_SLEW   = 0.004;
+// clicked at 1 ms.
+constexpr double BL_GAIN_SLEW     = 0.004;
 // Filter env sweep span (octaves at flt.env = +/-100%) and LFO span (octaves
 // at depth = 100%). Accent multiplies the env peak and shortens its decay.
 constexpr double BL_FENV_OCT    = 5;
@@ -122,7 +130,16 @@ public:
     void setAutomationTrace(AutoPlayer::Trace trace, void* context) { autoPlayer_.setTrace(trace, context); }
     size_t automationCapacity() const { return autoPlayer_.capacity(); }
     BassParamArray& params() { return target_; }
-    void snapParams() { p_ = ps_ = rampTarget_ = target_; rampPos_ = rampLen_ = 0; }
+    void snapParams() {
+        p_ = ps_ = rampTarget_ = target_;
+        rampPos_ = rampLen_ = 0;
+        if (ampStage_ == 0 && !gate_ && ampSm_ < 1e-4) {
+            const double c = std::max(20.0, std::min(sr_ * 0.45, (double)p_[BL_FLT_CUT]));
+            cutSm_ = c;
+            cutPrev_ = c;
+            cutLog2Sm_ = std::log2(c);
+        }
+    }
     const BassParamArray& smoothedParams() const { return p_; }
     // Test hooks: turn the J1 smoother / the J2 switch crossfade off so a test
     // can measure the same render with and without the fix. Always on in the
@@ -356,6 +373,8 @@ private:
     // ---- voice ----
     bool   gate_ = false;
     bool   acc_ = false;
+    double accSm_ = 0.0;           // slewed accent state (BL_ACC_SLEW)
+    bool   sliding_ = false;       // true for legato slide, false for non-legato pitch slew
     double vel_ = BL_PLAIN_VEL;
     double semi_ = 0;              // slid/current semitone offset from BL_ROOT_MIDI
     double semiTarget_ = 0;
@@ -389,7 +408,8 @@ private:
     double svf_[8] = {0};
     double cutSm_ = 0, curCut_ = 0;
     double cutPrev_ = -1;                    // previous chunk's smoothed base cutoff
-    static constexpr int kMaxSub = 8;        // >= ceil(128 / BL_FLT_SUB)
+    double cutLog2Sm_ = -1e9;                // slewed total cutoff in log2(Hz) (BL_CUT_LOG2_SLEW)
+    static constexpr int kMaxSub = 16;       // >= ceil(128 / BL_FLT_SUB)
     double cutSub_[kMaxSub] = {0};           // per-sub-block cutoff incl. envelope
     int nSub_ = 0;
     DriveOs2 osL_, osR_;                     // 2x drive oversampler + ADAA history

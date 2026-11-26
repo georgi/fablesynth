@@ -55,11 +55,16 @@ const LFO_OCT = 2;
 const ACC_GAIN = 0.7;
 // Declick slew on the amp level (s). Rounds the corners of a fast attack or
 // release without audibly softening the transient.
-const AMP_SLEW = 0.0003;
+const AMP_SLEW = 0.0012;
+// Total cutoff slew in log2(Hz) (s): prevents resonant filter chirps when a
+// fast 1 ms filter envelope + accent jumps the cutoff to 20 kHz in one step.
+const CUT_LOG2_SLEW = 0.002;
+// Non-legato pitch slew (s) when retriggering over a still-sounding release.
+const PITCH_SLEW = 0.0015;
 // Accent/velocity gain slew (s): time-based, so a gain change never depends
 // on how the render is split into chunks.
 // 4 ms: a retrigger that changes accent or velocity on a sounding voice
-// clicked at 1 ms. A note from silence still starts at its own gain.
+// clicked at 1 ms.
 const GAIN_SLEW = 0.004;
 const ACC_DEC_SHORTEN = 0.35;
 const KEYTRACK_REF = 60;
@@ -73,14 +78,13 @@ const DC_R = 0.9998;
 // any rate. -ln(1 - 0.35) = 0.4307829160924542, -ln(1 - 0.5) = ln 2.
 const POS_TAU = 16 / (48000 * 0.4307829160924542);
 const CUT_TAU = 128 / (48000 * Math.LN2);
-// Accent ramp: an accent that latches on a running voice (slide into an
-// accented step) fades in over this time instead of stepping the amp gain and
-// the filter-env peak at the chunk boundary. A fresh note-on snaps.
-const ACC_TAU = 0.008;
+// Accent charge/discharge slew (s): charges cleanly on accented notes and
+// discharges on release without stepping gain or cutoff.
+const ACC_TAU = 0.006;
 // Match the native ADAA transition: the drive amount is a linear blend over
 // the full 100 ms control range, rather than a block-size-dependent one-pole.
 // Cutoff coefficient update rate inside a chunk (samples).
-const FLT_SUB = 32;
+const FLT_SUB = 16;
 // Cycles per beat for each lfo.rate index — mirrors LFO_DIV_F in src/params.ts.
 const LFO_DIV_F = [0.25, 0.5, 1, 2 / 3, 1.5, 2, 4 / 3, 3, 4, 6, 8];
 
@@ -749,6 +753,7 @@ class BassProcessor extends AudioWorkletProcessor {
     // ---- voice ----
     this.gate = false;
     this.acc = false;
+    this.sliding = false;
     this.vel = PLAIN_VEL;
     this.semi = 0; // slid/current semitone offset from ROOT_MIDI
     this.semiTarget = 0;
@@ -776,7 +781,8 @@ class BassProcessor extends AudioWorkletProcessor {
     this.svf = new Float64Array(8);
     this.cutSm = 0; this.curCut = 0;
     this.cutPrev = -1; // previous chunk's smoothed base cutoff
-    this.cutSub = new Float64Array(8); // per-sub-block cutoff incl. envelope
+    this.cutLog2Sm = -1e9; // slewed total cutoff in log2(Hz) (CUT_LOG2_SLEW)
+    this.cutSub = new Float64Array(16); // per-sub-block cutoff incl. envelope
     this.nSub = 0;
     this.osL = makeDriveOs(); this.osR = makeDriveOs(); this.adaaMix = 0;
     this.ftype = 1; this.twoPole = true;
@@ -817,6 +823,10 @@ class BassProcessor extends AudioWorkletProcessor {
         for (const k in d.params) {
           const v = d.params[k];
           if (Number.isFinite(v)) this.p[k] = v;
+        }
+        if (this.ampStage === 0 && !this.gate && this.ampSm < 1e-4) {
+          const c = Math.max(20, Math.min(sampleRate * 0.45, this.p['flt.cut'] || 340));
+          this.cutSm = c; this.cutPrev = c; this.cutLog2Sm = Math.log2(c);
         }
         this.fxDirty = true;
         this.fxSnap = true; // a patch load is not a 15 ms glide
@@ -1210,28 +1220,46 @@ class BassProcessor extends AudioWorkletProcessor {
   }
 
   noteOn(semi, acc, vel) {
+    const cold = this.ampStage === 0 && this.ampSm < 1e-4;
     this.gate = true;
     this.acc = !!acc;
     this.vel = Number.isFinite(vel) ? Math.max(0, Math.min(1, vel)) : (acc ? ACCENT_VEL : PLAIN_VEL);
-    this.semi = semi;
     this.semiTarget = semi;
+    this.sliding = false;
     this.fenvT = 0;
-    // A note from silence starts at its own gain. A note over a still-sounding
-    // voice ramps from the old gain — an accent→plain step would otherwise
-    // halve the running waveform in one sample (click).
-    if (this.ampStage === 0) this.gainSm = -1;
+    if (cold) {
+      this.semi = semi;
+      this.accSm = 0;
+      this.gainSm = this.vel * 0.9;
+      const ti = this.p['osc.table'] | 0;
+      const tblSize = this.tables[ti]?.size > 0 ? this.tables[ti].size : 2048;
+      this.phases.fill(0.5 * tblSize);
+      this.subPhase = 0.5;
+      this.subIncPrev = -1;
+      this.havePrev = false;
+      const track = Math.min(1, Math.max(0, this.p['flt.track'] || 0));
+      const noteAbs = ROOT_MIDI + semi + (this.p['osc.tune'] || 0);
+      const keyOct = ((noteAbs - KEYTRACK_REF) / 12) * track;
+      const baseCut = Math.max(20, this.p['flt.cut'] || 340);
+      const minLog2 = Math.log2(20);
+      const maxLog2 = Math.log2(sampleRate * 0.45);
+      this.cutLog2Sm = Math.min(maxLog2, Math.max(minLog2, Math.log2(baseCut) + keyOct));
+      this.cutSm = Math.pow(2, this.cutLog2Sm);
+      this.cutPrev = this.cutSm;
+    }
     this.ampStage = 1;
-    this.accSm = this.acc ? 1 : 0; // a fresh note starts at its accent level
   }
 
   glideTo(semi, acc) {
     this.semiTarget = semi;
+    this.sliding = true;
     if (acc) this.acc = true;
     this.gate = true;
   }
 
   release() {
     this.gate = false;
+    this.acc = false;
     if (this.ampStage !== 0) this.ampStage = 3;
   }
 
@@ -1250,10 +1278,10 @@ class BassProcessor extends AudioWorkletProcessor {
   // it. Leaving phases, the DC blocker or the ramp history behind makes the
   // first block after a panic depend on what played before it.
   kill() {
-    this.gate = false; this.acc = false; this.ampStage = 0; this.ampLevel = 0; this.ampSm = 0;
+    this.gate = false; this.acc = false; this.sliding = false; this.ampStage = 0; this.ampLevel = 0; this.ampSm = 0;
     this.fenvT = 1e9;
     this.svf.fill(0); resetDriveOs(this.osL); resetDriveOs(this.osR); this.adaaMix = 0;
-    this.posSm = -1; this.cutSm = 0; this.cutPrev = -1;
+    this.posSm = -1; this.cutSm = 0; this.cutPrev = -1; this.cutLog2Sm = -1e9;
     this.accSm = 0; this.gainSm = -1;
     this.phases.fill(0);
     this.subPhase = 0; this.subIncPrev = -1;
@@ -1559,15 +1587,16 @@ class BassProcessor extends AudioWorkletProcessor {
   setupFilter(noteAbs, n) {
     const p = this.p;
     const accAmt = Math.min(1, Math.max(0, p['acc.amt']));
-    const accBoost = accAmt * this.accSm;
+    const accTarget = this.acc ? 1 : 0;
 
     // filter AD env — accent raises the peak and shortens the decay
     const att = Math.max(1, p['fenv.att'] * sampleRate);
-    const dec = Math.max(1, p['fenv.dec'] * sampleRate * (1 - ACC_DEC_SHORTEN * accBoost));
+    const accBoost0 = accAmt * this.accSm;
+    const dec0 = Math.max(1, p['fenv.dec'] * sampleRate * (1 - ACC_DEC_SHORTEN * accBoost0));
     let env;
     if (this.fenvT < att) env = this.fenvT / att;
-    else env = Math.exp(-4.5 * (this.fenvT - att) / dec);
-    env *= 1 + accBoost;
+    else env = Math.exp(-4.5 * (this.fenvT - att) / dec0);
+    env *= 1 + accBoost0;
     this.fenvVal = env;
 
     const lfo = (this.playing || this.clip) ? this.lfoValue() * Math.min(1, Math.max(0, p['lfo.depth'])) : 0;
@@ -1575,26 +1604,35 @@ class BassProcessor extends AudioWorkletProcessor {
     const key = ((noteAbs - KEYTRACK_REF) / 12) * track;
     const oct = lfo * LFO_OCT + key;
 
-    // The knob / key / LFO part of the cutoff is smoothed per chunk (zipper
-    // protection). The envelope part is NOT: it is evaluated every FLT_SUB
-    // samples and applied after the smoother, so the accent snap keeps its
-    // attack. The ramp end for sub-block j is the envelope at that sub-block's
-    // end, so the cutoff sweep is not a chunk late.
+    // Base cutoff + LFO + keytrack, then filter envelope, all smoothed in
+    // log2(Hz) with a 2 ms one-pole slew (CUT_LOG2_SLEW) so fast 1 ms filter
+    // attacks with high resonance do not chirp/click.
     let base = p['flt.cut'] * Math.pow(2, oct);
     if (!Number.isFinite(base) || base <= 0) base = 20;
     if (this.cutSm <= 0) this.cutSm = base;
     this.cutSm += (base - this.cutSm) * smoothCoef(n, CUT_TAU * sampleRate);
     const b0 = this.cutPrev > 0 ? this.cutPrev : this.cutSm;
     const envOct = p['flt.env'] * FENV_OCT;
+    const minLog2 = Math.log2(20);
+    const maxLog2 = Math.log2(sampleRate * 0.45);
+    if (this.cutLog2Sm < -1e8) this.cutLog2Sm = Math.min(maxLog2, Math.max(minLog2, Math.log2(Math.max(20, b0))));
     this.nSub = 0;
     for (let at = 0; at < n && this.nSub < this.cutSub.length; at += FLT_SUB) {
-      const e = Math.min(FLT_SUB, n - at) + at;
+      const m = Math.min(FLT_SUB, n - at);
+      const e = at + m;
+      this.accSm += (accTarget - this.accSm) * smoothCoef(m, ACC_TAU * sampleRate);
+      if (Math.abs(this.accSm - accTarget) < 1e-5) this.accSm = accTarget;
+      const accBoost = accAmt * this.accSm;
+      const dec = Math.max(1, p['fenv.dec'] * sampleRate * (1 - ACC_DEC_SHORTEN * accBoost));
       const t = this.fenvT + e;
       let ev = t < att ? t / att : Math.exp(-4.5 * (t - att) / dec);
       ev *= 1 + accBoost;
-      let fc = (b0 + (this.cutSm - b0) * (e / n)) * Math.pow(2, envOct * ev);
-      if (!Number.isFinite(fc)) fc = 20;
-      this.cutSub[this.nSub++] = Math.min(sampleRate * 0.45, Math.max(20, fc));
+      const baseAt = Math.max(20, b0 + (this.cutSm - b0) * (e / n));
+      let targetLog2 = Math.log2(baseAt) + envOct * ev;
+      if (!Number.isFinite(targetLog2)) targetLog2 = minLog2;
+      targetLog2 = Math.min(maxLog2, Math.max(minLog2, targetLog2));
+      this.cutLog2Sm += (targetLog2 - this.cutLog2Sm) * smoothCoef(m, CUT_LOG2_SLEW * sampleRate);
+      this.cutSub[this.nSub++] = Math.pow(2, this.cutLog2Sm);
     }
     this.cutPrev = this.cutSm;
     this.curCut = this.nSub > 0 ? this.cutSub[this.nSub - 1] : this.cutSm;
@@ -1766,8 +1804,8 @@ class BassProcessor extends AudioWorkletProcessor {
     const tmpL = this.tmpL, tmpR = this.tmpR;
     tmpL.fill(0, 0, n); tmpR.fill(0, 0, n);
 
-    // glide: one-pole approach of semiTarget with time-constant slide.time
-    const tau = Math.max(0.005, p['slide.time']) * sampleRate;
+    // glide: legato slide uses slide.time; non-legato retrigger uses PITCH_SLEW (1.5 ms)
+    const tau = (this.sliding ? Math.max(0.005, p['slide.time']) : PITCH_SLEW) * sampleRate;
 
     let mono = true;
     for (let at = 0; at < n; at += 16) {
@@ -1788,14 +1826,6 @@ class BassProcessor extends AudioWorkletProcessor {
       this.renderSub(tmpL, tmpR, at, count, noteRootAbs);
     }
 
-    // Accent: an accent that arrives on a running voice (a slide into an
-    // accented step) ramps in, instead of stepping the amp gain by up to
-    // +3.5 dB and the filter-env peak at the same chunk boundary. A fresh
-    // note-on snaps accSm in noteOn(), so a plain accented step is unchanged.
-    const acc0 = this.accSm;
-    this.accSm += ((this.acc ? 1 : 0) - this.accSm) * smoothCoef(n, ACC_TAU * sampleRate);
-    if (Math.abs(this.accSm - (this.acc ? 1 : 0)) < 1e-4) this.accSm = this.acc ? 1 : 0;
-
     this.setupFilter(ROOT_MIDI + this.semi + p['osc.tune'], n);
     this.runFilter(tmpL, tmpR, this.fL, this.fR, p['flt.drive'], n, mono);
     this.fenvT += n;
@@ -1809,7 +1839,7 @@ class BassProcessor extends AudioWorkletProcessor {
     const gBase = this.vel * 0.9;
     const gAcc = gBase * accAmt * ACC_GAIN;
     const g1 = gBase + gAcc * this.accSm;
-    if (this.gainSm < 0) this.gainSm = gBase + gAcc * acc0;
+    if (this.gainSm < 0) this.gainSm = gBase;
     const gainK = 1 - Math.exp(-1 / (GAIN_SLEW * sampleRate));
     const dcR = this.dcR;
     const slewK = 1 - Math.exp(-1 / (AMP_SLEW * sampleRate));

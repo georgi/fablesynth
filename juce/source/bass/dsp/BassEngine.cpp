@@ -38,7 +38,7 @@ static inline double clampd(double v, double lo, double hi) {
 // BL-1's pos smoothing legacy cadence was 0.35 per 16-sample sub-block; cutoff
 // was 0.5 per 128-sample chunk, both at 48 kHz.
 static const double BL_POS_TAU = 16.0 / (48000.0 * 0.4307829160924542);
-constexpr int BL_FLT_SUB = 32;   // filter envelope / coefficient update interval
+constexpr int BL_FLT_SUB = 16;   // filter envelope / coefficient update interval
 static const double BL_CUT_TAU = 128.0 / (48000.0 * kLn2);
 static inline double smoothCoef(int n, double tauSr) { return 1 - std::exp(-(double)n / tauSr); }
 
@@ -87,6 +87,10 @@ void BassEngine::prepare(double sampleRate) {
     xfLen_ = std::max(8, (int)std::lround(BL_SWITCH_XFADE * sr_));  // Finding J2
     snapParams();                              // Finding J1: no ramp across a re-prepare
     panic();
+    {
+        const double c = clampd(p_[BL_FLT_CUT], 20.0, sr_ * 0.45);
+        cutSm_ = c; cutPrev_ = c; cutLog2Sm_ = std::log2(c);
+    }
     held_.clear();
     held_.reserve(128);            // Finding B6: keyOn never allocates after this
     // Finding B6: the transport state is in samples at the OLD rate (and the
@@ -237,38 +241,63 @@ void BassEngine::applyDiscreteParams() {
 // ---------- voice control (js:126-173) ----------
 
 void BassEngine::noteOn(int semi, bool acc, float vel) {
+    const bool cold = (ampStage_ == 0 && ampSm_ < 1e-4);
     gate_ = true;
     acc_ = acc;
     vel_ = std::isfinite(vel) ? clampd(vel, 0.0, 1.0)
                               : (acc ? BL_ACCENT_VEL : BL_PLAIN_VEL);
-    semi_ = semi;
     semiTarget_ = semi;
+    sliding_ = false;
     fenvT_ = 0;
-    // Finding B2: a note from silence starts at its own gain. A note over a
-    // still-sounding voice ramps from the old gain — an accent→plain step
-    // would otherwise halve the running waveform in one sample (click).
-    if (ampStage_ == 0) gainSm_ = -1;
+    if (cold) {
+        semi_ = semi;
+        // Cold start: accent starts at 0 (charges over BL_ACC_SLEW), gain starts
+        // at plain velocity, oscillators start at a smooth zero crossing (0.5 of
+        // the wavetable avoids the saw/square discontinuity at phase 0), and the
+        // cutoff smoother starts at base cutoff + keytrack before the envelope peak.
+        accSm_ = 0.0;
+        gainSm_ = vel_ * 0.9;
+        const int ti = (int)p_[BL_OSC_TABLE];
+        const double tblSize = (curTables_ && ti >= 0 && ti < (int)curTables_->size() && (*curTables_)[(size_t)ti].size > 0)
+                                   ? (double)(*curTables_)[(size_t)ti].size : 2048.0;
+        std::fill(std::begin(phases_), std::end(phases_), 0.5 * tblSize);
+        subPhase_ = 0.5;
+        subIncPrev_ = -1;
+        havePrev_ = false;
+        const double track = clampd(p_[BL_FLT_TRACK], 0.0, 1.0);
+        const double noteAbs = BL_ROOT_MIDI + semi + p_[BL_OSC_TUNE];
+        const double keyOct = ((noteAbs - BL_KEYTRACK_REF) / 12.0) * track;
+        const double baseCut = std::max(20.0, (double)p_[BL_FLT_CUT]);
+        const double minLog2 = std::log2(20.0);
+        const double maxLog2 = std::log2(sr_ * 0.45);
+        cutLog2Sm_ = clampd(std::log2(baseCut) + keyOct, minLog2, maxLog2);
+        cutSm_ = std::exp2(cutLog2Sm_);
+        cutPrev_ = cutSm_;
+    }
     ampStage_ = 1;
 }
 
 void BassEngine::glideTo(int semi, bool acc) {
     semiTarget_ = semi;
+    sliding_ = true;
     if (acc) acc_ = true;          // an accented slide target keeps the bite
     gate_ = true;
 }
 
 void BassEngine::release() {
     gate_ = false;
+    acc_ = false;                  // discharge accent cleanly on release
     if (ampStage_ != 0) ampStage_ = 3;
 }
 
 void BassEngine::kill() {
-    gate_ = false; ampStage_ = 0; ampLevel_ = 0; ampSm_ = 0;
+    gate_ = false; acc_ = false; accSm_ = 0.0; sliding_ = false;
+    ampStage_ = 0; ampLevel_ = 0; ampSm_ = 0;
     fenvT_ = 1e9;
     std::fill(std::begin(svf_), std::end(svf_), 0.0);
     osL_.reset(); osR_.reset();
     driveMix_ = 0;
-    posSm_ = -1; cutSm_ = 0; cutPrev_ = -1;
+    posSm_ = -1; cutSm_ = 0; cutPrev_ = -1; cutLog2Sm_ = -1e9;
     havePrev_ = false; subIncPrev_ = -1;
     monoPrev_ = false; gainSm_ = -1;
     // Finding J2: a fade in flight must not survive into the next note — its
@@ -769,15 +798,16 @@ double BassEngine::lfoValue(double beats) {
 // ---------- filter (js:377-413) ----------
 void BassEngine::setupFilter(double noteAbs, double beats, int n) {
     const double accAmt = clampd(p_[BL_ACC_AMT], 0.0, 1.0);
-    const double accBoost = acc_ ? accAmt : 0.0;
+    const double accTarget = acc_ ? 1.0 : 0.0;
 
     // filter AD env — accent raises the peak and shortens the decay
     const double att = std::max(1.0, p_[BL_FENV_ATT] * sr_);
-    const double dec = std::max(1.0, p_[BL_FENV_DEC] * sr_ * (1 - BL_ACC_DEC_SHORTEN * accBoost));
+    const double accBoost0 = accAmt * accSm_;
+    const double dec0 = std::max(1.0, p_[BL_FENV_DEC] * sr_ * (1 - BL_ACC_DEC_SHORTEN * accBoost0));
     double env;
     if (fenvT_ < att) env = fenvT_ / att;
-    else              env = std::exp(-4.5 * (fenvT_ - att) / dec);
-    env *= 1 + accBoost;
+    else              env = std::exp(-4.5 * (fenvT_ - att) / dec0);
+    env *= 1 + accBoost0;
     fenvVal_ = env;
 
     const double lfo = isPlaying() ? lfoValue(beats) * clampd(p_[BL_LFO_DEPTH], 0.0, 1.0) : 0.0;
@@ -785,26 +815,35 @@ void BassEngine::setupFilter(double noteAbs, double beats, int n) {
     const double key = ((noteAbs - BL_KEYTRACK_REF) / 12.0) * track;
     const double oct = lfo * BL_LFO_OCT + key;
 
-    // The knob / key / LFO part of the cutoff is smoothed per chunk (zipper
-    // protection). The envelope part is NOT: it is evaluated every FLT_SUB
-    // samples and applied after the smoother, so the accent snap keeps its
-    // attack. The ramp end for sub-block j is the envelope at that sub-block's
-    // end, so the cutoff sweep is not a chunk late.
+    // Base cutoff + LFO + keytrack, then filter envelope, all smoothed in
+    // log2(Hz) with a 2 ms one-pole slew (BL_CUT_LOG2_SLEW) so fast 1 ms
+    // filter attacks with high resonance do not chirp/click.
     double base = p_[BL_FLT_CUT] * std::pow(2.0, oct);
     if (!std::isfinite(base) || base <= 0) base = 20;
     if (cutSm_ <= 0) cutSm_ = base;
     cutSm_ += (base - cutSm_) * smoothCoef(n, BL_CUT_TAU * sr_);
     const double b0 = cutPrev_ > 0 ? cutPrev_ : cutSm_;
     const double envOct = p_[BL_FLT_ENV] * BL_FENV_OCT;
+    const double minLog2 = std::log2(20.0);
+    const double maxLog2 = std::log2(sr_ * 0.45);
+    if (cutLog2Sm_ < -1e8) cutLog2Sm_ = clampd(std::log2(std::max(20.0, b0)), minLog2, maxLog2);
     nSub_ = 0;
     for (int at = 0; at < n && nSub_ < kMaxSub; at += BL_FLT_SUB) {
-        const int e = std::min(BL_FLT_SUB, n - at) + at;
+        const int m = std::min(BL_FLT_SUB, n - at);
+        const int e = at + m;
+        accSm_ += (accTarget - accSm_) * smoothCoef(m, BL_ACC_SLEW * sr_);
+        if (std::fabs(accSm_ - accTarget) < 1e-5) accSm_ = accTarget;
+        const double accBoost = accAmt * accSm_;
+        const double dec = std::max(1.0, p_[BL_FENV_DEC] * sr_ * (1 - BL_ACC_DEC_SHORTEN * accBoost));
         const double t = fenvT_ + e;
         double ev = t < att ? t / att : std::exp(-4.5 * (t - att) / dec);
         ev *= 1 + accBoost;
-        double fc = (b0 + (cutSm_ - b0) * ((double)e / n)) * std::pow(2.0, envOct * ev);
-        if (!std::isfinite(fc)) fc = 20;
-        cutSub_[nSub_++] = clampd(fc, 20.0, sr_ * 0.45);
+        const double baseAt = std::max(20.0, b0 + (cutSm_ - b0) * ((double)e / n));
+        double targetLog2 = std::log2(baseAt) + envOct * ev;
+        if (!std::isfinite(targetLog2)) targetLog2 = minLog2;
+        targetLog2 = clampd(targetLog2, minLog2, maxLog2);
+        cutLog2Sm_ += (targetLog2 - cutLog2Sm_) * smoothCoef(m, BL_CUT_LOG2_SLEW * sr_);
+        cutSub_[nSub_++] = std::exp2(cutLog2Sm_);
     }
     cutPrev_ = cutSm_;
     curCut_ = nSub_ > 0 ? cutSub_[nSub_ - 1] : cutSm_;
@@ -986,8 +1025,8 @@ void BassEngine::oscPass(float* dstL, float* dstR, int n) {
     std::fill(dstL, dstL + n, 0.0f);
     std::fill(dstR, dstR + n, 0.0f);
 
-    // glide: one-pole approach of semiTarget with time-constant slide.time
-    const double tau = std::max(0.005, (double)p_[BL_SLIDE_TIME]) * sr_;
+    // glide: legato slide uses slide.time; non-legato retrigger uses BL_PITCH_SLEW (1.5 ms)
+    const double tau = (sliding_ ? std::max(0.005, (double)p_[BL_SLIDE_TIME]) : BL_PITCH_SLEW) * sr_;
     for (int at = 0; at < n; at += 16) {
         const int count = std::min(16, n - at);
         if (exactlyDifferent(semi_, semiTarget_)) {
@@ -1071,8 +1110,8 @@ void BassEngine::renderVoice(float* L, float* R, int off, int n, double beats) {
     // and an accent→plain retrigger drops the gain by half. Either step was a
     // click. Slew the gain per sample instead. gainSm_ < 0 means "new note
     // from silence": start at the target, so the attack keeps its level.
-    const double gain1 = vel_ * (1 + (acc_ ? accAmt * BL_ACC_GAIN : 0)) * 0.9;
-    if (gainSm_ < 0) gainSm_ = gain1;
+    const double gain1 = vel_ * (1 + accSm_ * accAmt * BL_ACC_GAIN) * 0.9;
+    if (gainSm_ < 0) gainSm_ = vel_ * 0.9;
     const double gainK = 1 - std::exp(-1.0 / (BL_GAIN_SLEW * sr_));
 
     for (int i = 0; i < n; i++) {

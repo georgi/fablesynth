@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(FableSynth VERSION 1.2.1 LANGUAGES C CXX)
+project(FableSynth VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -589,6 +589,19 @@ add_executable(bass_engine_test
     source/dsp/UserTables.cpp)
 target_compile_features(bass_engine_test PRIVATE cxx_std_17)
 
+# ---- BL-1 quality/aliasing/click/CPU harness (no JUCE) ----
+add_executable(bl1_quality_test
+    test/bl1_quality_test.cpp
+    source/bass/dsp/BassParams.cpp
+    source/bass/dsp/BassEngine.cpp
+    source/bass/dsp/BassFx.cpp
+    source/bass/dsp/BassPatches.cpp
+    source/dsp/Fx.cpp
+    source/dsp/Params.cpp
+    source/dsp/Wavetables.cpp
+    source/dsp/UserTables.cpp)
+target_compile_features(bl1_quality_test PRIVATE cxx_std_17)
+
 # ---- Declick regression: click metric over every WT-1 / DR-1 / BL-1 factory preset (no JUCE) ----
 add_executable(declick_test
     test/declick_test.cpp
@@ -698,6 +711,7 @@ add_test(NAME engine_test COMMAND engine_test)
 add_test(NAME drum_engine_test COMMAND drum_engine_test)
 add_test(NAME drum_rhythm_test COMMAND drum_rhythm_test)
 add_test(NAME bass_engine_test COMMAND bass_engine_test)
+add_test(NAME bl1_quality_test COMMAND bl1_quality_test)
 add_test(NAME sq4_engine_test COMMAND sq4_engine_test)
 add_test(NAME declick_test COMMAND declick_test)
 add_test(NAME step_edit_ops_test COMMAND step_edit_ops_test)
