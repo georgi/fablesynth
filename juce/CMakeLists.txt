@@ -1,9 +1,75 @@
 cmake_minimum_required(VERSION 3.22)
-project(FableSynth VERSION 1.3.0 LANGUAGES C CXX)
+
+# Pin macOS deployment target before project() so local builds are portable
+# and consistently support C++17 std::filesystem.
+if(APPLE AND (NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET OR "${CMAKE_OSX_DEPLOYMENT_TARGET}" STREQUAL ""))
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS deployment version")
+endif()
+
+project(FableSynth VERSION 1.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
+
+option(FABLE_ENABLE_ASAN_UBSAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer on DSP tests" OFF)
+option(FABLE_ENABLE_RTSAN "Enable Clang RealtimeSanitizer (-fsanitize=realtime) on DSP tests" OFF)
+
+function(fable_apply_dsp_warnings tgt)
+    if(MSVC)
+        target_compile_options(${tgt} PRIVATE /W4)
+    else()
+        target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif()
+endfunction()
+
+function(fable_apply_dsp_sanitizers tgt link_scope)
+    if(FABLE_ENABLE_ASAN_UBSAN)
+        target_compile_options(${tgt} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${tgt} ${link_scope} -fsanitize=address,undefined)
+    endif()
+    if(FABLE_ENABLE_RTSAN)
+        target_compile_options(${tgt} PRIVATE -fsanitize=realtime)
+        target_link_options(${tgt} ${link_scope} -fsanitize=realtime)
+        target_compile_definitions(${tgt} ${link_scope} FABLE_RTSAN=1)
+    endif()
+endfunction()
+
+# ---- Zone 1 pure-C++ DSP core (strictly JUCE-free) ----
+# Enforces Zone 1 isolation at the CMake level: zero JUCE headers or link
+# dependencies. Linked by all four plugin targets and all headless DSP tests,
+# eliminating redundant multi-target recompilation.
+add_library(fable_dsp_core STATIC
+    source/dsp/Engine.cpp
+    source/dsp/Fx.cpp
+    source/dsp/Params.cpp
+    source/dsp/Presets.cpp
+    source/dsp/UserTables.cpp
+    source/dsp/Wavetables.cpp
+    source/dsp/automix/AutoComp.cpp
+    source/dsp/automix/AutoEq.cpp
+    source/dsp/automix/KitMix.cpp
+    source/dsp/automix/MixAssistant.cpp
+    source/bass/dsp/BassEngine.cpp
+    source/bass/dsp/BassFx.cpp
+    source/bass/dsp/BassParams.cpp
+    source/bass/dsp/BassPatches.cpp
+    source/drum/dsp/DrumEngine.cpp
+    source/drum/dsp/DrumFx.cpp
+    source/drum/dsp/DrumKits.cpp
+    source/drum/dsp/DrumParams.cpp
+    source/drum/dsp/DrumPatches.cpp
+    source/drum/dsp/DrumRhythm.cpp
+    source/drum/dsp/DrumTables.cpp
+    source/drum/dsp/OneShotSamples.gen.cpp
+    source/drum/dsp/SampledTables.gen.cpp
+    source/seq/dsp/ClipLibrary.cpp
+    source/seq/dsp/Conductor.cpp
+    source/seq/dsp/SeqFactory.cpp)
+set_target_properties(fable_dsp_core PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+target_compile_features(fable_dsp_core PUBLIC cxx_std_17)
+fable_apply_dsp_warnings(fable_dsp_core)
+fable_apply_dsp_sanitizers(fable_dsp_core PUBLIC)
 
 # ---- JUCE ----
 # By default fetch JUCE from GitHub. To build offline, point JUCE_DIR at a local
@@ -53,18 +119,17 @@ if(FABLE_BUILD_PLUGIN)
             -Wno-nontrivial-memcall)
     endif()
 
-    # Embedded UI fonts (SIL OFL, vendored in assets/fonts): Michroma display +
-    # IBM Plex Mono — the web app's typefaces (index.html loads them from Google
-    # Fonts). One static lib shared by every editor target and host test so the
-    # headless tests exercise the exact shipping typefaces.
+    # Embedded UI fonts (SIL OFL, vendored in assets/fonts): Geist display +
+    # Geist Mono — the Minimal skin's typefaces across native and web.
     juce_add_binary_data(FableFonts
         HEADER_NAME FableFonts.h
         NAMESPACE fablefonts
         SOURCES
-            assets/fonts/Michroma-Regular.ttf
-            assets/fonts/IBMPlexMono-Regular.ttf
-            assets/fonts/IBMPlexMono-Medium.ttf
-            assets/fonts/IBMPlexMono-SemiBold.ttf)
+            assets/fonts/Geist-Light.ttf
+            assets/fonts/Geist-Regular.ttf
+            assets/fonts/GeistMono-Light.ttf
+            assets/fonts/GeistMono-Regular.ttf
+            assets/fonts/GeistMono-Medium.ttf)
     set_target_properties(FableFonts PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
     get_filename_component(FABLE_AGENT_DEFAULT_ENV_FILE
@@ -100,8 +165,6 @@ if(FABLE_BUILD_PLUGIN)
 
     target_sources(FableSynth PRIVATE
         source/seq/ui/ClipAutomationPanel.cpp
-        source/bass/dsp/BassParams.cpp
-        source/drum/dsp/DrumParams.cpp
         source/PluginProcessor.cpp
         source/PluginEditor.cpp
         source/ui/WtDeviceBody.cpp
@@ -120,14 +183,7 @@ if(FABLE_BUILD_PLUGIN)
         source/ui/BrowserGlyphs.cpp
         source/ui/WtBrowserAdapter.cpp
         source/serumimport/ImportedLibrary.cpp
-        source/serumimport/SerumPatch.cpp
-        source/dsp/Engine.cpp
-        source/dsp/Wavetables.cpp
-        source/dsp/Fx.cpp
-        source/dsp/Params.cpp
-        source/dsp/Presets.cpp
-        source/dsp/UserTables.cpp
-        source/dsp/automix/AutoEq.cpp source/dsp/automix/AutoComp.cpp source/dsp/automix/MixAssistant.cpp source/dsp/automix/KitMix.cpp)
+        source/serumimport/SerumPatch.cpp)
 
     target_compile_definitions(FableSynth PUBLIC
         JUCE_WEB_BROWSER=0
@@ -137,6 +193,7 @@ if(FABLE_BUILD_PLUGIN)
     juce_generate_juce_header(FableSynth)
 
     target_link_libraries(FableSynth PRIVATE
+        fable_dsp_core
         FableFonts
         fable_agent_ui
         juce::juce_audio_utils
@@ -147,8 +204,7 @@ if(FABLE_BUILD_PLUGIN)
         juce::juce_recommended_warning_flags)
 
     # ---- FableSynth DR-1 (drum machine) — second plugin target in the same
-    # project. Shares the WT-1 DSP sources (Wavetables/Params/UserTables/Fx)
-    # by direct source inclusion; its own core lives in source/drum/.
+    # project. Links the Zone 1 fable_dsp_core library; UI/processor lives in source/drum/.
     juce_add_plugin(FableDrum
         PRODUCT_NAME "FableSynth DR-1"
         COMPANY_NAME "FableSynth"
@@ -176,26 +232,13 @@ if(FABLE_BUILD_PLUGIN)
         source/drum/ui/DrumPanels.cpp
         source/drum/ui/PolyLanePanel.cpp
         source/drum/ui/StepSeqView.cpp
-        source/seq/ui/ClipAutomationPanel.cpp source/bass/dsp/BassParams.cpp
+        source/seq/ui/ClipAutomationPanel.cpp
         source/drum/ui/DrumFxRack.cpp source/drum/ui/KitMixPanel.cpp
         source/ui/Controls.cpp
         source/ui/FxChain.cpp source/ui/AutoMix.cpp
         source/ui/ParameterSource.cpp
         source/ui/DeviceParameterBank.cpp
-        source/ui/Modulation.cpp
-        source/drum/dsp/DrumParams.cpp
-        source/drum/dsp/DrumTables.cpp
-        source/drum/dsp/SampledTables.gen.cpp
-        source/drum/dsp/OneShotSamples.gen.cpp
-        source/drum/dsp/DrumEngine.cpp source/drum/dsp/DrumRhythm.cpp
-        source/drum/dsp/DrumFx.cpp
-        source/drum/dsp/DrumKits.cpp
-        source/drum/dsp/DrumPatches.cpp
-        source/dsp/Wavetables.cpp
-        source/dsp/Params.cpp
-        source/dsp/UserTables.cpp
-        source/dsp/Fx.cpp
-        source/dsp/automix/AutoEq.cpp source/dsp/automix/AutoComp.cpp source/dsp/automix/MixAssistant.cpp source/dsp/automix/KitMix.cpp)
+        source/ui/Modulation.cpp)
 
     target_sources(FableDrum PRIVATE ${FABLE_DRUM_SOURCES})
 
@@ -207,6 +250,7 @@ if(FABLE_BUILD_PLUGIN)
     juce_generate_juce_header(FableDrum)
 
     target_link_libraries(FableDrum PRIVATE
+        fable_dsp_core
         FableFonts
         fable_agent_ui
         juce::juce_audio_utils
@@ -217,8 +261,7 @@ if(FABLE_BUILD_PLUGIN)
         juce::juce_recommended_warning_flags)
 
     # ---- FableSynth BL-1 (acid bassline) — third plugin target in the same
-    # project. Shares the WT-1 table/param core (Wavetables/Params/Fx) and the
-    # fui controls by direct source inclusion; its own core lives in source/bass/.
+    # project. Links the Zone 1 fable_dsp_core library; UI/processor lives in source/bass/.
     juce_add_plugin(FableBass
         PRODUCT_NAME "FableSynth BL-1"
         COMPANY_NAME "FableSynth"
@@ -246,16 +289,7 @@ if(FABLE_BUILD_PLUGIN)
         source/ui/FxChain.cpp source/ui/AutoMix.cpp
         source/ui/ParameterSource.cpp
         source/ui/DeviceParameterBank.cpp
-        source/ui/Modulation.cpp
-        source/bass/dsp/BassParams.cpp
-        source/bass/dsp/BassEngine.cpp
-        source/bass/dsp/BassFx.cpp
-        source/bass/dsp/BassPatches.cpp
-        source/dsp/Wavetables.cpp
-        source/dsp/Params.cpp
-        source/dsp/UserTables.cpp
-        source/dsp/Fx.cpp
-        source/dsp/automix/AutoEq.cpp source/dsp/automix/AutoComp.cpp source/dsp/automix/MixAssistant.cpp source/dsp/automix/KitMix.cpp)
+        source/ui/Modulation.cpp)
 
     target_sources(FableBass PRIVATE ${FABLE_BASS_SOURCES})
 
@@ -267,6 +301,7 @@ if(FABLE_BUILD_PLUGIN)
     juce_generate_juce_header(FableBass)
 
     target_link_libraries(FableBass PRIVATE
+        fable_dsp_core
         FableFonts
         fable_agent_ui
         juce::juce_audio_utils
@@ -328,27 +363,14 @@ if(FABLE_BUILD_PLUGIN)
         source/bass/ui/BassPanels.cpp source/bass/ui/PitchSeqView.cpp source/bass/ui/BassFxRack.cpp
         source/ui/WtDeviceBody.cpp source/WavetableView.cpp source/ui/Displays.cpp
         source/ui/NoteSeqView.cpp source/ui/Panels.cpp
-        source/seq/dsp/ClipLibrary.cpp
-        source/seq/dsp/SeqFactory.cpp
-        source/seq/dsp/Conductor.cpp
         source/ui/Controls.cpp source/ui/ParameterSource.cpp source/ui/DeviceParameterBank.cpp
         source/ui/FxChain.cpp source/ui/AutoMix.cpp
-        source/ui/Modulation.cpp
-        # all three machines' DSP (each list already exists above):
-        source/dsp/Engine.cpp source/dsp/Presets.cpp
-        source/drum/dsp/DrumParams.cpp source/drum/dsp/DrumTables.cpp
-        source/drum/dsp/SampledTables.gen.cpp source/drum/dsp/DrumEngine.cpp source/drum/dsp/DrumRhythm.cpp
-        source/drum/dsp/OneShotSamples.gen.cpp
-        source/drum/dsp/DrumFx.cpp source/drum/dsp/DrumKits.cpp source/drum/dsp/DrumPatches.cpp
-        source/bass/dsp/BassParams.cpp source/bass/dsp/BassEngine.cpp
-        source/bass/dsp/BassFx.cpp source/bass/dsp/BassPatches.cpp
-        source/dsp/Wavetables.cpp source/dsp/Params.cpp source/dsp/UserTables.cpp source/dsp/Fx.cpp
-        source/dsp/automix/AutoEq.cpp source/dsp/automix/AutoComp.cpp source/dsp/automix/MixAssistant.cpp source/dsp/automix/KitMix.cpp)
+        source/ui/Modulation.cpp)
 
     target_sources(FableSeq PRIVATE ${FABLE_SEQ_SOURCES})
     target_compile_definitions(FableSeq PUBLIC FABLE_HOSTED_UI=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=${FABLE_JUCE_USE_CURL} JUCE_VST3_CAN_REPLACE_VST2=0)
     juce_generate_juce_header(FableSeq)
-    target_link_libraries(FableSeq PRIVATE FableFonts fable_agent_ui juce::juce_audio_utils juce::juce_dsp
+    target_link_libraries(FableSeq PRIVATE fable_dsp_core FableFonts fable_agent_ui juce::juce_audio_utils juce::juce_dsp
         PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags juce::juce_recommended_warning_flags)
 
     # On macOS, JUCE regenerates moduleinfo.json as a post-build step *after* the
@@ -374,8 +396,6 @@ if(FABLE_BUILD_PLUGIN)
     juce_add_console_app(plugin_host_test PRODUCT_NAME "plugin_host_test")
     target_sources(plugin_host_test PRIVATE
         source/seq/ui/ClipAutomationPanel.cpp
-        source/bass/dsp/BassParams.cpp
-        source/drum/dsp/DrumParams.cpp
         test/plugin_host_test.cpp
         source/PluginProcessor.cpp
         source/PluginEditor.cpp
@@ -395,17 +415,11 @@ if(FABLE_BUILD_PLUGIN)
         source/ui/BrowserGlyphs.cpp
         source/ui/WtBrowserAdapter.cpp
         source/serumimport/ImportedLibrary.cpp
-        source/serumimport/SerumPatch.cpp
-        source/dsp/Engine.cpp
-        source/dsp/Wavetables.cpp
-        source/dsp/Fx.cpp
-        source/dsp/Params.cpp
-        source/dsp/Presets.cpp
-        source/dsp/UserTables.cpp
-        source/dsp/automix/AutoEq.cpp source/dsp/automix/AutoComp.cpp source/dsp/automix/MixAssistant.cpp source/dsp/automix/KitMix.cpp)
+        source/serumimport/SerumPatch.cpp)
     target_compile_definitions(plugin_host_test PRIVATE
         JUCE_WEB_BROWSER=0 JUCE_USE_CURL=${FABLE_JUCE_USE_CURL})
     target_link_libraries(plugin_host_test PRIVATE
+        fable_dsp_core
         FableFonts
         fable_agent_ui
         juce::juce_audio_utils
@@ -422,6 +436,7 @@ if(FABLE_BUILD_PLUGIN)
     target_compile_definitions(drum_host_test PRIVATE
         JUCE_WEB_BROWSER=0 JUCE_USE_CURL=${FABLE_JUCE_USE_CURL})
     target_link_libraries(drum_host_test PRIVATE
+        fable_dsp_core
         FableFonts
         fable_agent_ui
         juce::juce_audio_utils
@@ -438,6 +453,7 @@ if(FABLE_BUILD_PLUGIN)
     target_compile_definitions(bass_host_test PRIVATE
         JUCE_WEB_BROWSER=0 JUCE_USE_CURL=${FABLE_JUCE_USE_CURL})
     target_link_libraries(bass_host_test PRIVATE
+        fable_dsp_core
         FableFonts
         fable_agent_ui
         juce::juce_audio_utils
@@ -454,6 +470,7 @@ if(FABLE_BUILD_PLUGIN)
     target_compile_definitions(sq4_host_test PRIVATE
         FABLE_HOSTED_UI=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=${FABLE_JUCE_USE_CURL})
     target_link_libraries(sq4_host_test PRIVATE
+        fable_dsp_core
         FableFonts
         fable_agent_ui
         juce::juce_audio_utils
@@ -542,116 +559,50 @@ if(FABLE_BUILD_PLUGIN)
         juce::juce_recommended_warning_flags)
 endif()
 
-# ---- Headless DSP verification harness (no JUCE) ----
-add_executable(engine_test
-    test/engine_test.cpp
-    source/dsp/Engine.cpp
-    source/dsp/Wavetables.cpp
-    source/dsp/Fx.cpp
-    source/dsp/Params.cpp
-    source/dsp/Presets.cpp
-    source/dsp/UserTables.cpp)
-target_compile_features(engine_test PRIVATE cxx_std_17)
+# ---- Headless DSP verification harnesses (Zone 1, no JUCE) ----
+function(fable_configure_dsp_test tgt)
+    target_compile_features(${tgt} PRIVATE cxx_std_17)
+    fable_apply_dsp_warnings(${tgt})
+    fable_apply_dsp_sanitizers(${tgt} PRIVATE)
+endfunction()
+
+add_executable(engine_test test/engine_test.cpp)
+target_link_libraries(engine_test PRIVATE fable_dsp_core)
+fable_configure_dsp_test(engine_test)
 
 # ---- DR-1 headless DSP verification harness (no JUCE) ----
-add_executable(drum_engine_test
-    test/drum_engine_test.cpp
-    source/drum/dsp/DrumParams.cpp
-    source/drum/dsp/DrumTables.cpp
-    source/drum/dsp/SampledTables.gen.cpp
-    source/drum/dsp/OneShotSamples.gen.cpp
-    source/drum/dsp/DrumEngine.cpp
-    source/drum/dsp/DrumRhythm.cpp
-    source/drum/dsp/DrumFx.cpp
-    source/drum/dsp/DrumKits.cpp
-    source/drum/dsp/DrumPatches.cpp
-    source/dsp/Fx.cpp
-    source/dsp/Params.cpp
-    source/dsp/Wavetables.cpp
-    source/dsp/UserTables.cpp)
-target_compile_features(drum_engine_test PRIVATE cxx_std_17)
+add_executable(drum_engine_test test/drum_engine_test.cpp)
+target_link_libraries(drum_engine_test PRIVATE fable_dsp_core)
+fable_configure_dsp_test(drum_engine_test)
 
-add_executable(drum_rhythm_test
-    test/drum_rhythm_test.cpp
-    source/drum/dsp/DrumRhythm.cpp)
-target_compile_features(drum_rhythm_test PRIVATE cxx_std_17)
+add_executable(drum_rhythm_test test/drum_rhythm_test.cpp)
+target_link_libraries(drum_rhythm_test PRIVATE fable_dsp_core)
+fable_configure_dsp_test(drum_rhythm_test)
 
 # ---- BL-1 headless DSP verification harness (no JUCE) ----
-add_executable(bass_engine_test
-    test/bass_engine_test.cpp
-    source/bass/dsp/BassParams.cpp
-    source/bass/dsp/BassEngine.cpp
-    source/bass/dsp/BassFx.cpp
-    source/bass/dsp/BassPatches.cpp
-    source/dsp/Fx.cpp
-    source/dsp/Params.cpp
-    source/dsp/Wavetables.cpp
-    source/dsp/UserTables.cpp)
-target_compile_features(bass_engine_test PRIVATE cxx_std_17)
+add_executable(bass_engine_test test/bass_engine_test.cpp)
+target_link_libraries(bass_engine_test PRIVATE fable_dsp_core)
+fable_configure_dsp_test(bass_engine_test)
 
 # ---- BL-1 quality/aliasing/click/CPU harness (no JUCE) ----
-add_executable(bl1_quality_test
-    test/bl1_quality_test.cpp
-    source/bass/dsp/BassParams.cpp
-    source/bass/dsp/BassEngine.cpp
-    source/bass/dsp/BassFx.cpp
-    source/bass/dsp/BassPatches.cpp
-    source/dsp/Fx.cpp
-    source/dsp/Params.cpp
-    source/dsp/Wavetables.cpp
-    source/dsp/UserTables.cpp)
-target_compile_features(bl1_quality_test PRIVATE cxx_std_17)
+add_executable(bl1_quality_test test/bl1_quality_test.cpp)
+target_link_libraries(bl1_quality_test PRIVATE fable_dsp_core)
+fable_configure_dsp_test(bl1_quality_test)
 
 # ---- Declick regression: click metric over every WT-1 / DR-1 / BL-1 factory preset (no JUCE) ----
-add_executable(declick_test
-    test/declick_test.cpp
-    source/dsp/Engine.cpp
-    source/dsp/Fx.cpp
-    source/dsp/Params.cpp
-    source/dsp/Presets.cpp
-    source/dsp/Wavetables.cpp
-    source/dsp/UserTables.cpp
-    source/drum/dsp/DrumParams.cpp
-    source/drum/dsp/DrumTables.cpp
-    source/drum/dsp/SampledTables.gen.cpp
-    source/drum/dsp/OneShotSamples.gen.cpp
-    source/drum/dsp/DrumEngine.cpp
-    source/drum/dsp/DrumRhythm.cpp
-    source/drum/dsp/DrumFx.cpp
-    source/drum/dsp/DrumKits.cpp
-    source/drum/dsp/DrumPatches.cpp
-    source/bass/dsp/BassParams.cpp
-    source/bass/dsp/BassEngine.cpp
-    source/bass/dsp/BassFx.cpp
-    source/bass/dsp/BassPatches.cpp)
-target_compile_features(declick_test PRIVATE cxx_std_17)
+add_executable(declick_test test/declick_test.cpp)
+target_link_libraries(declick_test PRIVATE fable_dsp_core)
+fable_configure_dsp_test(declick_test)
+
+# ---- Anti-Goodhart + RTSan + tail-latency DSP audit harness (no JUCE) ----
+add_executable(dsp_audit_test test/dsp_audit_test.cpp)
+target_link_libraries(dsp_audit_test PRIVATE fable_dsp_core)
+fable_configure_dsp_test(dsp_audit_test)
 
 # ---- SQ-4 headless DSP verification harness (no JUCE) ----
-add_executable(sq4_engine_test
-    test/sq4_engine_test.cpp
-    source/dsp/Engine.cpp
-    source/dsp/Wavetables.cpp
-    source/dsp/Fx.cpp
-    source/dsp/Params.cpp
-    source/dsp/Presets.cpp
-    source/dsp/UserTables.cpp
-    source/bass/dsp/BassParams.cpp
-    source/bass/dsp/BassEngine.cpp
-    source/bass/dsp/BassFx.cpp
-    source/bass/dsp/BassPatches.cpp
-    source/drum/dsp/DrumParams.cpp
-    source/drum/dsp/DrumTables.cpp
-    source/drum/dsp/SampledTables.gen.cpp
-    source/drum/dsp/OneShotSamples.gen.cpp
-    source/drum/dsp/DrumEngine.cpp
-    source/drum/dsp/DrumRhythm.cpp
-    source/drum/dsp/DrumFx.cpp
-    source/drum/dsp/DrumKits.cpp
-    source/drum/dsp/DrumPatches.cpp
-    source/seq/dsp/ClipLibrary.cpp
-    source/seq/dsp/SeqFactory.cpp
-    source/seq/dsp/Conductor.cpp)
-target_compile_features(sq4_engine_test PRIVATE cxx_std_17)
+add_executable(sq4_engine_test test/sq4_engine_test.cpp)
+target_link_libraries(sq4_engine_test PRIVATE fable_dsp_core)
+fable_configure_dsp_test(sq4_engine_test)
 
 # When the JUCE tree is available, sq4_engine_test additionally covers the
 # JUCE-layer codecs (SessionCodec, ClipClipboardCodec) and the session-JSON
@@ -669,43 +620,20 @@ if(FABLE_BUILD_PLUGIN)
 endif()
 
 # ---- StepEditOps headless verification harness (no JUCE) ----
-add_executable(step_edit_ops_test
-    test/step_edit_ops_test.cpp)
-target_compile_features(step_edit_ops_test PRIVATE cxx_std_17)
+add_executable(step_edit_ops_test test/step_edit_ops_test.cpp)
+fable_configure_dsp_test(step_edit_ops_test)
 
 # ---- Realtime output-meter verification (no JUCE) ----
 add_executable(audio_meter_test test/audio_meter_test.cpp)
-target_compile_features(audio_meter_test PRIVATE cxx_std_17)
+fable_configure_dsp_test(audio_meter_test)
 find_package(Threads REQUIRED)
 target_link_libraries(audio_meter_test PRIVATE Threads::Threads)
 
 # Calibration tool (not a ctest): renders every factory song's four tracks
 # through their full engine+FX chains and prints recommended mixer faders.
-add_executable(measure_track_levels
-    test/measure_track_levels.cpp
-    source/dsp/Engine.cpp
-    source/dsp/Wavetables.cpp
-    source/dsp/Fx.cpp
-    source/dsp/Params.cpp
-    source/dsp/Presets.cpp
-    source/dsp/UserTables.cpp
-    source/bass/dsp/BassParams.cpp
-    source/bass/dsp/BassEngine.cpp
-    source/bass/dsp/BassFx.cpp
-    source/bass/dsp/BassPatches.cpp
-    source/drum/dsp/DrumParams.cpp
-    source/drum/dsp/DrumTables.cpp
-    source/drum/dsp/SampledTables.gen.cpp
-    source/drum/dsp/OneShotSamples.gen.cpp
-    source/drum/dsp/DrumEngine.cpp
-    source/drum/dsp/DrumRhythm.cpp
-    source/drum/dsp/DrumFx.cpp
-    source/drum/dsp/DrumKits.cpp
-    source/drum/dsp/DrumPatches.cpp
-    source/seq/dsp/ClipLibrary.cpp
-    source/seq/dsp/SeqFactory.cpp
-    source/seq/dsp/Conductor.cpp)
-target_compile_features(measure_track_levels PRIVATE cxx_std_17)
+add_executable(measure_track_levels test/measure_track_levels.cpp)
+target_link_libraries(measure_track_levels PRIVATE fable_dsp_core)
+fable_configure_dsp_test(measure_track_levels)
 
 add_test(NAME engine_test COMMAND engine_test)
 add_test(NAME drum_engine_test COMMAND drum_engine_test)
@@ -714,11 +642,13 @@ add_test(NAME bass_engine_test COMMAND bass_engine_test)
 add_test(NAME bl1_quality_test COMMAND bl1_quality_test)
 add_test(NAME sq4_engine_test COMMAND sq4_engine_test)
 add_test(NAME declick_test COMMAND declick_test)
+add_test(NAME dsp_audit_test COMMAND dsp_audit_test)
+set_tests_properties(dsp_audit_test PROPERTIES RUN_SERIAL TRUE)
 add_test(NAME step_edit_ops_test COMMAND step_edit_ops_test)
 add_test(NAME audio_meter_test COMMAND audio_meter_test)
 
 # ---- Auto-mix core parity against web vectors (no JUCE) ----
-add_executable(automix_test test/automix_test.cpp source/dsp/Wavetables.cpp
-    source/dsp/automix/AutoEq.cpp source/dsp/automix/AutoComp.cpp source/dsp/automix/MixAssistant.cpp source/dsp/automix/KitMix.cpp)
-target_compile_features(automix_test PRIVATE cxx_std_17)
+add_executable(automix_test test/automix_test.cpp)
+target_link_libraries(automix_test PRIVATE fable_dsp_core)
+fable_configure_dsp_test(automix_test)
 add_test(NAME automix_test COMMAND automix_test)

@@ -13,7 +13,7 @@ namespace fui {
 class KitMixLearner {
 public:
     static constexpr double kLearnSeconds = 8, kTimeoutSeconds = 30;
-    static constexpr int kBlock = 4096, kPads = 16;
+    static constexpr int kBlock = 4096, kHop = kBlock / 2, kPads = 16; // 50% COLA overlap
 
     explicit KitMixLearner(DrumUiModel&);
     ~KitMixLearner();
@@ -36,17 +36,17 @@ public:
     juce::String learnLabel() const;
 
 private:
+    class Worker;
+    void stopInternal(bool finish);
+    void adoptWorkerResult();
     void refit();
     static juce::String lvl(int pad) { return "pad" + juce::String(pad) + ".lvl"; }
     DrumUiModel& model_;
     ParameterSource params_;
     std::string reference_ = "drums";
-    double amount_ = 0.8, progress_ = 0, started_ = 0;
+    double amount_ = 0.8, progress_ = 0;
     bool learning_ = false, learned_ = false;
-    std::unique_ptr<fable::automix::KitCapture> capture_;
-    std::array<uint64_t, kPads> cursors_{};
-    std::array<std::vector<float>, kPads> pending_;
-    std::array<int, kPads> blocks_{};
+    std::unique_ptr<Worker> worker_;
     std::vector<double> lvl_, learnedLvl_;
     std::vector<fable::automix::Bands> bands_;
     std::optional<fable::automix::KitMixFit> fit_;

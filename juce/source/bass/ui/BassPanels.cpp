@@ -299,7 +299,7 @@ void BassEnvView::paint(juce::Graphics& g) {
     g.drawText("FILTER", (int)pad + 2, 3, 40, 10, juce::Justification::centredLeft);
     g.setColour(col::acB.withAlpha(0.95f));
     g.drawText("ACCENT", (int)pad + 42, 3, 44, 10, juce::Justification::centredLeft);
-    g.setColour(juce::Colour(0xffe8edf7));
+    g.setColour(juce::Colour(0xfff2f2f0));
     g.drawText("AMP", (int)pad + 88, 3, 30, 10, juce::Justification::centredLeft);
 }
 

@@ -76,6 +76,7 @@ public:
     void enterFocus(int track, int scene);
     void exitFocus();
     void setFocusScene(int scene);
+    void setMasterFxOpen(bool open);
     void toggleMasterFx();
     bool masterFxOpen() const { return masterFxMode_; }
 
@@ -89,6 +90,7 @@ private:
     HintBar hint;
     fui::SceneChordsOverlay sceneChords; // scene progression picker, over the whole rack
 
+    void syncViewVisibility();
     void applyLayout();
 
     bool focusMode_ = false;

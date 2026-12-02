@@ -41,9 +41,9 @@ PatternBrowserAdapter::PatternBrowserAdapter(DrumUiModel& model, Hooks hooks)
     characters_ = browser::splitWords(patternlib::kFamilies);
     for (const auto& e : patternLibrary()) {
         BrowserItem item;
-        item.name = e.name;
-        item.role = e.role;
-        item.tags.add(e.family);
+        item.name = juce::String::fromUTF8(e.name.c_str());
+        item.role = juce::String::fromUTF8(e.role.c_str());
+        item.tags.add(juce::String::fromUTF8(e.family.c_str()));
         items_.push_back(item);
         glyphs_.push_back(rowsOf(e.steps, 1));   // rows show the first bar
     }
@@ -186,7 +186,7 @@ std::vector<std::pair<juce::String, juce::String>> PatternBrowserAdapter::liveRe
     };
     const auto font = monoFont(11.0f);
     const float keyW = juce::GlyphArrangement::getStringWidth(font, "Typical tempo");
-    const auto lines = e ? wrap(e->note, font, 320.0f - 28.0f - keyW - 12.0f - 4.0f, 3) : juce::StringArray{ dash };
+    const auto lines = e ? wrap(juce::String::fromUTF8(e->note.c_str()), font, 320.0f - 28.0f - keyW - 12.0f - 4.0f, 3) : juce::StringArray{ dash };
     for (int i = 0; i < lines.size(); ++i) kv.push_back({ i == 0 ? juce::String("Arrangement") : juce::String(), lines[i] });
     return kv;
 }

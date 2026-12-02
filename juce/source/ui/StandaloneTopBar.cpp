@@ -131,7 +131,7 @@ void TopBar::paintDynamic(juce::Graphics& g) {
     auto st = statusArea;
     auto midiRow = st.removeFromTop(st.getHeight() / 2);
     auto led = midiRow.removeFromLeft(14).withSizeKeepingCentre(7, 7).toFloat();
-    g.setColour((cachedMidi_ ? col::acA : juce::Colour(0xff232936)).withMultipliedAlpha(statusAlpha));
+    g.setColour((cachedMidi_ ? col::acA : juce::Colour(0xff1e1e22)).withMultipliedAlpha(statusAlpha));
     g.fillEllipse(led);
     if (cachedMidi_) { g.setColour(col::acA.withAlpha(0.5f)); g.fillEllipse(led.expanded(2)); }
     g.setColour(col::textDim.withMultipliedAlpha(statusAlpha)); g.setFont(monoFont(9.0f));

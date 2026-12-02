@@ -721,7 +721,7 @@ int main(int argc, char** argv) {
         // panel, which starts at x=18).
         struct Probe { const char* name; int x, y; };
         const Probe probes[] = {
-            { "header",    700,  54 },
+            { "header",    700,  76 },
             { "pad grid",  194, 287 },
             { "osc row",   910, 264 },
             { "output selector", 194, 632 },

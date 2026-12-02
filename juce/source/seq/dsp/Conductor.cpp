@@ -36,6 +36,33 @@ void Conductor::powerOn() {
     applyGains();
 }
 
+void Conductor::reprepare(double sampleRate) {
+    sr_ = sampleRate > 0.0 ? sampleRate : 48000.0;
+    anchor_ = io_.now() + 256;
+    io_.ioSendTempo(session_.bpm, swing_, anchor_);
+    applyGains();
+    if (!playing_) return;
+    for (int t = 0; t < (int)session_.tracks.size(); ++t) {
+        const int q = queueOf(t);
+        if (q == SQ_STOP) continue;
+        const int target = q != kNone ? q : ownerOf(t);
+        if (target >= 0 && target < (int)session_.scenes.size()
+            && session_.scenes[(size_t)target].hasClip[(size_t)t]) {
+            io_.ioScheduleArpClip(t, session_.scenes[(size_t)target].clips[(size_t)t], anchor_, target);
+        }
+    }
+}
+
+void Conductor::syncHostTempo(double bpm, double anchor) {
+    const double clamped = std::clamp(bpm, 60.0, 200.0);
+    if (session_.bpm != clamped) {
+        session_.bpm = clamped;
+        ++documentRevision_;
+    }
+    anchor_ = anchor;
+    io_.ioSendTempo(session_.bpm, swing_, anchor_);
+}
+
 void Conductor::startTransport() {
     if (playing_) return;
     anchor_ = io_.now() + 256;

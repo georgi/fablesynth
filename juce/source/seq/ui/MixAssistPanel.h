@@ -18,6 +18,7 @@ class MixAssistSession {
 public:
     static constexpr double kListenSeconds = 12, kTimeoutSeconds = 45, kMinSeconds = 3;
     static constexpr int kFftSize = 8192;
+    static constexpr int kHopSize = kFftSize / 2; // 50% COLA overlap
     struct Snapshot {
         std::map<std::string, float> masterFx;
         std::vector<double> trackVol;
@@ -25,8 +26,9 @@ public:
     };
 
     explicit MixAssistSession(SeqAudioProcessor&);
+    ~MixAssistSession();
     bool playing() const;
-    bool listening() const { return listener_ != nullptr; }
+    bool listening() const { return worker_ != nullptr; }
     double progress() const { return progress_; }
     // LISTEN / STOP toggle.
     void listen();
@@ -52,15 +54,15 @@ public:
     Snapshot current() const;
 
 private:
+    class Worker;
+    void adoptWorkerResult();
     void rebuildPlan();
     void write(const juce::String& id, float value);
     SeqAudioProcessor& proc_;
     std::string reference_ = "mix";
     int loudness_ = -11;
-    double amount_ = 0.7, progress_ = 0, started_ = 0;
-    std::unique_ptr<fable::automix::MixListener> listener_;
-    std::vector<uint64_t> cursors_;
-    std::vector<std::vector<float>> pending_;
+    double amount_ = 0.7, progress_ = 0;
+    std::unique_ptr<Worker> worker_;
     std::optional<fable::automix::MixAnalysis> analysis_;
     std::optional<Snapshot> base_, snapshot_;
     std::vector<std::optional<fable::automix::MixRole>> roles_;

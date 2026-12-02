@@ -12,16 +12,6 @@ constexpr double MAX_CUT = 12, MAX_BOOST = 6;
 /** Penalty per dB² of move, against dB² of band error summed over ~25 bands. */
 constexpr double MOVE_PENALTY = 0.3;
 
-/** Power per bin (0..n/2) of a Hann-windowed frame; n must be a power of two. */
-std::vector<double> powerSpectrum(const float* x, int n) {
-    std::vector<double> re((size_t)n), im((size_t)n, 0.0);
-    for (int i = 0; i < n; ++i) re[(size_t)i] = x[i] * (0.5 - 0.5 * std::cos(2 * PI * i / n));
-    fable::fft(re.data(), im.data(), n, false);
-    std::vector<double> out((size_t)n / 2);
-    for (size_t k = 0; k < out.size(); ++k) out[k] = re[k] * re[k] + im[k] * im[k];
-    return out;
-}
-
 /** Solves A·x = b in place by Gaussian elimination with partial pivoting. */
 std::vector<double> solve(std::vector<std::vector<double>>& A, std::vector<double>& b) {
     const size_t n = b.size();
@@ -69,20 +59,38 @@ Aligned aligned(const std::vector<double>& levels, const EqReference& ref, const
 }
 }
 
-void KitCapture::add(int pad, const float* data, int size, int frames_) {
+void KitCapture::add(int pad, const float* data, int size, int frames_, int hop) {
     frames = std::max(frames, frames_);
-    if (pad < 0 || pad >= (int)bands.size()) return;
+    if (pad < 0 || pad >= (int)bands.size() || !data || size <= 0) return;
+    if (fftSize_ != size) {
+        fftSize_ = size;
+        fftRe_.resize((size_t)size);
+        fftIm_.resize((size_t)size);
+        fftWin_.resize((size_t)size);
+        fftPower_.resize((size_t)size / 2);
+        for (int i = 0; i < size; ++i)
+            fftWin_[(size_t)i] = 0.5 - 0.5 * std::cos(2 * PI * i / size);
+    }
+    for (int i = 0; i < size; ++i) {
+        fftRe_[(size_t)i] = data[i] * fftWin_[(size_t)i];
+        fftIm_[(size_t)i] = 0.0;
+    }
+    fable::fft(fftRe_.data(), fftIm_.data(), size, false);
+    for (size_t k = 0; k < fftPower_.size(); ++k)
+        fftPower_[k] = fftRe_[k] * fftRe_[k] + fftIm_[k] * fftIm_[k];
+
     auto& b = bands[(size_t)pad];
-    const auto power = powerSpectrum(data, size);
     const double binHz = sampleRate / size;
     // Parseval over the one-sided spectrum, corrected for the Hann window's
-    // 3/8 power gain: the band sums are the block's energy in each band.
-    const double norm = 2 / (size * 0.375);
+    // 3/8 power gain and optional overlap ratio (hop / size): the band sums
+    // equal the energy contributed over each hop without double-counting.
+    const double overlapScale = (hop > 0 && hop < size) ? ((double)hop / size) : 1.0;
+    const double norm = (2.0 / (size * 0.375)) * overlapScale;
     for (size_t k = 0; k < NUM_BANDS; ++k) {
         const double lo = BAND_HZ[k] / std::pow(2.0, 1.0 / 6), hi = BAND_HZ[k] * std::pow(2.0, 1.0 / 6);
         double sum = 0;
-        for (int j = std::max(1, (int)std::ceil(lo / binHz)); j < std::min((double)power.size(), hi / binHz); ++j)
-            sum += power[(size_t)j];
+        for (int j = std::max(1, (int)std::ceil(lo / binHz)); j < std::min((double)fftPower_.size(), hi / binHz); ++j)
+            sum += fftPower_[(size_t)j];
         b[(size_t)k] += sum * norm;
     }
 }
@@ -125,10 +133,12 @@ std::optional<KitMixFit> fitKitMix(const std::vector<Bands>& pads, const std::ve
     // Unknowns: one dB move per heard pad, plus a free level offset c.
     const size_t m = idx.size();
     std::vector<double> x(m + 1, 0.0), w(m), parts(m), J(m + 1);
+    std::vector<std::vector<double>> A(m + 1, std::vector<double>(m + 1, 0.0));
+    std::vector<double> g(m + 1, 0.0);
     for (int iter = 0; iter < 40; ++iter) {
         for (size_t k = 0; k < m; ++k) w[k] = std::pow(10.0, x[k] / 10);
-        std::vector<std::vector<double>> A(m + 1, std::vector<double>(m + 1, 0.0));
-        std::vector<double> g(m + 1, 0.0);
+        for (auto& row : A) std::fill(row.begin(), row.end(), 0.0);
+        std::fill(g.begin(), g.end(), 0.0);
         for (auto b : bands) {
             double sum = 0;
             for (size_t k = 0; k < m; ++k) { parts[k] = w[k] * pads[idx[k]][b]; sum += parts[k]; }

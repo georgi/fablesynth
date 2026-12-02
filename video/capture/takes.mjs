@@ -120,8 +120,8 @@ if (want('wt-mod')) {
 if (want('wt-fx')) {
   await wtSetup('f3', { 'fx.delay.on': 0, 'fx.reverb.on': 0, 'fx.chorus.on': 0, 'fx.delay.sync': 1, 'fx.delay.div': 3, 'fx.delay.fb': 0.55, 'fx.delay.mix': 0.42, 'fx.reverb.size': 0.55, 'fx.reverb.mix': 0.2 });
   await wtNotes([[0, 7, 1], [3, 3, 1], [6, 0, 1], [10, 10, 1]]);
-  await wt(() => window.scrollTo(0, 480));
-  await page.waitForTimeout(300);
+  await wt(() => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'FX CHAIN')?.click());
+  await page.waitForTimeout(400);
   const echoPower = await center(page, '.panel-echo button[aria-label="power"], .panel-echo .power, .panel-echo button', 0);
   const revPower = await center(page, '.panel-reverb button[aria-label="power"], .panel-reverb .power, .panel-reverb button', 0);
   const mix = await knob('.panel-reverb', 'MIX');
@@ -175,8 +175,8 @@ if (want('dr-build')) {
     s.setParam('seq.bpm', 126);
     s._setPatterns(new Uint8Array(s.patterns.length));
   });
-  await page.evaluate(() => window.scrollTo(0, 190));
-  await page.waitForTimeout(300);
+  await page.evaluate(() => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'SEQUENCER')?.click());
+  await page.waitForTimeout(400);
   const step = (pad, n) => center(page, `button[aria-label^="${pad} step ${n}:"]`);
   const plan = [
     ['KICK', [1, 5, 9, 13]],
@@ -270,7 +270,7 @@ if (want('sq-launch')) {
 // LAB helpers ---------------------------------------------------------------
 const lab = (name) => `.lab-card[aria-label="${name}"]`;
 async function labScroll() {
-  await wt(() => { const r = document.querySelector('.panel-lab').getBoundingClientRect(); window.scrollTo(0, r.top + scrollY - 380); });
+  await wt(() => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'LAB')?.click());
   await page.waitForTimeout(400);
 }
 

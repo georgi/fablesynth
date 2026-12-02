@@ -49,6 +49,8 @@ public:
     Conductor(SessionData session, ConductorIO& io, double sampleRate);
 
     void powerOn();                       // initialise tempo/gains; transport stays stopped
+    void reprepare(double sampleRate);    // re-apply tempo/gains/active clips after SR/block change without losing live state
+    void syncHostTempo(double bpm, double anchor); // follow DAW host tempo while preserving live playback
     void startTransport();                // re-anchor at now()+256 and roll the clock
     void stopTransport();                 // immediate stop for every owned/queued track
 

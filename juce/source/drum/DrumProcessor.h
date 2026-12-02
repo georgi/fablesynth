@@ -30,15 +30,17 @@
 //    state into a fixed triple buffer. The audio thread acquires the latest
 //    complete snapshot with one exchange, without locking or allocating.
 //  - Step/pattern/hit/viz/tempo feedback is published as atomics after render.
-class DrumAudioProcessor : public juce::AudioProcessor {
+class DrumAudioProcessor : public juce::AudioProcessor, private juce::Timer {
 public:
     DrumAudioProcessor();
-    ~DrumAudioProcessor() override = default;
+    ~DrumAudioProcessor() override;
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override { agentOutputMeter_.reset(); }
+    void reset() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -150,12 +152,16 @@ public:
         return field==fable::DP_FLT_CUT ? cut : field==fable::DP_FLT_RES
             ? liveDrumFilter_[(size_t)pad][1].load(std::memory_order_relaxed) : std::numeric_limits<float>::quiet_NaN();
     }
-    float getVizEnv() const { return vizEnv_.load(); }
-    bool  getMidiActive() const { return midiGlow_.load() > 0; }
-    double getCurrentSr() const { return currentSr_.load(); }
+    float getVizEnv() const { return vizEnv_.load(std::memory_order_relaxed); }
+    bool  getMidiActive() const { return midiGlow_.load(std::memory_order_relaxed) > 0; }
+    double getCurrentSr() const { return currentSr_.load(std::memory_order_relaxed); }
     fable::FxTelemetry fxTelemetry(int pad, int bus) const { return engine.fxTelemetry(pad, bus); }
 
 private:
+    void timerCallback() override;
+    void ensureRetireTimer();
+    void renderEngineSegments(juce::AudioBuffer<float>& buffer, juce::MidiBuffer* midi);
+
     fable::AudioMeter agentOutputMeter_;
     std::unique_ptr<fable::FableAgent> agent_;
     std::atomic<std::uint64_t> agentStateGeneration_ { 0 };
@@ -225,11 +231,24 @@ private:
     std::atomic<double> currentSr_{48000.0};
 
     static constexpr int kScopeSize = 4096; // power of two
-    std::array<float, kScopeSize> scopeBuf_{};
+    std::array<std::atomic<float>, kScopeSize> scopeBuf_{};
     std::unique_ptr<fable::ProgramTap> outputTap_ = std::make_unique<fable::ProgramTap>();
     std::atomic<int> scopeW_{0};
 
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    static_assert(std::atomic<int>::is_always_lock_free);
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+    static_assert(std::atomic<float>::is_always_lock_free);
+    static_assert(std::atomic<double>::is_always_lock_free);
+
     juce::AudioBuffer<float> scratch_; // backing for disabled AUX buses
+
+    // Latency-preserving, click-free bypass delay + crossfade state.
+    fable::DelayLine bypassDelayL_, bypassDelayR_;
+    juce::AudioBuffer<float> bypassDry_;
+    float bypassMix_ = 0.0f;
+    float bypassStep_ = 0.0f;
+    bool  hasRenderedActive_ = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DrumAudioProcessor)
 };

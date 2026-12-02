@@ -5,7 +5,7 @@
 namespace fui {
 using namespace fable;
 namespace {
-const std::array<uint32_t,8> colors {0xff4de8ff,0xffffa14d,0xffb18cff,0xff7ef0a6,0xffff72b0,0xffffdd6b,0xff6f9dff,0xffff8466};
+const std::array<uint32_t,8> colors {0xff6fd0e6,0xffe8c27e,0xffc3a8ee,0xff7ef0a6,0xffff72b0,0xffffdd6b,0xff6f9dff,0xffff8466};
 void curve(juce::Graphics& g,const std::vector<AutoPoint>& points,int len,juce::Rectangle<float> area,juce::Colour color) {
     if (!autoedit::audible(points,len)) { g.setColour(col::textDim); g.drawHorizontalLine((int)area.getCentreY(),area.getX(),area.getRight()); return; }
     juce::Path path;

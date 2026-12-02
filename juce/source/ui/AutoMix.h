@@ -29,6 +29,7 @@ class AutoEqLearner {
 public:
     static constexpr double kLearnSeconds = 8, kTimeoutSeconds = 30;
     static constexpr int kFftSize = 16384;
+    static constexpr int kHopSize = kFftSize / 2; // 50% COLA overlap
 
     AutoEqLearner(AutoEqSource, ParameterSource, juce::String prefix, double sampleRate);
     ~AutoEqLearner();
@@ -38,7 +39,7 @@ public:
     double progress() const { return progress_; }
     // LEARN / STOP toggle.
     void learn();
-    // Pull new tap frames; finishes on 8 s of sound or the timeout.
+    // Non-blocking message-thread poll: wakes background FFT worker & swaps finished result.
     void poll();
     void stop();
 
@@ -58,6 +59,9 @@ public:
     static juce::StringArray eqKeys();
 
 private:
+    class Worker;
+    void stopInternal(bool finish);
+    void adoptWorkerResult();
     void refit();
     juce::String id(const juce::String& key) const { return prefix_ + key; }
     AutoEqSource source_;
@@ -65,14 +69,9 @@ private:
     juce::String prefix_;
     double sampleRate_;
     std::string reference_;
-    double amount_ = 0.8, progress_ = 0, started_ = 0;
+    double amount_ = 0.8, progress_ = 0;
     bool learning_ = false;
-    std::unique_ptr<fable::automix::SpectrumCapture> capture_;
-    std::vector<fable::automix::EqBand> colour_;
-    bool removeColour_ = false;
-    uint64_t cursor_ = 0;
-    std::vector<float> pending_, spectrum_;
-    int filled_ = 0;
+    std::unique_ptr<Worker> worker_;
     std::optional<std::vector<double>> levels_;
     std::optional<fable::automix::EqFit> fit_;
     std::map<juce::String, float> undo_;
@@ -120,7 +119,7 @@ private:
     double depth_ = 1, progress_ = 0, started_ = 0;
     bool learning_ = false, learned_ = false;
     uint64_t cursor_ = 0;
-    std::vector<float> pending_;
+    std::vector<float> pending_, chunk_;
     int audible_ = 0;
     std::vector<double> blocks_, learnedBlocks_;
     std::vector<std::vector<float>> traces_, learnedTraces_;

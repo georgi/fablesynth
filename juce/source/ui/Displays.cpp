@@ -239,7 +239,7 @@ void LfoView::paint(juce::Graphics& g) {
         for (const auto& pt : points) {
             const float x = pad + (float)(pt.t / lfoshape::kLane) * W, y = mid - (float)(pt.v * 2 - 1) * amp * 0.9f;
             const juce::Rectangle<float> box(x - 3, y - 3, 6, 6);
-            g.setColour(juce::Colour(0xff07090e));
+            g.setColour(juce::Colour(0xff070708));
             if (pt.hold) g.fillRect(box.reduced(0.5f)); else g.fillEllipse(box);
             g.setColour(accent);
             if (pt.hold) g.drawRect(box.reduced(0.5f), 1.2f); else g.drawEllipse(box, 1.2f);

@@ -143,7 +143,7 @@ void TableThumb::paint(juce::Graphics& g) {
 
 // ============================ FrameStrip ============================
 FrameStrip::FrameStrip() {
-    addBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+    addBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
     addBtn.setColour(juce::TextButton::textColourOffId, col::acA);
     addBtn.onClick = [this] { if (onAdd) onAdd(); };
     addAndMakeVisible(addBtn);
@@ -214,12 +214,12 @@ WavetableEditor::LibRow::LibRow(bool factory, juce::Colour accent) : accentColou
     sub.setInterceptsMouseClicks(false, false);
     addAndMakeVisible(sub);
     renameField.setFont(monoFont(11.0f));
-    renameField.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff0a0d13));
+    renameField.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff0a0a0b));
     renameField.setColour(juce::TextEditor::textColourId, accent);
     renameField.setInputRestrictions(14);
     addChildComponent(renameField);
     for (auto* b : { &rename, &dup, &del }) {
-        b->setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+        b->setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
         b->setColour(juce::TextButton::textColourOffId, col::textDim);
     }
     addAndMakeVisible(dup);
@@ -259,7 +259,7 @@ WavetableEditor::WavetableEditor(WtUiModel& m) : model(m), drawPad(col::acA) {
 
     auto styleTab = [this](juce::TextButton& b, Tab t) {
         b.setClickingTogglesState(false);
-        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
         b.setColour(juce::TextButton::textColourOffId, col::textDim);
         b.onClick = [this, t] { setTab(t); };
         addAndMakeVisible(b);
@@ -268,7 +268,7 @@ WavetableEditor::WavetableEditor(WtUiModel& m) : model(m), drawPad(col::acA) {
     styleTab(tabDraw,  Tab::Draw);
 
     auto styleBtn = [this](juce::TextButton& b) {
-        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
         b.setColour(juce::TextButton::textColourOffId, col::text);
         addAndMakeVisible(b);
     };
@@ -282,7 +282,7 @@ WavetableEditor::WavetableEditor(WtUiModel& m) : model(m), drawPad(col::acA) {
     nameLabel.setColour(juce::Label::textColourId, col::textDim);
     addAndMakeVisible(nameLabel);
     nameField.setFont(monoFont(12.0f));
-    nameField.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff0a0d13));
+    nameField.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff0a0a0b));
     nameField.setColour(juce::TextEditor::textColourId, col::text);
     nameField.setInputRestrictions(14);
     addAndMakeVisible(nameField);
@@ -291,7 +291,7 @@ WavetableEditor::WavetableEditor(WtUiModel& m) : model(m), drawPad(col::acA) {
     styleBtn(fileBtn);
     fileBtn.onClick = [this] { chooseFile(); };
     auto styleMode = [this](juce::TextButton& modeButton, AudioMode audioMode) {
-        modeButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+        modeButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
         modeButton.setColour(juce::TextButton::textColourOffId, col::textDim);
         modeButton.onClick = [this, audioMode] { setMode(audioMode); };
         addAndMakeVisible(modeButton);
@@ -305,7 +305,7 @@ WavetableEditor::WavetableEditor(WtUiModel& m) : model(m), drawPad(col::acA) {
     addAndMakeVisible(fixedLabel);
     fixedField.setText("2048", juce::dontSendNotification);
     fixedField.setFont(monoFont(12.0f));
-    fixedField.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff0a0d13));
+    fixedField.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff0a0a0b));
     fixedField.setColour(juce::TextEditor::textColourId, col::text);
     fixedField.setInputRestrictions(6, "0123456789");
     fixedField.onTextChange = [this] { updatePreview(); };
@@ -349,7 +349,7 @@ WavetableEditor::WavetableEditor(WtUiModel& m) : model(m), drawPad(col::acA) {
 
     // draw tools — seed shapes, brush, snap.
     auto styleTool = [this](juce::TextButton& b) {
-        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
         b.setColour(juce::TextButton::textColourOffId, col::textDim);
         addChildComponent(b);
     };
@@ -372,7 +372,7 @@ WavetableEditor::WavetableEditor(WtUiModel& m) : model(m), drawPad(col::acA) {
     libTitle.setFont(dispFont(10.0f));
     libTitle.setColour(juce::Label::textColourId, col::textDim);
     addAndMakeVisible(libTitle);
-    newBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+    newBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
     newBtn.setColour(juce::TextButton::textColourOffId, col::text);
     newBtn.onClick = [this] {
         std::vector<std::vector<float>> fs{ fable::frameFromDrawing(
@@ -388,7 +388,7 @@ WavetableEditor::WavetableEditor(WtUiModel& m) : model(m), drawPad(col::acA) {
     };
     addAndMakeVisible(newBtn);
     searchField.setFont(monoFont(11.0f));
-    searchField.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff07090e));
+    searchField.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff070708));
     searchField.setColour(juce::TextEditor::textColourId, col::text);
     searchField.setTextToShowWhenEmpty("search tables", col::textDim);
     searchField.onTextChange = [this] { refreshLibrary(); };

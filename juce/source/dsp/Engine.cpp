@@ -10,11 +10,38 @@ static constexpr double PI = 3.14159265358979323846;
 static constexpr double LN2 = 0.6931471805599453;
 static const double DC_R = 0.9998; // DC-blocker pole at the 48 kHz reference (Finding 9: prepare() maps it to sr)
 
-static constexpr size_t slot(int index) { return (size_t)index; }
+static constexpr size_t slot(int index) noexcept { return (size_t)index; }
 template <typename T>
-static bool exactlyEqual(T a, T b) { return std::equal_to<T>{}(a, b); }
+static bool exactlyEqual(T a, T b) noexcept { return std::equal_to<T>{}(a, b); }
 template <typename T>
-static bool exactlyZero(T value) { return std::fpclassify(value) == FP_ZERO; }
+static bool exactlyZero(T value) noexcept { return std::fpclassify(value) == FP_ZERO; }
+
+// Defensive denormal & non-finite flush for recursive DSP state (SVF, formant,
+// comb, DC blocker, pink noise). Delegates to fable::flushDenormal from DriveOs.h.
+static inline double flushState(double x) noexcept {
+    return std::isfinite(x) ? flushDenormal(x) : 0.0;
+}
+
+// Precomputed 2048-point sine table (+1 guard sample) for the sine sub-oscillator:
+// linear interpolation gives -119 dB THD while avoiding per-sample std::sin().
+static constexpr int kSubSineSize = 2048;
+static const double* subSineTable() noexcept {
+    static const std::array<double, kSubSineSize + 1> tbl = [] {
+        std::array<double, kSubSineSize + 1> a{};
+        for (int i = 0; i < kSubSineSize; ++i)
+            a[(size_t)i] = std::sin(2.0 * PI * (double)i / (double)kSubSineSize);
+        a[kSubSineSize] = 0.0;
+        return a;
+    }();
+    return tbl.data();
+}
+static inline double subSineRead(const double* tbl, double ph) noexcept {
+    const double p = ph * (double)kSubSineSize;
+    const int i0 = (int)p;
+    const int idx = i0 & (kSubSineSize - 1);
+    const double frac = p - (double)i0;
+    return tbl[idx] + frac * (tbl[idx + 1] - tbl[idx]);
+}
 
 // Finding 6: chunk-invariant smoothers. Legacy applied a fixed coef per render
 // chunk (0.35 wavetable pos, 0.5 cutoff, per 128 samples at 48 kHz), so the
@@ -75,7 +102,7 @@ static constexpr double AMP_SLEW_SEC = 0.0003;
 static constexpr double VEL_SLEW_SEC = 0.004;
 
 // ---------------- Env ----------------
-void Env::set(double a, double d, double sus, double r, double sr) {
+void Env::set(double a, double d, double sus, double r, double sr) noexcept {
     s = sus;
     // sr is part of the key: hosts can re-prepare at a new sample rate, and the
     // coefficients below bake it in (the web worklet's sr is immutable).
@@ -91,12 +118,21 @@ void Env::set(double a, double d, double sus, double r, double sr) {
     }
 }
 // CURVE segment shapes (worklet envCurveExp/envRise/envFall): c = 0.5 is
-// linear and the exponent doubles every 12 % away from it.
-static double envCurveExp(double c) { return std::pow(2.0, std::abs(c - 0.5) * 100.0 / 12.0); }
-static double envRise(double x, double c, double p) { return c <= 0.5 ? std::pow(x, p) : 1 - std::pow(1 - x, p); }
-static double envFall(double x, double c, double p) { return c >= 0.5 ? std::pow(1 - x, p) : 1 - std::pow(x, p); }
+// linear (p == 1.0 fast path skips std::pow per sample) and the exponent
+// doubles every 12 % away from it.
+static inline double envCurveExp(double c) noexcept {
+    return exactlyEqual(c, 0.5) ? 1.0 : std::pow(2.0, std::abs(c - 0.5) * 100.0 / 12.0);
+}
+static inline double envRise(double x, double c, double p) noexcept {
+    if (exactlyEqual(p, 1.0)) return x;
+    return c <= 0.5 ? std::pow(x, p) : 1.0 - std::pow(1.0 - x, p);
+}
+static inline double envFall(double x, double c, double p) noexcept {
+    if (exactlyEqual(p, 1.0)) return 1.0 - x;
+    return c >= 0.5 ? std::pow(1.0 - x, p) : 1.0 - std::pow(x, p);
+}
 
-void Env::setModel(int model, double a, double d, double r, double hold, double ac, double dc, double rc, double sr) {
+void Env::setModel(int model, double a, double d, double r, double hold, double ac, double dc, double rc, double sr) noexcept {
     model_ = model;
     if (!model_) return;
     ia = 1 / std::max(1.0, a * sr); id = 1 / std::max(1.0, d * sr);
@@ -106,7 +142,7 @@ void Env::setModel(int model, double a, double d, double r, double hold, double 
     if (!exactlyEqual(rc, rc_)) { rc_ = rc; pr = envCurveExp(rc); }
 }
 // CURVE states: 1 attack, 6 hold, 2 decay, 3 sustain, 4 release, 5 steal fade.
-double Env::processCurve() {
+double Env::processCurve() noexcept {
     switch (state) {
         case 1:
             x += iaSoft > 0 ? iaSoft : ia;
@@ -135,7 +171,7 @@ double Env::processCurve() {
     }
     return level;
 }
-double Env::process() {
+double Env::process() noexcept {
     if (model_) return processCurve();
     switch (state) {
         case 1:
@@ -162,7 +198,7 @@ double Env::process() {
 }
 
 // ---------------- Lfo ----------------
-double Lfo::valueOff(int shape, double off, const float* shapeBlock) const {
+double Lfo::valueOff(int shape, double off, const float* shapeBlock) const noexcept {
     double p = phase + off;
     p -= std::floor(p);
     switch (shape) {
@@ -178,7 +214,7 @@ double Lfo::valueOff(int shape, double off, const float* shapeBlock) const {
 }
 // A one-shot LFO stops just before the end of its cycle and holds that value.
 static constexpr double LFO_ONESHOT_END = 1 - 1e-9;
-void Lfo::advance(double rate, int n, double sr, bool oneshot) {
+void Lfo::advance(double rate, int n, double sr, bool oneshot) noexcept {
     elapsed += n;
     // NaN guard (mirrors the web LFO): a non-finite rate must not latch a sticky
     // NaN phase that would never recover.
@@ -189,29 +225,36 @@ void Lfo::advance(double rate, int n, double sr, bool oneshot) {
 }
 
 // ---------------- FilterCore / FilterState ----------------
-void FilterCore::reset() {
+void FilterCore::reset() noexcept {
     for (auto& x : svf) x = 0;
     for (auto& x : fmt) x = 0;
     combW = 0;
-    cutSm = 0; osL.reset(); osR.reset();
+    cutSm = 0; cutLogSm = -1.0;
+    osL.reset(); osR.reset();
     driveMix = driveMixTarget = 0;
-    cutPrev = -1; combLenPrev = -1;
+    cutPrev = -1; k1Prev = -1.0; k2Prev = -1.0;
+    combLenPrev = -1;
+    for (auto& f : fmtFreqPrev) f = -1.0;
+    fmtKPrev = -1.0;
 }
 void FilterState::prepare(int combCapacity) {
-    const size_t n = (size_t)std::max(COMB_MIN_CAPACITY, combCapacity);
-    combL.assign(n, 0.0f);
-    combR.assign(n, 0.0f);
+    int cap = COMB_MIN_CAPACITY;
+    const int need = std::max(COMB_MIN_CAPACITY, combCapacity);
+    while (cap < need) cap <<= 1;
+    combL.assign((size_t)cap, 0.0f);
+    combR.assign((size_t)cap, 0.0f);
+    combMask = (uint32_t)(cap - 1);
     reset();
 }
-void FilterState::reset() {
+void FilterState::reset() noexcept {
     c.reset(); old.reset();
     std::fill(combL.begin(), combL.end(), 0.0f);
     std::fill(combR.begin(), combR.end(), 0.0f);
 }
 
 // ---------------- Voice ----------------
-void Voice::noteOn(int n, double v, double startPitch, long a, Rng& rng, Rng& modRng, bool randA, bool randB) {
-    note = n; vel = v; gate = true; age = a; pitch = startPitch;
+void Voice::noteOn(int n, double v, double startPitch, long a, Rng& rng, Rng& modRng, bool randA, bool randB) noexcept {
+    note = n; vel = v; gate = true; sustained = false; age = a; pitch = startPitch;
     velGain = 0.25 + 0.75 * v * v; velSm = -1;
     ampEnv.trigger(); modEnv.trigger(); modEnv2.trigger();
     lfo1.rng = &rng; lfo2.rng = &rng;
@@ -226,13 +269,14 @@ void Voice::noteOn(int n, double v, double startPitch, long a, Rng& rng, Rng& mo
         oB.phases[i] = randB ? rng.next() * SIZE : 0.0;
     }
     oA.mph = oB.mph = 0; oA.pCinc = oB.pCinc = -1;
+    oA.pModOff0 = oB.pModOff0 = -1;
     oA.warpSel = oB.warpSel = -1;
     oA.posSm = -1; oB.posSm = -1;
     oA.havePrev = false; oB.havePrev = false;
     oA.tableOwner.reset(); oB.tableOwner.reset();
     oldA.tableOwner.reset(); oldB.tableOwner.reset();
     oA.data = oB.data = oldA.data = oldB.data = nullptr;
-    subPhase = 0; subIncPrev = -1; ampFacPrev = -1;
+    subPhase = 0; subIncPrev = -1; subOnSm = -1.0; noiseOnSm = -1.0; ampFacPrev = -1;
     f1.reset(); f2.reset();
     dcxL = dcxR = dcyL = dcyR = 0;
     // A fresh note has nothing to crossfade from (finding J2).
@@ -246,22 +290,32 @@ void Voice::noteOn(int n, double v, double startPitch, long a, Rng& rng, Rng& mo
 // sample rate — every active voice is killed and all recursive per-voice state
 // (filters, DC blockers, pink noise, smoothers, ramps) is cleared, and the
 // fixed 48 kHz-reference per-sample coefficients are remapped to sr (Finding 9).
+static const std::array<uint8_t, NUM_PARAMS>& paramRampKind();
+
 void Engine::prepare(double sampleRate) {
     clearAutomation();
     subSquareTable();   // build the sub-square table off the audio thread
+    subSineTable();     // build the sub-sine table off the audio thread
+    (void)paramRampKind(); // pre-warm static ramp table off audio thread (RTSan)
     autoPlayer_.prepare();
     if (!sequenceAuto_) sequenceAuto_=std::make_unique<AutoBank>();
     sequenceAutoRunning_=false;
     sr_ = std::max(1.0, sampleRate);
-    // A comb at the documented 20 Hz minimum needs sr / 20 samples, plus a
-    // second fractional-read sample. Allocate here, while the host is
-    // preparing, so render() never grows a delay line.
-    combCapacity_ = std::max(COMB_MIN_CAPACITY, (int)std::ceil(sr_ / 20.0) + 2);
+    // A comb at the documented 20 Hz minimum needs sr / 20 samples plus 4-point
+    // Hermite headroom; round up to a power of two so reads wrap via bitmask.
+    int cap = COMB_MIN_CAPACITY;
+    const int minNeeded = (int)std::ceil(sr_ / 20.0) + 4;
+    while (cap < minNeeded) cap <<= 1;
+    combCapacity_ = cap;
     // Same analog pole at any rate: p' = p^(48k/sr); one-pole input gains are
-    // rescaled to keep the low-frequency gain, so the pink spectrum matches
+    // rescaled to keep the low-frequency gain, and pinkOutScale_ compensates the
+    // 1/sr white-noise PSD scaling so the in-band pink spectrum and RMS match
     // the 48 kHz reference (b[5]'s pole is negative — its DC gain is g/(1+p)).
     const double r = 48000.0 / sr_;
     dcR_ = std::pow(DC_R, r);
+    slewK_ = 1.0 - std::exp(-1.0 / (AMP_SLEW_SEC * sr_));
+    velK_ = 1.0 - std::exp(-1.0 / (VEL_SLEW_SEC * sr_));
+    onRampStep_ = 1.0 / std::max(1.0, 0.003 * sr_);
     static const double PP[6] = {0.99886, 0.99332, 0.969, 0.8665, 0.55, 0.7616};
     static const double PG[6] = {0.0555179, 0.0750759, 0.153852, 0.3104856, 0.5329522, 0.016898};
     for (int i = 0; i < 6; i++) {
@@ -269,14 +323,19 @@ void Engine::prepare(double sampleRate) {
         pinkG_[i] = i == 5 ? PG[5] * (1 + pinkP_[5]) / (1 + PP[5])
                            : PG[i] * (1 - pinkP_[i]) / (1 - PP[i]);
     }
+    pinkOutScale_ = 0.11 * std::sqrt(std::min(4.0, sr_ / 48000.0));
+    // Re-seed RNGs deterministically so re-prepare produces identical renders.
+    rng_.s = 0x9e3779b9u;
+    modRng_.s = 0x85ebca6bu;
     for (auto& v : voices_) {
         v.kill();
         v.f1.prepare(combCapacity_); v.f2.prepare(combCapacity_);
         v.dcxL = v.dcxR = v.dcyL = v.dcyR = 0;
         for (auto& x : v.pb) x = 0;
-        v.subPhase = 0; v.subIncPrev = -1; v.ampFacPrev = -1;
+        v.subPhase = 0; v.subIncPrev = -1; v.subOnSm = -1.0; v.noiseOnSm = -1.0; v.ampFacPrev = -1;
         v.oA.posSm = -1; v.oB.posSm = -1;
         v.oA.havePrev = false; v.oB.havePrev = false;
+        v.oA.pModOff0 = v.oB.pModOff0 = -1;
         v.oA.tableOwner.reset(); v.oB.tableOwner.reset();
         v.oldA.tableOwner.reset(); v.oldB.tableOwner.reset();
         v.oA.data = v.oB.data = v.oldA.data = v.oldB.data = nullptr;
@@ -288,6 +347,8 @@ void Engine::prepare(double sampleRate) {
     gLfo3_.rng = &modRng_; gLfo4_.rng = &modRng_;
     gLfo3_.reset(); gLfo4_.reset();
     for (int i = 0; i < 4; i++) { lfoShapePrev_[i] = -1; lfoXfRemain_[i] = 0; lfoXfLen_[i] = 0; }
+    sustain_ = false; heldN_ = 0; bend_ = 0; lastPitch_ = 60; clock_ = 0;
+    seqOffCount_ = 0; seqOnCount_ = 0; seqLastNote_ = -1;
     // No automation ramp across a re-prepare. Which array is the source of
     // truth depends on the path in use: paramTargets() for a host-automated
     // plugin, params()/setParams() for a preset load or the offline harness.
@@ -298,7 +359,47 @@ void Engine::prepare(double sampleRate) {
     collectRetiredTables();         // message thread: reclaim anything pending
 }
 
-double Engine::lfoHz(int base) const {
+// Non-destructive reset: clear all sounding voices, filters, delay tails and
+// re-seed RNGs deterministically without touching sample rate, allocations,
+// loaded wavetables, parameters, or sequencer content.
+void Engine::reset() noexcept {
+    rng_.s = 0x9e3779b9u;
+    modRng_.s = 0x85ebca6bu;
+    for (auto& v : voices_) {
+        v.kill();
+        v.f1.reset(); v.f2.reset();
+        v.dcxL = v.dcxR = v.dcyL = v.dcyR = 0;
+        for (auto& x : v.pb) x = 0;
+        v.subPhase = 0; v.subIncPrev = -1; v.subOnSm = -1.0; v.noiseOnSm = -1.0; v.ampFacPrev = -1;
+        v.fHave = false; v.fXfRemain = 0; v.aXfRemain = 0; v.bXfRemain = 0; v.subXfRemain = 0;
+        v.subShapePrev = -1; v.subShapeOld = -1;
+        v.oA.posSm = -1; v.oB.posSm = -1;
+        v.oA.havePrev = false; v.oB.havePrev = false;
+        v.oA.pCinc = v.oB.pCinc = -1; v.oA.pModOff0 = v.oB.pModOff0 = -1;
+        v.oA.tableIdx = -1; v.oB.tableIdx = -1; v.oA.wasOn = false; v.oB.wasOn = false;
+        v.oA.warpSel = v.oB.warpSel = -1;
+        v.oA.data = v.oB.data = v.oldA.data = v.oldB.data = nullptr;
+        v.lfo1.rng = &rng_; v.lfo2.rng = &rng_;
+        v.lfo3.rng = &modRng_; v.lfo4.rng = &modRng_;
+    }
+    gLfo1_.rng = &rng_; gLfo2_.rng = &rng_;
+    gLfo1_.reset(); gLfo2_.reset();
+    gLfo3_.rng = &modRng_; gLfo4_.rng = &modRng_;
+    gLfo3_.reset(); gLfo4_.reset();
+    for (int i = 0; i < 4; i++) { lfoShapePrev_[i] = -1; lfoXfRemain_[i] = 0; lfoXfLen_[i] = 0; }
+    sustain_ = false; heldN_ = 0; bend_ = 0; lastPitch_ = 60; clock_ = 0;
+    seqOffCount_ = 0; seqOnCount_ = 0; seqLastNote_ = -1;
+    fxMod_.fill(0.0);
+    for (double& g : gRate_) g = 1.0;
+    vizCut[0] = vizCut[1] = -1; vizA = vizB = -1; vizActive = 0; vizModAny = false;
+    std::fill(vizMod, vizMod + NUM_MOD_DESTS, 0.0);
+    if (smoothParams_) p_ = ps_ = pt_;
+    else               pt_ = ps_ = p_;
+    rampTarget_ = pt_;
+    rampLen_ = rampPos_ = 0;
+}
+
+double Engine::lfoHz(int base) const noexcept {
     if (!exactlyZero(p_[slot(base + LFO_SYNC)]))
         return (bpm_ / 60.0) * lfoDivFactor((int)p_[slot(base + LFO_SYNCRATE)]);
     return p_[slot(base + LFO_RATE)];
@@ -309,7 +410,7 @@ double Engine::lfoHz(int base) const {
 // starts on the downbeat; subsequent rate edits preserve phase. When
 // unsynced — or synced but stopped — it free-runs at its Hz so movement
 // continues. (Retrig LFOs are per-voice / note-aligned and skip this.)
-void Engine::updateGlobalLfo(Lfo& g, int base, double ppqChunk, int n, double rateMul) {
+void Engine::updateGlobalLfo(Lfo& g, int base, double ppqChunk, int n, double rateMul) noexcept {
     if (!exactlyZero(p_[slot(base + LFO_SYNC)]) && playing_) {
         double ph = g.clock.phase(ppqChunk, lfoDivFactor((int)p_[slot(base + LFO_SYNCRATE)]));
         if (ph < g.phase) g.hold = g.rng->next() * 2 - 1; // grid wrap -> new S&H value
@@ -398,7 +499,7 @@ static const std::array<uint8_t, NUM_PARAMS>& paramRampKind() {
     return kind;
 }
 
-void Engine::beginParamRamp() {
+void Engine::beginParamRamp() noexcept {
     if (!smoothParams_) return;
     if (pt_ == rampTarget_) return;
     ps_ = p_;                                  // where this target change starts
@@ -407,7 +508,7 @@ void Engine::beginParamRamp() {
     rampLen_ = std::max(1, (int)(PARAM_RAMP_MAX_SEC * sr_));
 }
 
-void Engine::smoothParams(int n) {
+void Engine::smoothParams(int n) noexcept {
     if (!smoothParams_) return;
     const auto& kind = paramRampKind();
     if (rampPos_ < rampLen_)
@@ -433,14 +534,14 @@ void Engine::advanceParamSmoothingForTesting(int n) {
     smoothParams(n);
 }
 
-void Engine::heldRemove(int n) {
+void Engine::heldRemove(int n) noexcept {
     int w = 0;
     for (int i = 0; i < heldN_; ++i) if (held_[(size_t)i] != n) held_[(size_t)w++] = held_[(size_t)i];
     heldN_ = w;
 }
 
 // Track held keys in either mode so a mono <-> poly flip strands no key.
-void Engine::noteOn(int n, double vel) {
+void Engine::noteOn(int n, double vel) noexcept {
     heldRemove(n);
     if (heldN_ == (int)held_.size()) heldRemove(held_[0]);
     held_[(size_t)heldN_++] = n;
@@ -448,7 +549,7 @@ void Engine::noteOn(int n, double vel) {
     else polyNoteOn(n, vel);
 }
 
-void Engine::monoNoteOn(int n, double vel) {
+void Engine::monoNoteOn(int n, double vel) noexcept {
     // The newest gated voice carries the mono line; release any others (they
     // can only exist right after a poly -> mono flip).
     Voice* voice = nullptr;
@@ -458,6 +559,7 @@ void Engine::monoNoteOn(int n, double vel) {
         if (v.age > voice->age) { voice->noteOff(); voice = &v; } else v.noteOff();
     }
     if (voice) {
+        voice->sustained = false;
         // Legato retunes only (renderVoice glides pitch toward note).
         if (p_[MASTER_LEGATO] > 0.5f) voice->note = n;
         else voice->retrigger(n, vel, modRng_);
@@ -467,20 +569,23 @@ void Engine::monoNoteOn(int n, double vel) {
     polyNoteOn(n, vel); // from silence: a normal trigger
 }
 
-void Engine::monoNoteOff(int n) {
+void Engine::monoNoteOff(int n) noexcept {
     for (auto& v : voices_) {
         if (v.hasPending && v.pendNote == n) v.hasPending = false;
         if (v.gate && v.note == n) {
             if (heldN_ > 0) { // fall back to the held note
                 const int back = held_[(size_t)heldN_ - 1];
+                v.sustained = false;
                 if (p_[MASTER_LEGATO] > 0.5f) v.note = back; else v.retrigger(back, v.vel, modRng_);
                 lastPitch_ = back;
+            } else if (sustain_) {
+                v.sustained = true;
             } else v.noteOff();
         }
     }
 }
 
-void Engine::polyNoteOn(int n, double vel) {
+void Engine::polyNoteOn(int n, double vel) noexcept {
     Voice* voice = nullptr;
     for (auto& v : voices_) if (v.gate && v.note == n) { voice = &v; break; }
     // Same note already queued behind a steal fade: replace it in place.
@@ -509,6 +614,7 @@ void Engine::polyNoteOn(int n, double vel) {
         voice->hasPending = true;
         voice->pendAge = clock_++;
         voice->gate = false;
+        voice->sustained = false;
         voice->ampEnv.state = 5;
     } else {
         voice->noteOn(n, vel, start, clock_++, rng_, modRng_,
@@ -516,19 +622,45 @@ void Engine::polyNoteOn(int n, double vel) {
     }
 }
 
-void Engine::noteOff(int n) {
+void Engine::noteOff(int n) noexcept {
     heldRemove(n);
     if (p_[MASTER_MONO] > 0.5f) { monoNoteOff(n); return; }
     for (auto& v : voices_) {
         // A note released before its steal fade finished must not start at all.
         if (v.hasPending && v.pendNote == n) v.hasPending = false;
-        if (v.gate && v.note == n) v.noteOff();
+        if (v.gate && v.note == n) {
+            if (sustain_) v.sustained = true;
+            else v.noteOff();
+        }
+    }
+}
+
+void Engine::sustainPedal(bool down) noexcept {
+    if (down == sustain_) return;
+    sustain_ = down;
+    if (!down) {
+        for (auto& v : voices_) {
+            if (v.sustained) {
+                v.sustained = false;
+                if (v.gate) v.noteOff();
+            }
+        }
+    }
+}
+
+void Engine::allNotesOff() noexcept {
+    heldN_ = 0;
+    sustain_ = false;
+    for (auto& v : voices_) {
+        v.hasPending = false;
+        v.sustained = false;
+        if (v.gate) v.noteOff();
     }
 }
 
 // ---------------- note sequencer (worklet.js seqRead/seqGateOff/seqFire) ----------------
 
-void Engine::seqPlay() {
+void Engine::seqPlay() noexcept {
     if (hostClipMode_) return;     // hosted clip owns the transport
     if (seqHostPlaying_) return;   // host owns the transport while rolling
     seqGateOff();                  // restarting must not orphan an old gate
@@ -542,23 +674,23 @@ void Engine::seqPlay() {
 
 // ---------------- melodic POLY (worklet.js) ----------------
 
-double Engine::polyDuration(const SequenceRhythm& r, double bpm) const {
+double Engine::polyDuration(const SequenceRhythm& r, double bpm) const noexcept {
     return 60.0 / std::max(60.0, std::min(200.0, bpm > 0 ? bpm : 120.0)) * sr_
          * (r.fit ? (double)r.cycleBeats / r.steps : .25);
 }
 
-double Engine::polyFrame(const SequenceRhythm& r, long k, double dur, double swing) {
+double Engine::polyFrame(const SequenceRhythm& r, long k, double dur, double swing) noexcept {
     return (double)k * dur + (!r.fit && (k & 1) ? std::min(1.0, std::max(0.0, swing)) * SEQ_SWING_MAX * dur : 0.0);
 }
 
 // polyPhase(..., Math.ceil): the first boundary at or after `elapsed`.
-long Engine::polyPhaseCeil(const SequenceRhythm& r, double elapsed, double dur, double swing) {
+long Engine::polyPhaseCeil(const SequenceRhythm& r, double elapsed, double dur, double swing) noexcept {
     long k = std::max(0L, (long)std::floor(elapsed / dur));
     if (polyFrame(r, k, dur, swing) > elapsed + 1e-6) k = std::max(0L, k - 1);
     return polyFrame(r, k, dur, swing) >= elapsed - 1e-6 ? k : k + 1;
 }
 
-void Engine::setSequenceRhythm(const SequenceRhythm& r) {
+void Engine::setSequenceRhythm(const SequenceRhythm& r) noexcept {
     if (hostClipMode_ || !validSequenceRhythm(r)) return;
     const SequenceRhythm old = seqRhythm_;
     seqRhythm_ = r;
@@ -578,13 +710,13 @@ void Engine::setSequenceRhythm(const SequenceRhythm& r) {
         const double dur = polyDuration(grid, bpm);
         const long k = polyPhaseCeil(grid, seqSongPos_, dur, sw);
         seqStep_ = (int)(k % SEQ_STEPS) - 1;
-        seqChainPos_ = (int)((k / SEQ_STEPS) % (long)seqChain_.size());
+        seqChainPos_ = (int)((k / SEQ_STEPS) % (long)seqChainLen_);
         seqToNext_ = polyFrame(grid, k, dur, sw) - seqSongPos_;
     }
 }
 
 // polyEmit: the source cell of bar one gates for its own duration.
-void Engine::polyEmit(long k, double dur) {
+void Engine::polyEmit(long k, double dur) noexcept {
     const SeqReadStep st = readSeqStep(seqPats_.data(), 0, polySource(seqRhythm_, k));
     if (!st.on || !seqEnabled_) return;
     int root = (int)p_[SEQ_ROOT];
@@ -596,7 +728,7 @@ void Engine::polyEmit(long k, double dur) {
     seqScheduleOff(n, st.duration * dur);
 }
 
-void Engine::polyFire(double bpm) {
+void Engine::polyFire(double bpm) noexcept {
     const long k = polyK_++;
     const double dur = polyDuration(seqRhythm_, bpm);
     polyEmit(k, dur);
@@ -606,30 +738,30 @@ void Engine::polyFire(double bpm) {
     seqToNext_ += polyFrame(seqRhythm_, k + 1, dur, sw) - polyFrame(seqRhythm_, k, dur, sw);
 }
 
-void Engine::seqStop() {
+void Engine::seqStop() noexcept {
     seqPlaying_ = false;
     seqStep_ = -1;
     seqGateOff();                    // worklet 'stop' gates off every sounding note
 }
 
-void Engine::setSeqPatterns(const uint8_t* data, int n) {
+void Engine::setSeqPatterns(const uint8_t* data, int n) noexcept {
     if (data && n == (int)seqPats_.size())
         std::copy(data, data + n, seqPats_.begin());
 }
 
-void Engine::setSeqChain(const int* list, int n) {
+void Engine::setSeqChain(const int* list, int n) noexcept {
     if (!list || n <= 0) return;
-    seqChain_.assign(list, list + n);
-    for (int& c : seqChain_)
-        c = std::max(0, std::min(SEQ_NPATTERNS - 1, c));
-    seqChainPos_ = std::min(seqChainPos_, (int)seqChain_.size() - 1);
+    seqChainLen_ = std::max(1, std::min(SEQ_NPATTERNS, n));
+    for (int i = 0; i < seqChainLen_; ++i)
+        seqChain_[(size_t)i] = std::max(0, std::min(SEQ_NPATTERNS - 1, list[i]));
+    seqChainPos_ = std::min(seqChainPos_, seqChainLen_ - 1);
 }
 
-void Engine::setBpmOverride(double bpm) {
+void Engine::setBpmOverride(double bpm) noexcept {
     bpmOverride_ = bpm > 0 ? bpm : 0;
 }
 
-double Engine::seqEffectiveBpm() const {
+double Engine::seqEffectiveBpm() const noexcept {
     if (bpmOverride_ > 0) return bpmOverride_;
     double pbpm = !exactlyZero(p_[SEQ_BPM]) ? (double)p_[SEQ_BPM] : 120.0;
     return std::min(200.0, std::max(60.0, pbpm));
@@ -649,7 +781,7 @@ Engine::SeqReadStep Engine::readSeqStep(const uint8_t* pats, int pat, int s) {
 
 // Gate off every sounding sequencer note (worklet seqGateOff): used on
 // stop, clip swap and clip stop. Drains the per-note off queue.
-void Engine::seqGateOff() {
+void Engine::seqGateOff() noexcept {
     for (int i = 0; i < seqOffCount_; ++i) noteOff(seqOff_[i].note);
     seqOffCount_ = 0;
     seqOnCount_ = 0;
@@ -659,7 +791,7 @@ void Engine::seqGateOff() {
 // Per-note off queue (worklet seqScheduleOff). A retriggered pitch supersedes
 // any pending off for it (one voice per note), so overlapping DIFFERENT notes
 // ring concurrently while a repeated pitch takes the new duration.
-void Engine::seqScheduleOff(int note, double remaining) {
+void Engine::seqScheduleOff(int note, double remaining) noexcept {
     int w = 0;                       // de-dup by note value (swap-remove)
     for (int i = 0; i < seqOffCount_; ++i)
         if (seqOff_[i].note != note) seqOff_[w++] = seqOff_[i];
@@ -679,7 +811,7 @@ void Engine::seqScheduleOff(int note, double remaining) {
 
 // Smallest pending-off remaining (-1 when nothing is scheduled). The render
 // loop splits a block at this sample so each off lands on its exact frame.
-double Engine::seqEarliestOff() const {
+double Engine::seqEarliestOff() const noexcept {
     double m = -1.0;
     for (int i = 0; i < seqOffCount_; ++i)
         if (m < 0.0 || seqOff_[i].remaining < m) m = seqOff_[i].remaining;
@@ -689,7 +821,7 @@ double Engine::seqEarliestOff() const {
 // Shared step-fire body (worklet seqFire). noteOn then schedule this note's
 // own gate-off at st.duration 16th-steps — no seqGateOff first, so a note can
 // overlap the next step's note when its duration extends past it.
-void Engine::setArp(const ArpPattern& a) {
+void Engine::setArp(const ArpPattern& a) noexcept {
     if (hostClipMode_) return;
     const bool changed = a.enabled != arp_.enabled;
     if (changed || (a.enabled && !arpHasNotes(a))) seqGateOff();
@@ -697,7 +829,7 @@ void Engine::setArp(const ArpPattern& a) {
     if (changed || a.rate != arp_.rate) seqHostSynced_ = false;
     arp_ = a;
 }
-void Engine::arpFire(const ArpPattern& a, int s, double interval) {
+void Engine::arpFire(const ArpPattern& a, int s, double interval) noexcept {
     s %= std::max(1, a.length);
     if (a.comp) {
         // Comp (worklet compFire): a tied step keeps sounding; any other step
@@ -724,7 +856,7 @@ void Engine::arpFire(const ArpPattern& a, int s, double interval) {
         seqScheduleOff(note, interval * a.gate);
     }
 }
-void Engine::seqFireAt(int s, int pat, int /*patNext*/, double dur) {
+void Engine::seqFireAt(int s, int pat, int /*patNext*/, double dur) noexcept {
     const SeqReadStep st = readSeqStep(seqPats_.data(), pat, s);
     if (st.on && seqEnabled_) {
         int root = (int)p_[SEQ_ROOT];
@@ -742,7 +874,7 @@ void Engine::seqFireAt(int s, int pat, int /*patNext*/, double dur) {
 // Only the byte source differs — the clip layout (flags, note, oct+1 per
 // lane) is byte-identical to a seq pattern, so readSeqStep() reads it with
 // the clip's bar standing in for `pat`.
-void Engine::clipFireAt(int abs) {
+void Engine::clipFireAt(int abs) noexcept {
     if (clipHost_.arp().enabled) { arpFire(clipHost_.arp(), abs, clipHost_.stepInterval(abs)); return; }
     const uint8_t* clip = clipHost_.clipData();
     const int bar = abs / SEQ_STEPS;
@@ -773,7 +905,7 @@ void Engine::clipFireAt(int abs) {
 
 // worklet seqFire — internal clock: real-sample step durations, swing delays
 // odd 16ths by swing * SEQ_SWING_MAX of a step.
-void Engine::seqFire() {
+void Engine::seqFire() noexcept {
     const double bpm = seqEffectiveBpm();
     if (arp_.enabled) {
         const int s = (seqStep_ + 1) % arp_.length;
@@ -785,11 +917,11 @@ void Engine::seqFire() {
     const double swing = std::min(1.0, std::max(0.0, (double)p_[SEQ_SWING]));
     if (seqStep_ + 1 >= SEQ_STEPS) {               // bar wrap advances the chain
         seqStep_ = -1;
-        seqChainPos_ = (seqChainPos_ + 1) % (int)seqChain_.size();
+        seqChainPos_ = (seqChainPos_ + 1) % seqChainLen_;
     }
     const int s = seqStep_ + 1;
     const int pat = seqChain_[(size_t)seqChainPos_];
-    const int patNext = seqChain_[(size_t)((seqChainPos_ + 1) % (int)seqChain_.size())];
+    const int patNext = seqChain_[(size_t)((seqChainPos_ + 1) % seqChainLen_)];
     seqFireAt(s, pat, patNext, dur);
     const double offNow = (s % 2 == 1) ? swing * SEQ_SWING_MAX * dur : 0.0;
     const int sNext = (s + 1) % SEQ_STEPS;
@@ -803,7 +935,7 @@ void Engine::seqFire() {
 
 // ---------------- host transport lock (BassEngine scheme) ----------------
 
-void Engine::setSeqHostTransport(double ppq, double bpm, bool playing) {
+void Engine::setSeqHostTransport(double ppq, double bpm, bool playing) noexcept {
     if (!std::isfinite(ppq)) ppq = 0;
     if (!(std::isfinite(bpm) && bpm > 1.0)) bpm = 120;
     if (playing && !seqHostPlaying_) {
@@ -823,7 +955,7 @@ void Engine::setSeqHostTransport(double ppq, double bpm, bool playing) {
     seqHostBpm_ = bpm;
 }
 
-double Engine::seqHostStepPpq(long k) const {
+double Engine::seqHostStepPpq(long k) const noexcept {
     const double swing = std::min(1.0, std::max(0.0, (double)p_[SEQ_SWING]));
     if (polyOn()) {                            // POLY on the host clock: same boundaries, in beats
         const double beats = seqRhythm_.fit ? (double)seqRhythm_.cycleBeats / seqRhythm_.steps : .25;
@@ -833,7 +965,7 @@ double Engine::seqHostStepPpq(long k) const {
     return (double)k * rate + ((k & 1) ? swing * SEQ_SWING_MAX * rate : 0.0);
 }
 
-void Engine::seqHostResync() {
+void Engine::seqHostResync() noexcept {
     const double unit = polyOn() ? (seqRhythm_.fit ? (double)seqRhythm_.cycleBeats / seqRhythm_.steps : .25)
                       : arp_.enabled ? arp_.rate : .25;
     long k = (long)std::floor(seqHostPpq_ / unit) - 1;
@@ -843,7 +975,7 @@ void Engine::seqHostResync() {
     seqHostSynced_ = true;
 }
 
-void Engine::seqFireHostStep(long k) {
+void Engine::seqFireHostStep(long k) noexcept {
     const int  s   = (int)(k % SEQ_STEPS);
     if (arp_.enabled) {
         const int as = (int)(k % arp_.length);
@@ -855,9 +987,9 @@ void Engine::seqFireHostStep(long k) {
         seqStep_ = polySource(seqRhythm_, k); seqChainPos_ = 0; return;
     }
     const long bar = k / SEQ_STEPS;
-    seqChainPos_ = (int)(bar % (long)seqChain_.size());
+    seqChainPos_ = (int)(bar % (long)seqChainLen_);
     const int pat = seqChain_[(size_t)seqChainPos_];
-    const int patNext = seqChain_[(size_t)((bar + 1) % (long)seqChain_.size())];
+    const int patNext = seqChain_[(size_t)((bar + 1) % (long)seqChainLen_)];
     const double dur = (60.0 / seqHostBpm_ / 4.0) * sr_;
     seqFireAt(s, pat, patNext, dur);
 }
@@ -875,7 +1007,7 @@ static constexpr double FM_MAX_CYCLES = 2, SYNCWIN_GAIN = 1.63, WARP_MIP_MAX = 1
 // Oscillator start phase: random, except for a single-voice FM/AM/RM carrier.
 // That one starts at phase 0 with its modulator, so every note has the same
 // carrier/modulator phase relation and therefore the same timbre.
-bool Engine::phaseRand(int wbase, int base) const {
+bool Engine::phaseRand(int wbase, int base) const noexcept {
     return !((int)p_[slot(wbase)] >= WARP_FM && (int)p_[slot(base + OSC_UNISON)] <= 1);
 }
 
@@ -883,9 +1015,9 @@ bool Engine::phaseRand(int wbase, int base) const {
 // `wantMod` keeps a silent oscillator's table state alive, because the other
 // oscillator reads it as an FM/AM/RM modulator (o.modOk).
 bool Engine::setupOsc(OscState& o, int base, int wbase, int obase, Voice& v, const double* pm,
-                      double mPitch, double mPan, int n, bool wantMod) {
+                      double mPitch, double mPan, int n, bool wantMod) noexcept {
     o.modOk = false;
-    if (!wantMod) o.pCinc = -1;
+    if (!wantMod) { o.pCinc = -1; o.pModOff0 = -1; }
     if (p_[slot(base + OSC_ON)] < 0.5) return false;
     int ti = (int)p_[slot(base + OSC_TABLE)];
     if (ti < 0 || ti >= (int)curTables_->size()) return false;
@@ -1023,29 +1155,57 @@ bool Engine::setupOsc(OscState& o, int base, int wbase, int obase, Voice& v, con
 }
 
 // Render the oscillator's modulator signal for the other oscillator's FM/AM/RM
-// warp: one undetuned, unwarped voice of its current table frame.
-void Engine::renderMod(OscState& o, float* out, int n) {
+// warp: one undetuned, unwarped voice of its current table frame, with per-sample
+// morph ramp and mip crossfade.
+void Engine::renderMod(OscState& o, float* out, int n) noexcept {
     const float* data = o.data; const int mask = o.mask, size = o.size;
-    const int off0 = o.off0, off1 = o.off1; const double ft = o.ft;
-    const double inc1 = o.cinc;
-    const double inc0 = o.pCinc > 0 ? o.pCinc : inc1;
-    const double dInc = (inc1 - inc0) / n;
+    if (!data || size <= 0 || n <= 0) { std::fill(out, out + std::max(0, n), 0.0f); return; }
+    const int off0 = o.off0, off1 = o.off1;
+    const double invN = 1.0 / n;
+    const double ft1 = o.ft;
+    const double ft0 = (o.pModOff0 == off0) ? o.pModFt : ft1;
+    const double dFt = (ft1 - ft0) * invN;
+    const double blend = o.mipBlend;
+    const bool fine = blend >= 0.001;
+    const int off0b = o.off0b, off1b = o.off1b;
+    const double inc1 = (std::isfinite(o.cinc) && o.cinc >= 0.0 && o.cinc < size) ? o.cinc : 0.0;
+    const double inc0 = (o.pCinc > 0.0 && std::isfinite(o.pCinc) && o.pCinc < size) ? o.pCinc : inc1;
+    const double dInc = (inc1 - inc0) * invN;
     double ph = wrapOscPhase(o.mph, size);
-    for (int i = 0; i < n; i++) {
-        int idx = (int)ph & mask;
-        double frac = ph - idx;
-        int im1 = (idx - 1) & mask, i2 = (idx + 1) & mask, i3 = (idx + 2) & mask;
-        double s0 = rdH(data, off0, im1, idx, i2, i3, frac);
-        out[i] = (float)(s0 + ft * (rdH(data, off1, im1, idx, i2, i3, frac) - s0));
-        ph = wrapOscPhase(ph + inc0 + dInc * i, size);
+    if (!fine) {
+        for (int i = 0; i < n; i++) {
+            const int idx = (int)ph & mask;
+            const double frac = ph - idx;
+            const int im1 = (idx - 1) & mask, i2 = (idx + 1) & mask, i3 = (idx + 2) & mask;
+            const double s0 = rdH(data, off0, im1, idx, i2, i3, frac);
+            out[i] = (float)(s0 + (ft0 + dFt * i) * (rdH(data, off1, im1, idx, i2, i3, frac) - s0));
+            ph += inc0 + dInc * i;
+            if (ph >= size) ph -= size;
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            const int idx = (int)ph & mask;
+            const double frac = ph - idx;
+            const int im1 = (idx - 1) & mask, i2 = (idx + 1) & mask, i3 = (idx + 2) & mask;
+            const double ftN = ft0 + dFt * i;
+            const double sc0 = rdH(data, off0, im1, idx, i2, i3, frac);
+            const double sc = sc0 + ftN * (rdH(data, off1, im1, idx, i2, i3, frac) - sc0);
+            const double sf0 = rdH(data, off0b, im1, idx, i2, i3, frac);
+            const double sf = sf0 + ftN * (rdH(data, off1b, im1, idx, i2, i3, frac) - sf0);
+            out[i] = (float)(sc + blend * (sf - sc));
+            ph += inc0 + dInc * i;
+            if (ph >= size) ph -= size;
+        }
     }
-    o.mph = ph;
+    o.mph = wrapOscPhase(ph, size);
     o.pCinc = inc1;
+    o.pModFt = ft1;
+    o.pModOff0 = off0;
 }
 
 // One interpolated read of the oscillator's current frame pair at `ph`
 // samples, with the mip crossfade. For the few reads outside the main loops.
-static inline double readFrame(const OscState& o, double ph, double ft) {
+static inline double readFrame(const OscState& o, double ph, double ft) noexcept {
     const float* data = o.data; const int mask = o.mask;
     const int ii = (int)ph, idx = ii & mask; const double f = ph - ii;
     const int im1 = (idx - 1) & mask, i2 = (idx + 1) & mask, i3 = (idx + 2) & mask;
@@ -1063,10 +1223,11 @@ static inline double readFrame(const OscState& o, double ph, double ft) {
 // AM, RM). The map parameter ramps across the chunk like the increments do.
 // `mod` is the other oscillator's signal for FM/AM/RM. Mirrors renderOscWarp
 // in worklet.js.
-void Engine::renderOscWarp(OscState& o, float* tmpL, float* tmpR, int n, const float* mod) {
+void Engine::renderOscWarp(OscState& o, float* tmpL, float* tmpR, int n, const float* mod) noexcept {
     static const float kNoMod[128] = {0};
     if (!mod) mod = kNoMod;
     const float* data = o.data; const int mask = o.mask, size = o.size;
+    if (!data || size <= 0 || n <= 0) return;
     const double invN = 1.0 / n, invSize = 1.0 / size;
     const bool rp = o.havePrev && o.pUni == o.uni;
     const double ft1 = o.ft;
@@ -1081,8 +1242,8 @@ void Engine::renderOscWarp(OscState& o, float* tmpL, float* tmpR, int n, const f
     const double dW = (w1 - w0) * invN;
     for (int u = 0; u < o.uni; u++) {
         double ph = wrapOscPhase(o.phases[u], size);
-        const double inc1 = o.incs[u];
-        const double inc0 = rp ? o.pIncs[u] : inc1;
+        const double inc1 = (std::isfinite(o.incs[u]) && o.incs[u] >= 0.0 && o.incs[u] < size) ? o.incs[u] : 0.0;
+        const double inc0 = (rp && std::isfinite(o.pIncs[u]) && o.pIncs[u] >= 0.0 && o.pIncs[u] < size) ? o.pIncs[u] : inc1;
         const double dInc = (inc1 - inc0) * invN;
         const double gl1 = o.gl[u] * g, gr1 = o.gr[u] * g;
         const double gl0 = rp ? (double)o.pGl[u] : gl1, gr0 = rp ? (double)o.pGr[u] : gr1;
@@ -1115,8 +1276,40 @@ void Engine::renderOscWarp(OscState& o, float* tmpL, float* tmpR, int n, const f
                     else { const double x = 2 - 2 * pn; q = 1 - (0.5 * x) / (x + w * (1 - x)); }
                     break;
                 case WARP_ASYM: q = pn / (pn + w * (1 - pn)); break;
-                case WARP_PWM: q = pn < w ? pn / w : 1; break;
-                case WARP_MIRROR: q = pn < w ? pn / w : (1 - pn) / (1 - w); break;
+                case WARP_PWM: {
+                    // C1 circle-continuous quadratic fillet at pn = w and pn = 0/1
+                    // with half-width proportional to inc / size (eliminates harsh
+                    // high-pitch foldback while remaining exact at neutral w == 1).
+                    if (w >= 1.0 - 1e-9) { q = pn; break; }
+                    const double h = std::min(1.5 * inc * invSize, 0.5 * std::min(w, 1.0 - w));
+                    if (h <= 1e-12) { q = pn < w ? pn / w : 1.0; break; }
+                    const double inv4hw = 1.0 / (4.0 * h * w);
+                    if (pn < h) { const double t = pn + h; q = t * t * inv4hw; }
+                    else if (pn <= w - h) { q = pn / w; }
+                    else if (pn < w + h) { const double t = (w + h) - pn; q = 1.0 - t * t * inv4hw; }
+                    else if (pn <= 1.0 - h) { q = 1.0; }
+                    else { const double t = pn - (1.0 - h); q = t * t * inv4hw; }
+                    break;
+                }
+                case WARP_MIRROR: {
+                    // C1 circle-continuous quadratic fillet at pn = w and pn = 0/1
+                    // with half-width proportional to inc / size.
+                    const double h = std::min(1.5 * inc * invSize, 0.5 * std::min(w, 1.0 - w));
+                    if (h <= 1e-12) { q = pn < w ? pn / w : (1.0 - pn) / (1.0 - w); break; }
+                    const double s1 = 1.0 / w, s2 = -1.0 / (1.0 - w), inv4h = 0.25 / h;
+                    if (pn < h || pn > 1.0 - h) {
+                        const double t = pn > 1.0 - h ? (pn - (1.0 - h)) : (pn + h);
+                        q = -h * s2 + (s2 + (s1 - s2) * t * inv4h) * t;
+                    } else if (pn <= w - h) {
+                        q = pn * s1;
+                    } else if (pn < w + h) {
+                        const double t = pn - (w - h);
+                        q = (w - h) * s1 + (s1 + (s2 - s1) * t * inv4h) * t;
+                    } else {
+                        q = (1.0 - pn) * (-s2);
+                    }
+                    break;
+                }
                 case WARP_QUANT: q = std::floor(pn * w) / w; break;
                 case WARP_FM: q = pn + w * mod[i]; break;
                 case WARP_AM: amp = 1 - 0.5 * w + 0.5 * w * mod[i]; break;
@@ -1136,9 +1329,10 @@ void Engine::renderOscWarp(OscState& o, float* tmpL, float* tmpR, int n, const f
             s *= amp;
             tmpL[i] += (float)(s * (gl0 + dGl * i));
             tmpR[i] += (float)(s * (gr0 + dGr * i));
-            ph = wrapOscPhase(ph + inc, size);
+            ph += inc;
+            if (ph >= size) ph -= size;
         }
-        o.phases[u] = ph;
+        o.phases[u] = wrapOscPhase(ph, size);
         o.pIncs[u] = inc1;
         o.pGl[u] = (float)gl1; o.pGr[u] = (float)gr1;
     }
@@ -1154,9 +1348,10 @@ void Engine::renderOscWarp(OscState& o, float* tmpL, float* tmpR, int n, const f
 // change, and (for the morph fraction) when the frame pair switched — ft is a
 // fraction WITHIN a pair, so ramping it across a pair change would sweep the
 // wrong way. Table reads are cubic Hermite (Finding 10).
-void Engine::renderOsc(OscState& o, float* tmpL, float* tmpR, int n, const float* mod) {
+void Engine::renderOsc(OscState& o, float* tmpL, float* tmpR, int n, const float* mod) noexcept {
     if (o.warp) { renderOscWarp(o, tmpL, tmpR, n, mod); return; }
     const float* data = o.data; int mask = o.mask, size = o.size;
+    if (!data || size <= 0 || n <= 0) return;
     const double invN = 1.0 / n;
     const bool rp = o.havePrev && o.pUni == o.uni;
     const double ft1 = o.ft;
@@ -1167,8 +1362,8 @@ void Engine::renderOsc(OscState& o, float* tmpL, float* tmpR, int n, const float
     double blend = o.mipBlend;
     for (int u = 0; u < o.uni; u++) {
         double ph = wrapOscPhase(o.phases[u], size);
-        const double inc1 = o.incs[u];
-        const double inc0 = rp ? o.pIncs[u] : inc1;
+        const double inc1 = (std::isfinite(o.incs[u]) && o.incs[u] >= 0.0 && o.incs[u] < size) ? o.incs[u] : 0.0;
+        const double inc0 = (rp && std::isfinite(o.pIncs[u]) && o.pIncs[u] >= 0.0 && o.pIncs[u] < size) ? o.pIncs[u] : inc1;
         const double dInc = (inc1 - inc0) * invN;
         const double gl1 = o.gl[u] * g, gr1 = o.gr[u] * g;
         const double gl0 = rp ? (double)o.pGl[u] : gl1, gr0 = rp ? (double)o.pGr[u] : gr1;
@@ -1183,7 +1378,8 @@ void Engine::renderOsc(OscState& o, float* tmpL, float* tmpR, int n, const float
                 double s = s0 + (ft0 + dFt * i) * (s1 - s0);
                 tmpL[i] += (float)(s * (gl0 + dGl * i));
                 tmpR[i] += (float)(s * (gr0 + dGr * i));
-                ph = wrapOscPhase(ph + inc0 + dInc * i, size);
+                ph += inc0 + dInc * i;
+                if (ph >= size) ph -= size;
             }
         } else {
             const int off0b = o.off0b, off1b = o.off1b;
@@ -1201,10 +1397,11 @@ void Engine::renderOsc(OscState& o, float* tmpL, float* tmpR, int n, const float
                 double s = sc + blend * (sf - sc);
                 tmpL[i] += (float)(s * (gl0 + dGl * i));
                 tmpR[i] += (float)(s * (gr0 + dGr * i));
-                ph = wrapOscPhase(ph + inc0 + dInc * i, size);
+                ph += inc0 + dInc * i;
+                if (ph >= size) ph -= size;
             }
         }
-        o.phases[u] = ph;
+        o.phases[u] = wrapOscPhase(ph, size);
         o.pIncs[u] = inc1;
         o.pGl[u] = (float)gl1; o.pGr[u] = (float)gr1;
     }
@@ -1213,7 +1410,7 @@ void Engine::renderOsc(OscState& o, float* tmpL, float* tmpR, int n, const float
     o.havePrev = true;
 }
 
-void Engine::setupFilter(FilterCore& fs, int base, Voice& v, double e2, double mCut, const double* pm, int n) {
+void Engine::setupFilter(FilterCore& fs, int base, Voice& v, double e2, double mCut, const double* pm, int n) noexcept {
     int ftype = (int)p_[slot(base + FLT_TYPE)];
     fs.ftype = ftype;
     const double requestedDrive = pm[base + FLT_DRIVE];
@@ -1226,16 +1423,20 @@ void Engine::setupFilter(FilterCore& fs, int base, Voice& v, double e2, double m
     // pm so THEY remain modulatable; the base cutoff is read straight from p_.
     double fc = p_[slot(base + FLT_CUTOFF)] *
         std::pow(2.0, pm[base + FLT_ENV] * 4 * e2 + (pm[base + FLT_KEY] * (v.note - 60)) / 12.0 + mCut * 5.0);
+    if (!std::isfinite(fc)) fc = 20.0;
     fc = std::min(sr_ * 0.45, std::max(20.0, fc));
-    if (fs.cutSm <= 0) fs.cutSm = fc;
-    fs.cutSm += (fc - fs.cutSm) * smoothCoef(n, CUT_TAU * sr_);
-    double cut = fs.cutSm;
+    // Smooth cutoff perceptually in log2(Hz) space; keep fs.cutSm in Hz for vizCut.
+    const double fcLog = std::log2(fc);
+    if (fs.cutLogSm < 0.0) fs.cutLogSm = fcLog;
+    fs.cutLogSm += (fcLog - fs.cutLogSm) * smoothCoef(n, CUT_TAU * sr_);
+    const double cut = std::min(sr_ * 0.45, std::max(20.0, std::exp2(fs.cutLogSm)));
+    fs.cutSm = cut;
     fs.cutTarget = cut;                // runFilter ramps cutPrev -> cutTarget
     double res = std::min(0.999, std::max(0.0, pm[base + FLT_RES]));
 
     if (ftype <= 4) {
-        // SVF coefficients are recomputed per <=32-sample sub-block in
-        // runFilter from the ramped cutoff (Finding 7); only k is fixed here.
+        // SVF coefficients are recomputed per <=8-sample sub-block in
+        // runFilter from the log2-ramped cutoff and ramped damping k1/k2.
         fs.twoPole = ftype == 1;
         if (fs.twoPole) {
             // Finding B3. LP24 used to cascade two stages with the SAME k, so
@@ -1260,7 +1461,9 @@ void Engine::setupFilter(FilterCore& fs, int base, Voice& v, double e2, double m
         }
     } else if (ftype == 5) {
         double len = sr_ / cut;
-        len = std::min((double)combCapacity_ - 2, std::max(1.0, len));
+        // 4-point Hermite read needs len >= 2.0 (sr / (0.45 * sr) = 2.222) and
+        // upper headroom of 3 samples so taps never hit the live write slot.
+        len = std::min((double)combCapacity_ - 3.0, std::max(2.0, len));
         fs.combLen = len;
         fs.combFb = res * 0.97;
     } else {
@@ -1269,14 +1472,9 @@ void Engine::setupFilter(FilterCore& fs, int base, Voice& v, double e2, double m
         int vi = std::min(3, (int)pos);
         double fr = pos - vi;
         double q = 2 + res * 22;
+        fs.fmtK = 1.0 / q;
         for (int j = 0; j < 3; j++) {
-            double f0 = std::min(sr_ * 0.45, VOWELS[vi][j] + (VOWELS[vi + 1][j] - VOWELS[vi][j]) * fr);
-            double w0 = (2 * PI * f0) / sr_;
-            double alpha = std::sin(w0) / (2 * q);
-            double a0 = 1 + alpha;
-            fs.fc[j * 3]     = alpha / a0;
-            fs.fc[j * 3 + 1] = (-2 * std::cos(w0)) / a0;
-            fs.fc[j * 3 + 2] = (1 - alpha) / a0;
+            fs.fmtFreq[j] = std::min(sr_ * 0.45, std::max(20.0, VOWELS[vi][j] + (VOWELS[vi + 1][j] - VOWELS[vi][j]) * fr));
             fs.famp[j] = F_AMPS[j];
         }
     }
@@ -1288,16 +1486,19 @@ void Engine::setupFilter(FilterCore& fs, int base, Voice& v, double e2, double m
 // live pass writes. Over a 3 ms fade that is inaudible and it keeps the 32 kB
 // lines off the audio thread's copy path.
 void Engine::runFilter(FilterState& fs, FilterCore& c, bool writeComb,
-                       const float* inL, const float* inR, float* outL, float* outR, int n) {
+                       const float* inL, const float* inR, float* outL, float* outR, int n,
+                       bool forceEngageOs) noexcept {
     const double drive = c.drive;
     const double mix0 = c.driveMix;
     const double mix1 = c.driveMixTarget;
     // The drive stage (2x oversampler, see DriveOs.h) is in the path only while
-    // the saturator is active. At drive 0 with the ramp settled it is a bit-exact
-    // copy, so the drive-off sound is untouched.
-    const bool active = mix0 > 0.0 || mix1 > 0.0;
+    // the saturator is active (or while a parallel sibling filter is driven so
+    // both parallel branches keep identical phase response). At drive 0 with
+    // the ramp settled and no parallel sibling driven it is a bit-exact copy.
+    const bool satOn = mix0 > 0.0 || mix1 > 0.0;
+    const bool engage = satOn || forceEngageOs;
     double dg = 1, dcomp = 1, kF = 1, FpL = 0, FpR = 0;
-    if (active) {
+    if (satOn) {
         dg = 1 + drive * 7;
         dcomp = 1 / std::pow(dg, 0.55);
         kF = dcomp / dg;
@@ -1316,28 +1517,34 @@ void Engine::runFilter(FilterState& fs, FilterCore& c, bool writeComb,
     const double wStep = 1.0 / (kDriveOsRampSec * sr_);
     for (int i = 0; i < n; i++) {
         const double m = mix0 + (mix1 - mix0) * ((double)(i + 1) / n);
-        outL[i] = (float)c.osL.run(inL[i], active, active, m, wStep, satL);
-        outR[i] = (float)c.osR.run(inR[i], active, active, m, wStep, satR);
+        outL[i] = (float)c.osL.run(inL[i], engage, satOn, m, wStep, satL);
+        outR[i] = (float)c.osR.run(inR[i], engage, satOn, m, wStep, satR);
     }
     c.driveMix = mix1;
 
     int ftype = c.ftype;
     if (ftype <= 4) {
-        // Finding 7: cutoff ramps from the previous chunk's value across the
-        // chunk; SVF coefficients are recomputed per <=32-sample sub-block.
-        const double k1 = c.k1, k2 = c.k2;
+        // Cutoff ramps in log2(Hz) space and damping k1/k2 ramps linearly across
+        // the chunk; SVF coefficients are recomputed every <=8 samples.
+        const double k11 = c.k1, k21 = c.k2;
+        const double k10 = c.k1Prev > 0.0 ? c.k1Prev : k11;
+        const double k20 = c.k2Prev > 0.0 ? c.k2Prev : k21;
         const double c1c = c.cutTarget;
-        const double c0c = c.cutPrev > 0 ? c.cutPrev : c1c;
+        const double logC1 = std::log2(std::max(20.0, c1c));
+        const double logC0 = c.cutPrev > 0.0 ? std::log2(std::max(20.0, c.cutPrev)) : logC1;
         double* F = c.svf;
-        for (int at = 0; at < n; at += 32) {
-            const int m = std::min(32, n - at);
-            const double cut = c0c + (c1c - c0c) * ((double)(at + m) / n);
+        for (int at = 0; at < n; at += 8) {
+            const int m = std::min(8, n - at);
+            const double frac = (double)(at + m) / (double)n;
+            const double cut = std::min(sr_ * 0.45, std::max(20.0, std::exp2(logC0 + (logC1 - logC0) * frac)));
+            const double k1 = k10 + (k11 - k10) * frac;
+            const double k2 = k20 + (k21 - k20) * frac;
             const double gC = std::tan((PI * cut) / sr_);
-            const double a1 = 1 / (1 + gC * (gC + k1));
+            const double a1 = 1.0 / (1.0 + gC * (gC + k1));
             const double a2 = gC * a1, a3 = gC * a2;
             // Finding B3: LP24's second stage is critically damped, so it needs
             // its own coefficient set (k2 != k1); every other type has k2 == k1.
-            const double b1 = 1 / (1 + gC * (gC + k2));
+            const double b1 = 1.0 / (1.0 + gC * (gC + k2));
             const double b2 = gC * b1, b3 = gC * b2;
             auto runSvf = [&](float* buf, int o1, auto out) {
                 double ic1 = F[o1], ic2 = F[o1 + 1];
@@ -1350,7 +1557,7 @@ void Engine::runFilter(FilterState& fs, FilterCore& c, bool writeComb,
                     ic2 = 2 * v2 - ic2;
                     buf[i] = (float)out(x, v1, v2);
                 }
-                F[o1] = ic1; F[o1 + 1] = ic2;
+                F[o1] = flushState(ic1); F[o1 + 1] = flushState(ic2);
             };
             auto outV2 = [](double, double, double v2) { return v2; };
             switch (ftype) {
@@ -1383,58 +1590,106 @@ void Engine::runFilter(FilterState& fs, FilterCore& c, bool writeComb,
                         ic2 = 2 * v2 - ic2;
                         buf[i] = (float)v2;
                     }
-                    F[o1] = ic1; F[o1 + 1] = ic2;
+                    F[o1] = flushState(ic1); F[o1 + 1] = flushState(ic2);
                 };
                 for (int ch = 0; ch < 2; ch++) runSvf2(ch == 0 ? outL : outR, 4 + ch * 2);
             }
         }
         c.cutPrev = c1c;
+        c.k1Prev = k11;
+        c.k2Prev = k21;
     } else if (ftype == 5) {
-        // Comb delay length ramps across the chunk (Finding 7); the fractional
-        // read below already supports a per-sample length.
-        const double len1 = c.combLen;
-        const double len0 = c.combLenPrev > 0 ? c.combLenPrev : len1;
+        // Comb delay length ramps across the chunk (Finding 7); power-of-two
+        // buffer + unsigned bitmask wrapping with 4-point Cubic Hermite reads.
+        const int combCapacity = (int)fs.combL.size();
+        if (combCapacity < COMB_MIN_CAPACITY || (combCapacity & (combCapacity - 1)) != 0) return;
+        const uint32_t mask = fs.combMask;
+        const double maxLen = (double)combCapacity - 3.0;
+        const double len1 = std::clamp(c.combLen, 2.0, maxLen);
+        const double len0 = (c.combLenPrev > 0.0 && std::isfinite(c.combLenPrev))
+            ? std::clamp(c.combLenPrev, 2.0, maxLen) : len1;
         const double dLen = (len1 - len0) / n;
         double fb = c.combFb, g0 = 1 - fb;
         float* cl = fs.combL.data(); float* cr = fs.combR.data();
-        const int combCapacity = (int)fs.combL.size();
-        if (combCapacity < COMB_MIN_CAPACITY) return; // defensive: prepare() owns allocation
-        int w = c.combW;
+        int w = (int)((uint32_t)c.combW & mask);
         for (int i = 0; i < n; i++) {
-            double len = len0 + dLen * (i + 1);
-            double rd = w - len;
-            // w in [0, capacity), len in [1, capacity-2].
-            if (rd < 0) rd += combCapacity;
-            int i0 = (int)rd;
-            double frac = rd - i0;
-            int i1 = i0 + 1 < combCapacity ? i0 + 1 : 0;
-            double yL = g0 * outL[i] + fb * (cl[i0] + frac * (cl[i1] - cl[i0]));
-            double yR = g0 * outR[i] + fb * (cr[i0] + frac * (cr[i1] - cr[i0]));
+            const double len = std::clamp(len0 + dLen * (i + 1), 2.0, maxLen);
+            const double rd = (double)w - len;
+            const int iBase = (int)std::floor(rd);
+            const double frac = rd - (double)iBase;
+            const int im1 = (int)((uint32_t)(iBase - 1) & mask);
+            const int i0  = (int)((uint32_t)(iBase)     & mask);
+            const int i1  = (int)((uint32_t)(iBase + 1) & mask);
+            const int i2  = (int)((uint32_t)(iBase + 2) & mask);
+            const double dL = rdH(cl, 0, im1, i0, i1, i2, frac);
+            const double dR = rdH(cr, 0, im1, i0, i1, i2, frac);
+            const double yL = flushState(g0 * outL[i] + fb * dL);
+            const double yR = flushState(g0 * outR[i] + fb * dR);
             if (writeComb) { cl[w] = (float)yL; cr[w] = (float)yR; }
             outL[i] = (float)yL; outR[i] = (float)yR;
-            w = w + 1 < combCapacity ? w + 1 : 0;
+            w = (int)(((uint32_t)w + 1u) & mask);
         }
         c.combW = w;
         c.combLenPrev = len1;
     } else {
-        const double* fc = c.fc; const double* fa = c.famp; double* z = c.fmt;
-        for (int ch = 0; ch < 2; ch++) {
-            float* buf = ch == 0 ? outL : outR;
-            int zb = ch * 6;
-            for (int i = 0; i < n; i++) {
-                double x = buf[i];
-                double acc = 0.04 * x;
-                for (int j = 0; j < 3; j++) {
-                    double b0 = fc[j * 3], ca1 = fc[j * 3 + 1], ca2 = fc[j * 3 + 2];
-                    int zi = zb + j * 2;
-                    double y = b0 * x + z[zi];
-                    z[zi] = z[zi + 1] - ca1 * y;
-                    z[zi + 1] = -b0 * x - ca2 * y;
-                    acc += fa[j] * y;
+        // VOWEL: 3 parallel Cytomic TPT ZDF-SVF 0-dB-peak bandpass formants,
+        // updated every <=8 samples with smooth frequency/damping interpolation.
+        const double* fa = c.famp;
+        double* z = c.fmt;
+        const double k1 = c.fmtK;
+        const double k0 = c.fmtKPrev > 0.0 ? c.fmtKPrev : k1;
+        double logF0[3], logF1[3];
+        for (int j = 0; j < 3; j++) {
+            logF1[j] = std::log2(std::max(20.0, c.fmtFreq[j]));
+            logF0[j] = c.fmtFreqPrev[j] > 0.0 ? std::log2(std::max(20.0, c.fmtFreqPrev[j])) : logF1[j];
+        }
+        for (int at = 0; at < n; at += 8) {
+            const int m = std::min(8, n - at);
+            const double frac = (double)(at + m) / (double)n;
+            const double k = k0 + (k1 - k0) * frac;
+            double a1[3], a2[3], a3[3];
+            for (int j = 0; j < 3; j++) {
+                const double f0 = std::min(sr_ * 0.45, std::max(20.0, std::exp2(logF0[j] + (logF1[j] - logF0[j]) * frac)));
+                const double g = std::tan((PI * f0) / sr_);
+                a1[j] = 1.0 / (1.0 + g * (g + k));
+                a2[j] = g * a1[j];
+                a3[j] = g * a2[j];
+            }
+            for (int ch = 0; ch < 2; ch++) {
+                float* buf = ch == 0 ? outL : outR;
+                const int zb = ch * 6;
+                double ic1_0 = z[zb + 0], ic2_0 = z[zb + 1];
+                double ic1_1 = z[zb + 2], ic2_1 = z[zb + 3];
+                double ic1_2 = z[zb + 4], ic2_2 = z[zb + 5];
+                for (int i = at; i < at + m; i++) {
+                    const double x = buf[i];
+                    double v3 = x - ic2_0;
+                    double v1 = a1[0] * ic1_0 + a2[0] * v3;
+                    double v2 = ic2_0 + a2[0] * ic1_0 + a3[0] * v3;
+                    ic1_0 = 2.0 * v1 - ic1_0; ic2_0 = 2.0 * v2 - ic2_0;
+                    double acc = 0.04 * x + fa[0] * (k * v1);
+
+                    v3 = x - ic2_1;
+                    v1 = a1[1] * ic1_1 + a2[1] * v3;
+                    v2 = ic2_1 + a2[1] * ic1_1 + a3[1] * v3;
+                    ic1_1 = 2.0 * v1 - ic1_1; ic2_1 = 2.0 * v2 - ic2_1;
+                    acc += fa[1] * (k * v1);
+
+                    v3 = x - ic2_2;
+                    v1 = a1[2] * ic1_2 + a2[2] * v3;
+                    v2 = ic2_2 + a2[2] * ic1_2 + a3[2] * v3;
+                    ic1_2 = 2.0 * v1 - ic1_2; ic2_2 = 2.0 * v2 - ic2_2;
+                    acc += fa[2] * (k * v1);
+
+                    buf[i] = (float)(acc * 0.8);
                 }
-                buf[i] = (float)(acc * 0.8);
+                z[zb + 0] = flushState(ic1_0); z[zb + 1] = flushState(ic2_0);
+                z[zb + 2] = flushState(ic1_1); z[zb + 3] = flushState(ic2_1);
+                z[zb + 4] = flushState(ic1_2); z[zb + 5] = flushState(ic2_2);
             }
         }
+        c.fmtKPrev = k1;
+        for (int j = 0; j < 3; j++) c.fmtFreqPrev[j] = c.fmtFreq[j];
     }
 }
 
@@ -1446,7 +1701,7 @@ void Engine::runFilter(FilterState& fs, FilterCore& c, bool writeComb,
 void Engine::runFilterSection(Voice& v, FilterCore& c1, FilterCore& c2,
                               int route, bool f1on, bool f2on, bool writeComb,
                               float* s1L, float* s1R, float* s2L, float* s2R,
-                              float*& oL, float*& oR, int n) {
+                              float*& oL, float*& oR, int n) noexcept {
     if (route == 2) {                                   // SPLIT: oscA -> F1, oscB -> F2
         if (f1on) runFilter(v.f1, c1, writeComb, tmpL_, tmpR_, s1L, s1R, n);
         if (f2on) runFilter(v.f2, c2, writeComb, bL_,   bR_,   s2L, s2R, n);
@@ -1455,8 +1710,13 @@ void Engine::runFilterSection(Voice& v, FilterCore& c1, FilterCore& c2,
         for (int i = 0; i < n; i++) { s1L[i] = aL[i] + bLs[i]; s1R[i] = aR[i] + bRs[i]; }
         oL = s1L; oR = s1R;
     } else if (route == 1) {                            // PARALLEL
-        if (f1on) runFilter(v.f1, c1, writeComb, tmpL_, tmpR_, s1L, s1R, n);
-        if (f2on) runFilter(v.f2, c2, writeComb, tmpL_, tmpR_, s2L, s2R, n);
+        // Align parallel branches when one filter has DriveOs2 active (~3 samples
+        // polyphase allpass delay) and the other does not, avoiding comb notching.
+        const bool parEngageOs = f1on && f2on
+            && (c1.driveMix > 0.0 || c1.driveMixTarget > 0.0
+                || c2.driveMix > 0.0 || c2.driveMixTarget > 0.0);
+        if (f1on) runFilter(v.f1, c1, writeComb, tmpL_, tmpR_, s1L, s1R, n, parEngageOs);
+        if (f2on) runFilter(v.f2, c2, writeComb, tmpL_, tmpR_, s2L, s2R, n, parEngageOs);
         if (f1on && f2on) {
             for (int i = 0; i < n; i++) { s1L[i] += s2L[i]; s1R[i] += s2R[i]; }
             oL = s1L; oR = s1R;
@@ -1474,7 +1734,7 @@ void Engine::runFilterSection(Voice& v, FilterCore& c1, FilterCore& c2,
 // LFO value with the shape-switch crossfade folded in (finding J2). The LFO is
 // read once per chunk, so mixing the old and new shape by the fade position at
 // the chunk end turns a shape change into a short glide rather than a jump.
-double Engine::lfoShapeValue(int idx, const Lfo& l, int base) const {
+double Engine::lfoShapeValue(int idx, const Lfo& l, int base) const noexcept {
     const int shape = (int)p_[slot(base + LFO_SHAPE)];
     const double off = p_[slot(base + LFO_PHASE)];
     const float* block = p_.data() + lfoxBase(idx + 1);
@@ -1487,7 +1747,7 @@ double Engine::lfoShapeValue(int idx, const Lfo& l, int base) const {
 
 // One route's source value after polarity and response curve; `aux` receives
 // the aux scale (the caller multiplies value, amount, aux).
-double Engine::routeSource(int s, int src, const double* srcs, double& aux) const {
+double Engine::routeSource(int s, int src, const double* srcs, double& aux) const noexcept {
     const int pol = (int)p_[slot(MATPOL1 + s - 1)];
     const int auxSrc = (int)p_[slot(MATAUX1 + s - 1)];
     aux = auxSrc > 0 && auxSrc < NUM_MOD_SOURCES ? auxScale(srcs[auxSrc], auxSrc) : 1.0;
@@ -1498,7 +1758,7 @@ double Engine::routeSource(int s, int src, const double* srcs, double& aux) cons
 // stay as direct offsets with their existing math; per-param dests sum into
 // modAccum_[targetPid], which renderVoice folds into pm_ via the curve rules.
 // Mirrors evalRoutes in worklet.js.
-void Engine::evalRoutes(const double* srcs) {
+void Engine::evalRoutes(const double* srcs) noexcept {
     std::fill(modAccum_, modAccum_ + NUM_PARAMS, 0.0);
     double mPitch = 0, mAmp = 0, mPan = 0;
     modAnyRoute_ = false;
@@ -1546,7 +1806,7 @@ void Engine::evalRoutes(const double* srcs) {
 // worklet.js.
 static constexpr int kFxModPids[6] = {FXDRIVE_AMT, FXDRIVE_MIX, FXCHORUS_MIX, FXDELAY_FB, FXDELAY_MIX, FXREVERB_MIX};
 static constexpr int kFxModDests[6] = {43, 44, 45, 46, 47, 48};
-void Engine::updateGlobalMods(int act) {
+void Engine::updateGlobalMods(int act) noexcept {
     static const int lfoBase[4] = {LFO1_BASE, LFO2_BASE, LFO3_BASE, LFO4_BASE};
     bool any = false;
     for (int s = 1; s <= MOD_MATRIX_SIZE && !any; s++) {
@@ -1572,7 +1832,7 @@ void Engine::updateGlobalMods(int act) {
     }
 }
 
-void Engine::renderVoice(Voice& v, float* L, float* R, int n) {
+void Engine::renderVoice(Voice& v, float* L, float* R, int n) noexcept {
     double gl = p_[MASTER_GLIDE];
     if (gl > 0.001) {
         double c = 1 - std::exp(-(double)n / (gl * 0.3 * sr_ + 1));
@@ -1734,85 +1994,114 @@ void Engine::renderVoice(Voice& v, float* L, float* R, int n) {
     if (!aOn) { v.oA.data = nullptr; v.oA.tableOwner.reset(); }
     if (!bOn) { v.oB.data = nullptr; v.oB.tableOwner.reset(); }
 
-    // sub oscillator
-    if (p_[SUB_ON] > 0.5) {
-        double lvl = pm_[SUB_LEVEL] * pm_[SUB_LEVEL] * 0.3;
-        if (lvl > 1e-6) {
-            double sf = 440 * std::pow(2.0, (v.pitch + bend_ + p_[SUB_OCT] * 12 + mPitch * 12 - 69) / 12.0);
-            double inc1 = sf / sr_;
-            if (inc1 > 0 && inc1 < 0.45) {
-                // Finding 7: ramp the sub increment across the chunk so glide /
-                // pitch modulation is staircase-free on the sub too.
-                double inc0 = (v.subIncPrev > 0 && v.subIncPrev < 0.45) ? v.subIncPrev : inc1;
-                double dInc = (inc1 - inc0) / n;
-                double ph = v.subPhase;
-                const int shape = (int)p_[SUB_SHAPE];
-                // Finding J2: SHAPE used to swap waveform mid-cycle. Render
-                // both shapes for one fade and mix them equal-power instead.
-                if (v.subShapePrev >= 0 && shape != v.subShapePrev) {
-                    v.subShapeOld = v.subShapePrev;
-                    v.subXfRemain = v.subXfLen = xfSamples();
-                }
-                v.subShapePrev = shape;
-                const int shapeOld = v.subShapeOld;
-                const bool fade = v.subXfRemain > 0 && shapeOld >= 0;
-                double gN = 1, gO = 0, dGN = 0, dGO = 0;
-                if (fade) {
-                    const double t0 = 1.0 - (double)v.subXfRemain / (double)v.subXfLen;
-                    const double t1 = std::min(1.0, 1.0 - (double)std::max(0, v.subXfRemain - n) / (double)v.subXfLen);
-                    gN = std::sin(t0 * PI * 0.5); gO = std::cos(t0 * PI * 0.5);
-                    dGN = (std::sin(t1 * PI * 0.5) - gN) / n;
-                    dGO = (std::cos(t1 * PI * 0.5) - gO) / n;
-                }
-                // Band-limited square table read (mip from the larger chunk
-                // increment) — shared by the fade so it can mix with the sine.
-                const float* sqTbl = subSquareTable();
-                const SubSquareMip sqMip = subSquareMip(std::max(inc0, inc1));
-                auto sqr = [&](double ph_) { return subSquareRead(sqTbl, sqMip, ph_) * 0.7; };
-                for (int i = 0; i < n; i++) {
-                    double inc = inc0 + dInc * i;
-                    double s = shape == 1 ? sqr(ph) : std::sin(2 * PI * ph);
-                    if (fade) {
-                        const double sOld = shapeOld == 1 ? sqr(ph) : std::sin(2 * PI * ph);
-                        s = s * (gN + dGN * i) + sOld * (gO + dGO * i);
+    // sub oscillator (3 ms click-free SUB_ON fade + LUT sine)
+    {
+        const double subOnTarget = p_[SUB_ON] > 0.5 ? 1.0 : 0.0;
+        if (v.subOnSm < 0.0) v.subOnSm = subOnTarget;
+        if (subOnTarget > 0.5 || v.subOnSm > 1e-6) {
+            double lvl = pm_[SUB_LEVEL] * pm_[SUB_LEVEL] * 0.3;
+            if (lvl > 1e-6) {
+                double sf = 440 * std::pow(2.0, (v.pitch + bend_ + p_[SUB_OCT] * 12 + mPitch * 12 - 69) / 12.0);
+                double inc1 = sf / sr_;
+                if (inc1 > 0 && inc1 < 0.45) {
+                    // Finding 7: ramp the sub increment across the chunk so glide /
+                    // pitch modulation is staircase-free on the sub too.
+                    double inc0 = (v.subIncPrev > 0 && v.subIncPrev < 0.45) ? v.subIncPrev : inc1;
+                    double dInc = (inc1 - inc0) / n;
+                    double ph = v.subPhase;
+                    const int shape = (int)p_[SUB_SHAPE];
+                    // Finding J2: SHAPE used to swap waveform mid-cycle. Render
+                    // both shapes for one fade and mix them equal-power instead.
+                    if (v.subShapePrev >= 0 && shape != v.subShapePrev) {
+                        v.subShapeOld = v.subShapePrev;
+                        v.subXfRemain = v.subXfLen = xfSamples();
                     }
-                    float o = (float)(s * lvl);
-                    tmpL_[i] += o; tmpR_[i] += o;
-                    ph += inc; if (ph >= 1) ph -= 1;
+                    v.subShapePrev = shape;
+                    const int shapeOld = v.subShapeOld;
+                    const bool fade = v.subXfRemain > 0 && shapeOld >= 0;
+                    double gN = 1, gO = 0, dGN = 0, dGO = 0;
+                    if (fade) {
+                        const double t0 = 1.0 - (double)v.subXfRemain / (double)v.subXfLen;
+                        const double t1 = std::min(1.0, 1.0 - (double)std::max(0, v.subXfRemain - n) / (double)v.subXfLen);
+                        gN = std::sin(t0 * PI * 0.5); gO = std::cos(t0 * PI * 0.5);
+                        dGN = (std::sin(t1 * PI * 0.5) - gN) / n;
+                        dGO = (std::cos(t1 * PI * 0.5) - gO) / n;
+                    }
+                    // Band-limited square table read + precomputed 2048-point sine LUT.
+                    const float* sqTbl = subSquareTable();
+                    const double* sinTbl = subSineTable();
+                    const SubSquareMip sqMip = subSquareMip(std::max(inc0, inc1));
+                    auto sqr = [&](double ph_) { return subSquareRead(sqTbl, sqMip, ph_) * 0.7; };
+                    double onG = v.subOnSm;
+                    const double step = onRampStep_;
+                    for (int i = 0; i < n; i++) {
+                        if (onG < subOnTarget) onG = std::min(subOnTarget, onG + step);
+                        else if (onG > subOnTarget) onG = std::max(subOnTarget, onG - step);
+                        double inc = inc0 + dInc * i;
+                        double s = shape == 1 ? sqr(ph) : subSineRead(sinTbl, ph);
+                        if (fade) {
+                            const double sOld = shapeOld == 1 ? sqr(ph) : subSineRead(sinTbl, ph);
+                            s = s * (gN + dGN * i) + sOld * (gO + dGO * i);
+                        }
+                        float o = (float)(s * lvl * onG);
+                        tmpL_[i] += o; tmpR_[i] += o;
+                        ph += inc; if (ph >= 1.0) ph -= 1.0;
+                    }
+                    v.subOnSm = onG;
+                    if (fade) v.subXfRemain = std::max(0, v.subXfRemain - n);
+                    v.subPhase = ph;
+                    v.subIncPrev = inc1;
+                } else {
+                    v.subIncPrev = -1;
+                    v.subOnSm = subOnTarget;
                 }
-                if (fade) v.subXfRemain = std::max(0, v.subXfRemain - n);
-                v.subPhase = ph;
-                v.subIncPrev = inc1;
-            } else v.subIncPrev = -1;
+            } else {
+                v.subOnSm = subOnTarget;
+            }
         }
     }
 
-    // noise
-    if (p_[NOISE_ON] > 0.5) {
-        double lvl = pm_[NOISE_LEVEL] * pm_[NOISE_LEVEL] * 0.35;
-        if (lvl > 1e-6) {
-            if ((int)p_[NOISE_TYPE] == 1) {
-                double* b = v.pb;
-                // Kellet pink filter with sr-mapped poles/gains (Finding 9;
-                // identical to the fixed literals at the 48 kHz reference).
-                for (int i = 0; i < n; i++) {
-                    double w = rng_.next() * 2 - 1;
-                    b[0] = pinkP_[0] * b[0] + w * pinkG_[0];
-                    b[1] = pinkP_[1] * b[1] + w * pinkG_[1];
-                    b[2] = pinkP_[2] * b[2] + w * pinkG_[2];
-                    b[3] = pinkP_[3] * b[3] + w * pinkG_[3];
-                    b[4] = pinkP_[4] * b[4] + w * pinkG_[4];
-                    b[5] = -pinkP_[5] * b[5] - w * pinkG_[5];
-                    double pink = (b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362) * 0.11;
-                    b[6] = w * 0.115926;
-                    float o = (float)(pink * lvl);
-                    tmpL_[i] += o; tmpR_[i] += o;
+    // noise (3 ms click-free NOISE_ON fade + calibrated Kellet pink noise)
+    {
+        const double noiseOnTarget = p_[NOISE_ON] > 0.5 ? 1.0 : 0.0;
+        if (v.noiseOnSm < 0.0) v.noiseOnSm = noiseOnTarget;
+        if (noiseOnTarget > 0.5 || v.noiseOnSm > 1e-6) {
+            double lvl = pm_[NOISE_LEVEL] * pm_[NOISE_LEVEL] * 0.35;
+            if (lvl > 1e-6) {
+                double onG = v.noiseOnSm;
+                const double step = onRampStep_;
+                if ((int)p_[NOISE_TYPE] == 1) {
+                    double* b = v.pb;
+                    const double pinkScale = pinkOutScale_;
+                    // Kellet pink filter with sr-mapped poles/gains and
+                    // calibrated output scale (identical at 48 kHz).
+                    for (int i = 0; i < n; i++) {
+                        if (onG < noiseOnTarget) onG = std::min(noiseOnTarget, onG + step);
+                        else if (onG > noiseOnTarget) onG = std::max(noiseOnTarget, onG - step);
+                        double w = rng_.next() * 2 - 1;
+                        b[0] = pinkP_[0] * b[0] + w * pinkG_[0];
+                        b[1] = pinkP_[1] * b[1] + w * pinkG_[1];
+                        b[2] = pinkP_[2] * b[2] + w * pinkG_[2];
+                        b[3] = pinkP_[3] * b[3] + w * pinkG_[3];
+                        b[4] = pinkP_[4] * b[4] + w * pinkG_[4];
+                        b[5] = -pinkP_[5] * b[5] - w * pinkG_[5];
+                        double pink = (b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362) * pinkScale;
+                        b[6] = w * 0.115926;
+                        float o = (float)(pink * lvl * onG);
+                        tmpL_[i] += o; tmpR_[i] += o;
+                    }
+                    for (int j = 0; j < 7; j++) b[j] = flushState(b[j]);
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        if (onG < noiseOnTarget) onG = std::min(noiseOnTarget, onG + step);
+                        else if (onG > noiseOnTarget) onG = std::max(noiseOnTarget, onG - step);
+                        float o = (float)((rng_.next() * 2 - 1) * lvl * onG);
+                        tmpL_[i] += o; tmpR_[i] += o;
+                    }
                 }
+                v.noiseOnSm = onG;
             } else {
-                for (int i = 0; i < n; i++) {
-                    float o = (float)((rng_.next() * 2 - 1) * lvl);
-                    tmpL_[i] += o; tmpR_[i] += o;
-                }
+                v.noiseOnSm = noiseOnTarget;
             }
         }
     }
@@ -1869,12 +2158,12 @@ void Engine::renderVoice(Voice& v, float* L, float* R, int n) {
     }
 
     // AMP-mod factor ramps from the previous chunk's value (Finding 7); the DC
-    // blocker pole is sr-derived (Finding 9).
+    // blocker pole and amp/vel slew coefficients are cached in prepare().
     double ampFactor = std::min(2.0, std::max(0.0, 1 + mAmp));
     double af0 = v.ampFacPrev >= 0 ? v.ampFacPrev : ampFactor;
     double dAf = (ampFactor - af0) / n;
-    const double slewK = 1 - std::exp(-1.0 / (AMP_SLEW_SEC * sr_));
-    const double velK = 1 - std::exp(-1.0 / (VEL_SLEW_SEC * sr_));
+    const double slewK = slewK_;
+    const double velK = velK_;
     if (v.velSm < 0) v.velSm = v.velGain;
     for (int i = 0; i < n; i++) {
         double sl = oL[i], sr = oR[i];
@@ -1888,6 +2177,9 @@ void Engine::renderVoice(Voice& v, float* L, float* R, int n) {
         L[i] += (float)(yL * amp);
         R[i] += (float)(yR * amp);
     }
+    v.dcyL = flushState(v.dcyL);
+    v.dcyR = flushState(v.dcyR);
+    v.ampSm = flushState(v.ampSm);
     v.ampFacPrev = ampFactor;
 
     // LFO RATE routes scale the rate (free or synced) by 2^(x*D), like any Log param.
@@ -1903,7 +2195,7 @@ void Engine::renderVoice(Voice& v, float* L, float* R, int n) {
     v.modEnv2.processBlock(n);
 }
 
-void Engine::renderBlock(float* L, float* R, int n, double ppqChunk) {
+void Engine::renderBlock(float* L, float* R, int n, double ppqChunk) noexcept {
     std::fill(L, L + n, 0.0f);
     std::fill(R, R + n, 0.0f);
 
@@ -1962,7 +2254,7 @@ void Engine::renderBlock(float* L, float* R, int n, double ppqChunk) {
 // Copy the just-rendered voice's per-destination route sums (modAccum_, still
 // valid right after its renderVoice) into the vizMod snapshot the processor
 // publishes. Globals (PITCH/AMP/PAN, negative sentinels) have no owning knob.
-void Engine::snapshotVizMod() {
+void Engine::snapshotVizMod() noexcept {
     for (int d = 1; d < NUM_MOD_DESTS; d++) {
         const int t = dstTarget(d);
         vizMod[d] = t >= 0 ? modAccum_[t] : 0.0;
@@ -1971,7 +2263,7 @@ void Engine::snapshotVizMod() {
     std::copy(srcs_, srcs_ + NUM_MOD_SOURCES, vizSrcs_); // the sources of the same voice, for updateGlobalMods
 }
 
-void Engine::render(float* L, float* R, int n) {
+void Engine::render(float* L, float* R, int n) noexcept {
     // Snapshot the published table set once for the whole call (Finding 2):
     // every raw pointer setupOsc caches stays valid for the block even if the
     // message thread publishes a new set mid-render, because that thread only

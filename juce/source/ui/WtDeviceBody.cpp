@@ -5,8 +5,8 @@ WtDeviceBody::WtDeviceBody(fui::WtUiModel& model,
     : model_(model), oscA(model, 0, "oscA", fui::Accent::A, "OSC A"),
       oscB(model, 1, "oscB", fui::Accent::B, "OSC B"),
       util(model.parameters()), filter(model.parameters()),
-      env1(model.parameters(), "env1", "AMP ENV", juce::Colour(0xffe8edf7), fui::Accent::N),
-      env2(model.parameters(), "env2", "MOD ENV", juce::Colour(0xffb18cff), fui::Accent::F, 3, "env3", 8),
+      env1(model.parameters(), "env1", "AMP ENV", juce::Colour(0xfff2f2f0), fui::Accent::N),
+      env2(model.parameters(), "env2", "MOD ENV", juce::Colour(0xffc3a8ee), fui::Accent::F, 3, "env3", 8),
       lfos(model.parameters(), transportProvider ? std::move(transportProvider) : [&model] {
           return HostTransport{ model.hostBpm(), 0.0, model.sequencerPlaying() };
       }),

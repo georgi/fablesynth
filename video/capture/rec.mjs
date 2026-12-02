@@ -100,9 +100,9 @@ function wav(path, L, R, sr) {
 export async function launch() {
   const browser = await chromium.launch({
     executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio', '--force-device-scale-factor=2'],
+    args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio', '--force-device-scale-factor=1'],
   });
-  const ctx = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 2 });
+  const ctx = await browser.newContext({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
   await ctx.addInitScript(TAP);
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log('pageerror', e.message));
@@ -135,7 +135,7 @@ export async function take(page, name, perform) {
   });
   const taps = await page.evaluate(() => window.__tapStart());
   const T0 = Date.now();
-  await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 88, maxWidth: 3840, maxHeight: 2160, everyNthFrame: 1 });
+  await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 82, maxWidth: 1920, maxHeight: 1080, everyNthFrame: 2 });
   const log = () => cursor.push({ t: Date.now() - T0, x: pos.x, y: pos.y, d: down ? 1 : 0 });
   const ease = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
   const api = {

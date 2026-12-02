@@ -106,22 +106,19 @@ if (canvas && ctx) {
         i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
       }
 
-      // Back rows are dim slate; front + playhead bloom cyan, warmed amber.
-      const baseL = lerp(0.16, 0.42, depth);
+      // Minimal skin: crisp neutral hairlines, zero glow, muted ice-cyan playhead.
+      const baseA = lerp(0.06, 0.24, depth);
+      ctx.shadowBlur = 0;
       if (isPlay) {
-        ctx.strokeStyle = 'rgba(120, 240, 255, 0.95)';
-        ctx.lineWidth = 2;
-        ctx.shadowColor = 'rgba(77, 232, 255, 0.9)';
-        ctx.shadowBlur = 18;
+        ctx.strokeStyle = 'rgba(111, 208, 230, 0.85)';
+        ctx.lineWidth = 1.5;
       } else {
-        const r = Math.round(lerp(110, 77, depth) + heat * 60);
-        const g = Math.round(lerp(125, 200, depth) + heat * 40);
-        const b = Math.round(lerp(170, 230, depth));
-        const aL = baseL + heat * 0.4;
+        const r = Math.round(lerp(138, 242, depth * 0.65) - heat * 80);
+        const g = Math.round(lerp(138, 242, depth * 0.65) - heat * 10);
+        const b = Math.round(lerp(144, 240, depth * 0.65) - heat * 4);
+        const aL = baseA + heat * 0.24;
         ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${aL})`;
-        ctx.lineWidth = lerp(0.7, 1.3, depth);
-        ctx.shadowColor = 'rgba(77, 232, 255, 0.5)';
-        ctx.shadowBlur = heat * 10;
+        ctx.lineWidth = lerp(0.7, 1.15, depth);
       }
       ctx.stroke();
     }

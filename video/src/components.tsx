@@ -187,27 +187,17 @@ export const Terrain: React.FC<{ width?: number; height?: number; color?: string
         key={l}
         d={d}
         fill="none"
-        stroke={color}
-        strokeWidth={front ? 4 : 1.2}
-        strokeOpacity={front ? 1 : 0.12 + 0.5 * (1 - depth)}
+        stroke={front ? color : C.ice}
+        strokeWidth={front ? 2.5 : 1}
+        strokeOpacity={front ? 0.9 : 0.08 + 0.25 * (1 - depth)}
         pathLength={1}
         strokeDasharray={1}
         strokeDashoffset={1 - Math.min(1, Math.max(0, draw * 1.6 - depth * 0.6))}
-        filter={front ? 'url(#glow)' : undefined}
       />,
     );
   }
   return (
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ overflow: 'visible' }}>
-      <defs>
-        <filter id="glow" x="-20%" y="-50%" width="140%" height="200%">
-          <feGaussianBlur stdDeviation="6" result="b" />
-          <feMerge>
-            <feMergeNode in="b" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-      </defs>
       {paths}
     </svg>
   );
@@ -218,8 +208,8 @@ export const Kicker: React.FC<{ text: string; color?: string; delay?: number; si
   const w = lerp(f, 0, 14, 0, 60);
   const chars = Math.floor(lerp(f, 4, 4 + text.length * 0.8, 0, text.length, Easing.linear));
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 16, fontFamily: MONO, fontWeight: 600, fontSize: size, letterSpacing: '0.28em', color }}>
-      <div style={{ width: w, height: 2, background: color, boxShadow: `0 0 12px ${color}` }} />
+    <div style={{ display: 'flex', alignItems: 'center', gap: 16, fontFamily: MONO, fontWeight: 400, fontSize: size, letterSpacing: '0.28em', color }}>
+      <div style={{ width: w, height: 1.5, background: color }} />
       <span>
         {text.slice(0, chars)}
         <span style={{ opacity: chars < text.length ? 1 : 0 }}>▍</span>
@@ -228,7 +218,7 @@ export const Kicker: React.FC<{ text: string; color?: string; delay?: number; si
   );
 };
 
-/** Michroma headline with a per-letter rise from a mask. */
+/** Minimal Geist headline with a per-letter rise from a mask. */
 export const Headline: React.FC<{
   text: string;
   size?: number;
@@ -244,7 +234,7 @@ export const Headline: React.FC<{
   const lines = text.split('\n');
   let idx = 0;
   return (
-    <div style={{ fontFamily: DISPLAY, fontSize: size, letterSpacing: '0.12em', lineHeight: 1.15, color, textAlign: align }}>
+    <div style={{ fontFamily: DISPLAY, fontWeight: 300, fontSize: size, letterSpacing: '0.1em', lineHeight: 1.12, color, textAlign: align }}>
       {lines.map((line, li) => (
         <div key={li} style={{ overflow: 'hidden', paddingBottom: size * 0.08 }}>
           {line.split('').map((ch) => {
@@ -260,7 +250,6 @@ export const Headline: React.FC<{
                   whiteSpace: 'pre',
                   transform: `translateY(${(1 - s) * 110 - o * 110}%)`,
                   color: col,
-                  textShadow: col !== color || highlight ? `0 0 30px ${col}55` : undefined,
                 }}
               >
                 {ch}

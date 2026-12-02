@@ -27,8 +27,12 @@ static inline double lcosh(double z) {
 
 static constexpr double DR_ADAA_FADE_WIDTH = 0.1;
 
-static inline double clampd(double v, double lo, double hi) {
+static inline double clampd(double v, double lo, double hi) noexcept {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline double drumFlushDenormal(double x) noexcept {
+    return std::fabs(x) < 1.0e-30 ? 0.0 : x;
 }
 
 static bool sameRhythm(const DrumRhythm& a, const DrumRhythm& b) {
@@ -86,9 +90,11 @@ struct DrumSmoothPlan {
     int  id[DR_NSMOOTH]{};
     bool logDomain[DR_NSMOOTH]{};
     int  slotOfField[DPAD_NFIELDS];   // -1 when the field is not smoothed
+    int  slotOfGroupFx[DPAD_NFIELDS - DP_FXDRIVE_ON]; // -1 when not smoothed
+    int  masterVolSlot = -1;
 };
 
-static const DrumSmoothPlan& drumSmoothPlan() {
+static const DrumSmoothPlan& drumSmoothPlan() noexcept {
     static const DrumSmoothPlan plan = [] {
         struct Entry { int field; bool log; };
         static const Entry fields[DR_NSMOOTH_FIELDS] = {
@@ -112,9 +118,22 @@ static const DrumSmoothPlan& drumSmoothPlan() {
             {DP_FXDELAY_TIME, true}, {DP_FXDELAY_FB, false}, {DP_FXDELAY_MIX, false},
             {DP_FXREVERB_SIZE, false}, {DP_FXREVERB_MIX, false},
         };
+        static const Entry groupFields[DR_NSMOOTH_GROUP_FX] = {
+            {DP_FXDRIVE_AMT, false}, {DP_FXDRIVE_MIX, false}, {DP_FXDRIVE_TONE, false},
+            {DP_FXCOMP_THR, false}, {DP_FXCOMP_GAIN, false},
+            {DP_FXCOMP_ATT, false}, {DP_FXCOMP_REL, false}, {DP_FXCOMP_RATIO, false}, {DP_FXCOMP_SCHP, true},
+            {DP_FXCHORUS_RATE, false}, {DP_FXCHORUS_DEPTH, false}, {DP_FXCHORUS_MIX, false},
+            {DP_FXDELAY_TIME, true}, {DP_FXDELAY_FB, false}, {DP_FXDELAY_MIX, false},
+            {DP_FXREVERB_SIZE, false}, {DP_FXREVERB_MIX, false},
+            {DP_FXOTT_DEPTH, false}, {DP_FXOTT_TIME, false}, {DP_FXOTT_UP, false}, {DP_FXOTT_DOWN, false},
+            {DP_FXEQ_LOW, false}, {DP_FXEQ_MID, false}, {DP_FXEQ_MFREQ, true}, {DP_FXEQ_HIGH, false},
+            {DP_FXEQLFREQ, true}, {DP_FXEQM2FREQ, true}, {DP_FXEQHFREQ, true}, {DP_FXEQMID2, false},
+            {DP_FXEQLQ, false}, {DP_FXEQMQ, false}, {DP_FXEQM2Q, false}, {DP_FXEQHQ, false},
+        };
         DrumSmoothPlan pl;
         for (int f = 0; f < DPAD_NFIELDS; f++) pl.slotOfField[f] = -1;
         for (int k = 0; k < DR_NSMOOTH_FIELDS; k++) pl.slotOfField[fields[k].field] = k;
+        for (int f = 0; f < DPAD_NFIELDS - DP_FXDRIVE_ON; f++) pl.slotOfGroupFx[f] = -1;
         // Pad-major order keeps a pad's smoothers adjacent in cache.
         for (int pad = 0; pad < DR_NPADS; pad++)
             for (int k = 0; k < DR_NSMOOTH_FIELDS; k++) {
@@ -122,67 +141,96 @@ static const DrumSmoothPlan& drumSmoothPlan() {
                 pl.logDomain[pl.n] = fields[k].log;
                 pl.n++;
             }
-        pl.id[pl.n] = DG_MASTER_VOLUME;                 // the one smoothed global
+        pl.masterVolSlot = pl.n;
+        pl.id[pl.n] = DG_MASTER_VOLUME;
         pl.logDomain[pl.n] = false;
         pl.n++;
+        for (int k = 0; k < DR_NSMOOTH_GROUP_FX; k++) {
+            pl.slotOfGroupFx[groupFields[k].field - DP_FXDRIVE_ON] = pl.n;
+            pl.id[pl.n] = dgfx(groupFields[k].field);
+            pl.logDomain[pl.n] = groupFields[k].log;
+            pl.n++;
+        }
         return pl;
     }();
     return plan;
 }
 
-void DrumEngine::snapSmoothers() {
+void DrumEngine::snapSmoothers() noexcept {
     const auto& pl = drumSmoothPlan();
     ps_ = p_;
-    for (int k = 0; k < pl.n; k++) smCur_[k] = p_[(size_t)pl.id[k]];
+    for (int k = 0; k < pl.n; k++) {
+        const float v = p_[(size_t)pl.id[k]];
+        smCur_[k] = smFrom_[k] = smTarget_[k] = v;
+    }
+    rampLen_ = 1;
+    rampPos_ = 1;
 }
 
-void DrumEngine::snapSmoother(int id) {
+void DrumEngine::snapSmoother(int id) noexcept {
     if (id < 0 || id >= DR_NUM_PARAMS) return;
     const auto& pl = drumSmoothPlan();
     ps_[(size_t)id] = p_[(size_t)id];
     int k = -1;
     if (id == DG_MASTER_VOLUME) {
-        k = pl.n - 1;
+        k = pl.masterVolSlot;
     } else if (id < DR_NPADS * DPAD_NFIELDS) {
         const int slot = pl.slotOfField[id % DPAD_NFIELDS];
         if (slot >= 0) k = (id / DPAD_NFIELDS) * DR_NSMOOTH_FIELDS + slot;
+    } else if (id >= DG_FX_BASE && id < DR_NUM_PARAMS) {
+        k = pl.slotOfGroupFx[id - DG_FX_BASE];
     }
-    if (k >= 0) smCur_[k] = p_[(size_t)id];
+    if (k >= 0) {
+        const float v = p_[(size_t)id];
+        smCur_[k] = smFrom_[k] = smTarget_[k] = v;
+    }
 }
 
-// Once per render() call: everything unsmoothed passes through as-is, the
-// smoothed ids resume where their ramps left off, and a new ramp of n samples
-// toward the host's latest targets is armed.
-void DrumEngine::beginBlockParams(int n) {
+// Once per render() call: everything unsmoothed passes through as-is, and
+// whenever any smoothed target changes, arm a fixed-time ramp (DR_PARAM_RAMP_SEC)
+// independent of host block size or MIDI fragmentation.
+void DrumEngine::beginBlockParams() noexcept {
     const auto& pl = drumSmoothPlan();
     ps_ = p_;
+    bool changed = false;
     for (int k = 0; k < pl.n; k++) {
-        smFrom_[k] = smCur_[k];
-        ps_[(size_t)pl.id[k]] = smCur_[k];
+        const int id = pl.id[k];
+        if (!autoPlayer_.isHeld(id) && !std::equal_to<float>{}(p_[(size_t)id], smTarget_[k]))
+            changed = true;
+        ps_[(size_t)id] = smCur_[k];
     }
-    rampLen_ = std::max(1, n);
-    rampPos_ = 0;
+    if (changed) {
+        for (int k = 0; k < pl.n; k++) {
+            smFrom_[k] = smCur_[k];
+            smTarget_[k] = p_[(size_t)pl.id[k]];
+        }
+        rampLen_ = std::max(1, (int)std::lround(DR_PARAM_RAMP_SEC * sr_));
+        rampPos_ = 0;
+    }
 }
 
-// One <=128-sample chunk of the ramp. The value depends only on how far into
-// the call the chunk ends, so it does not matter how the host splits the block.
-void DrumEngine::advanceSmoothers(int n) {
+// One <=128-sample chunk of the fixed-time ramp.
+void DrumEngine::advanceSmoothers(int n) noexcept {
     const auto& pl = drumSmoothPlan();
-    rampPos_ = std::min(rampPos_ + n, rampLen_);
+    if (rampPos_ < rampLen_)
+        rampPos_ = std::min(rampPos_ + n, rampLen_);
     const bool atEnd = rampPos_ >= rampLen_;
-    const double u = (double)rampPos_ / (double)rampLen_;
+    const double u = rampLen_ > 0 ? (double)rampPos_ / (double)rampLen_ : 1.0;
     for (int k = 0; k < pl.n; k++) {
         const int id = pl.id[k];
         const float t = p_[(size_t)id];
-        if (autoPlayer_.isHeld(id)) { smCur_[k] = smFrom_[k] = ps_[(size_t)id] = t; continue; }
+        if (autoPlayer_.isHeld(id)) {
+            smCur_[k] = smFrom_[k] = smTarget_[k] = ps_[(size_t)id] = t;
+            continue;
+        }
         const float f = smFrom_[k];
-        if (t == f) continue;                       // idle: one compare, no work
+        if (std::equal_to<float>{}(t, f) && std::equal_to<float>{}(smCur_[k], t)) continue;     // idle: no work
         float c;
-        if (atEnd) {
+        if (atEnd || !std::isfinite((double)t) || !std::isfinite((double)f)) {
             c = t;
-        } else if (pl.logDomain[k]) {
-            const double lf = std::log((double)std::max(1.0e-6f, f));
-            const double lt = std::log((double)std::max(1.0e-6f, t));
+        } else if (pl.logDomain[k] && f > 1.0e-6f && t > 1.0e-6f) {
+            const double lf = std::log((double)f);
+            const double lt = std::log((double)t);
             c = (float)std::exp(lf + (lt - lf) * u);
         } else {
             c = (float)((double)f + ((double)t - (double)f) * u);
@@ -202,19 +250,25 @@ static inline double rdH(const float* d, int off, int im1, int i0, int i1, int i
 }
 
 // ---- PadVoice::trigger (js:61-69) — resets exactly the same state ----
-void DrumEngine::PadVoice::trigger(double v, double rnd) {
+void DrumEngine::PadVoice::trigger(double v, double rnd) noexcept {
     active = true; choking = false;
     vel = v; rand = rnd;
     t = 0; ampLevel = 0;
     oA.posSm = -1; oA.havePrev = false; oA.pData = nullptr;
     oAxLeft = 0;                                   // Finding J2
-    oA.tableOwner.reset(); oAx.tableOwner.reset();
+    oAOwner.reset(); oAxOwner.reset();
     oA.data = oAx.data = nullptr;
+    oA.table = oAx.table = nullptr;
+    oA.tableIdx = -1;
+    oA.phaseNeedsInit = false;
     sample.pos = -1; sample.index = -1; sample.done = false;
     sample.pStep = 0; sample.havePrev = false;
     sample.xfIndex = -1; sample.xfLeft = 0; sample.xfDone = true;
     std::fill(std::begin(f.svf), std::end(f.svf), 0.0);
-    f.cutSm = 0; f.cutPrev = -1; f.osL.reset(); f.osR.reset(); f.adaaMix = 0;
+    f.cutSm = 0; f.cutLogSm = 0; f.cutLogTarget = 0; f.cutLogPrev = 0; f.haveCutPrev = false;
+    f.k1Prev = -1;
+    f.onPrev = false; f.hasOnPrev = false; f.onXfLeft = 0;
+    f.osL.reset(); f.osR.reset(); f.adaaMix = 0;
     std::fill(std::begin(f.svfOld), std::end(f.svfOld), 0.0);
     f.pFtype = -1; f.xfLeft = 0;
     noiseY = 0; ringPhase = 0.25;
@@ -230,22 +284,24 @@ void DrumEngine::prepare(double sampleRate) {
     autoPlayer_.prepare();
     if (!sequenceAuto_) sequenceAuto_ = std::make_unique<AutoBank>();
     sr_ = sampleRate;
-    // The native processor publishes at most DR_NPATTERNS chain entries.
-    // Reserve here so its audio-side setChain never grows storage; standalone
-    // engine callers retain the existing arbitrary-length chain API.
-    chain_.reserve(DR_NPATTERNS);
+    rng_ = Rng{};
     dcR_ = std::pow(DR_DC_R, 48000.0 / sr_);
     chokeCoef_ = 1.0 - std::exp(-1.0 / (DR_CHOKE_TAU * sr_));   // Finding D9
     snapSmoothers();                 // Finding J1: no stale ramp survives a re-prepare
     for (auto& row : fxSeen_) std::fill(std::begin(row), std::end(row), -1.0e30f);
     std::fill(groupFxSeen_.begin(), groupFxSeen_.end(), -1.0e30f);
-    for (auto& fx : padFx_) fx.prepare(sampleRate);
-    for (auto& fx : groupFx_) fx.prepare(sampleRate);
+    // Pad inserts use the shared per-bus reverbs_, so skip allocating unused
+    // per-pad Freeverb buffers (~2.5-5 MB saved across 16 pads).
+    for (auto& fx : padFx_) fx.prepare(sampleRate, false);
+    for (auto& fx : groupFx_) fx.prepare(sampleRate, true);
     for (auto& rv : reverbs_) rv.prepare(sampleRate);
     for (auto& b : busOut_) b.prepare(sampleRate);
+    for (auto& d : padKeyDlyL_) d.prepare(kDriveLatency + 4);
+    for (auto& d : padKeyDlyR_) d.prepare(kDriveLatency + 4);
     // Finding D9: the one-shot bank is a function-local static that render()
     // used to touch first — its first-use construction would allocate on the
     // audio thread. Build it here instead.
+    (void)drumSmoothPlan(); // pre-warm static smooth plan off audio thread (RTSan)
     (void)drumOneShots();
     // Finding D9: sequencer/clip timing state is computed in samples, so it
     // must not survive a rate change. samplesToNext_ = 0 refires the next step
@@ -258,13 +314,34 @@ void DrumEngine::prepare(double sampleRate) {
     panic();
 }
 
-void DrumEngine::panic() {
+void DrumEngine::reset() noexcept {
+    panic();
+    rng_ = Rng{};
+    snapSmoothers();
+    for (auto& fx : padFx_) fx.reset();
+    for (auto& fx : groupFx_) fx.reset();
+    for (auto& rv : reverbs_) rv.reset();
+    for (auto& b : busOut_) b.reset();
+    for (auto& d : padKeyDlyL_) d.reset();
+    for (auto& d : padKeyDlyR_) d.reset();
+    samplesToNext_ = 0;
+    hostSynced_ = false;
+    hostEndPpq_ = 0;
+}
+
+void DrumEngine::releaseAll() noexcept {
+    for (auto& v : voices_) v.choke();
+    for (auto& v : tails_) v.choke();
+    for (auto& v : fades_) v.choke();
+}
+
+void DrumEngine::panic() noexcept {
     for (auto& v : voices_) v.kill();
     for (auto& v : tails_) v.kill();
     for (auto& v : fades_) v.kill();
 }
 
-void DrumEngine::selectPad(int i) {
+void DrumEngine::selectPad(int i) noexcept {
     sel_ = std::max(0, std::min(DR_NPADS - 1, i));
 }
 
@@ -312,7 +389,7 @@ void DrumEngine::drainRetiredTables() {
 }
 
 // ---- trigger (js:126-143): choke group scan, velocity clamp, phase preset ----
-void DrumEngine::trigger(int padI, float vel) {
+void DrumEngine::trigger(int padI, float vel) noexcept {
     if (padI < 0 || padI >= DR_NPADS) return;
     int g = (int)param(dpid(padI, DP_CHOKE));
     if (g > 0) {
@@ -324,37 +401,30 @@ void DrumEngine::trigger(int padI, float vel) {
             }
     }
     PadVoice& v = voices_[(size_t)padI];
-    // Finding D2: a retrigger used to zero the sounding voice in one sample,
-    // so any decay longer than the step spacing clicked on every hit. Move the
-    // old voice to the pad's tail slot and let it run the same choke fade while
-    // the new hit starts clean on the main slot. Two hits inside one fade
-    // (~3 ms) collide: the tail slot is still busy. Keep whichever tail is
-    // louder (a quiet tail replacing a loud one would cut it, which clicks)
-    // and park the quieter sounding hit on the second fade slot instead of
-    // restarting it in place. Only a third hit inside one fade still cuts its
-    // quietest voice. Same policy as js.
+    // Finding D2: move sounding voice to tail/fade slot so retriggers fade
+    // smoothly over DR_CHOKE_TAU instead of cutting in one sample.
     if (v.active && v.ampLevel > 1e-4) {
         PadVoice& tl = tails_[(size_t)padI];
         PadVoice& fd = fades_[(size_t)padI];
         if (!tl.active || tl.ampLevel <= v.ampLevel) {
-            tl = v;
+            tl = std::move(v);
             tl.choke();
         } else if (!fd.active || fd.ampLevel <= v.ampLevel) {
-            fd = v;
+            fd = std::move(v);
             fd.choke();
         }
     }
     double vv = std::isfinite(vel) ? (double)vel : 1.0;
     v.trigger(clampd(vv, 0.0, 1.0), rng_.next() * 2.0 - 1.0);
-    double phaseA = std::fmod(clampd(param(dpid(padI, DP_OSCA_PHASE)), 0.0, 1.0) * 2048.0, 2048.0);
-    for (int i = 0; i < DR_MAXUNI; i++) {
-        v.oA.phases[i] = phaseA;
-    }
+    // Store normalised phase [0, 1); setupOsc resolves it against table->size
+    // under the render epoch so non-2048 tables are addressed accurately.
+    v.oA.phaseNorm = clampd(param(dpid(padI, DP_OSCA_PHASE)), 0.0, 1.0);
+    v.oA.phaseNeedsInit = true;
     hits_ |= 1u << padI;
 }
 
 // ---- sequencer control (worklet onMsg 'pats'/'chain'/'play'/'stop', js:110-120) ----
-void DrumEngine::play() {
+void DrumEngine::play() noexcept {
     if (hostPlaying_) return;          // host owns the transport while rolling
     playing_ = true; step_ = -1; chainPos_ = 0; samplesToNext_ = 0;
     lanePositions_.fill(0);
@@ -371,26 +441,27 @@ void DrumEngine::play() {
     }
 }
 
-void DrumEngine::stop() {
+void DrumEngine::stop() noexcept {
     playing_ = false; step_ = -1;
     rhythmHasNext_ = false;
 }
 
-void DrumEngine::setPatterns(const uint8_t* data, int n) {
+void DrumEngine::setPatterns(const uint8_t* data, int n) noexcept {
     if (data && n == (int)pats_.size())
         std::copy(data, data + n, pats_.begin());
 }
 
-void DrumEngine::setChain(const int* list, int n) {
+void DrumEngine::setChain(const int* list, int n) noexcept {
     if (!list || n <= 0) return;                    // ignore empty (js:112)
-    chain_.assign(list, list + n);
-    for (int& c : chain_)                           // js does `x|0`; C++ additionally
-        c = std::max(0, std::min(DR_NPATTERNS - 1, c));   // clamps for memory safety
-    chainPos_ = std::min(chainPos_, (int)chain_.size() - 1);
-    rhythmScheduler_.setChain(chain_.data(), (int)chain_.size());
+    const int len = std::min(n, DR_NPATTERNS);
+    chainLen_ = len;
+    for (int i = 0; i < len; ++i)
+        chain_[(size_t)i] = std::max(0, std::min(DR_NPATTERNS - 1, list[i]));
+    chainPos_ = std::min(chainPos_, chainLen_ - 1);
+    rhythmScheduler_.setChain(chain_.data(), chainLen_);
 }
 
-void DrumEngine::setDrumRhythm(const DrumRhythm* rhythm) {
+void DrumEngine::setDrumRhythm(const DrumRhythm* rhythm) noexcept {
     const DrumRhythm next = rhythm ? *rhythm : DrumRhythm{};
     if (!validateDrumRhythm(next)) return;
     if (hasRhythm_ == (rhythm != nullptr) && sameRhythm(rhythm_, next)) return;
@@ -407,23 +478,23 @@ void DrumEngine::setDrumRhythm(const DrumRhythm* rhythm) {
     rhythmMapFrame_ = rhythmFrame_;
 }
 
-void DrumEngine::setBpmOverride(double bpm) {
+void DrumEngine::setBpmOverride(double bpm) noexcept {
     bpmOverride_ = bpm > 0 ? bpm : 0;
 }
 
-double DrumEngine::effectiveBpm() const {
+double DrumEngine::effectiveBpm() const noexcept {
     double pbpm = std::fpclassify(p_[DG_SEQ_BPM]) != FP_ZERO ? (double)p_[DG_SEQ_BPM] : 126.0;
     return bpmOverride_ > 0 ? bpmOverride_ : clampd(pbpm, 60.0, 200.0);
 }
 
-double DrumEngine::currentRhythmBeat() const {
+double DrumEngine::currentRhythmBeat() const noexcept {
     if (!playing_) return rhythmMapBeat_;
     const double bpm = std::max(1.0, rhythmScheduler_.bpm());
     return rhythmMapBeat_ + (double)(rhythmFrame_ - rhythmMapFrame_)
         * bpm / (60.0 * sr_);
 }
 
-void DrumEngine::syncRhythmTempo() {
+void DrumEngine::syncRhythmTempo() noexcept {
     const double bpm = hostPlaying_ ? hostBpm_ : effectiveBpm();
     const double swing = clampd((double)param(DG_MASTER_SWING), 0.0, 1.0);
     const double oldBpm = rhythmScheduler_.bpm();
@@ -461,7 +532,7 @@ void DrumEngine::syncRhythmTempo() {
         rhythmHasNext_ = false;
 }
 
-void DrumEngine::emitSequencerHit(int pad, float velocity) {
+void DrumEngine::emitSequencerHit(int pad, float velocity) noexcept {
     if (!queueHits_) {
         trigger(pad, velocity);
         return;
@@ -471,7 +542,7 @@ void DrumEngine::emitSequencerHit(int pad, float velocity) {
     hit = std::max(hit, (std::uint8_t)(velocity >= DR_ACCENT_VEL ? 2 : 1));
 }
 
-void DrumEngine::flushSequencerHits() {
+void DrumEngine::flushSequencerHits() noexcept {
     for (int pad = 0; pad < DR_NPADS; ++pad) {
         const auto hit = queuedHits_[(size_t)pad];
         if (hit) trigger(pad, hit == 2 ? DR_ACCENT_VEL : DR_PLAIN_VEL);
@@ -482,7 +553,7 @@ void DrumEngine::flushSequencerHits() {
 // ---- host transport lock ----
 // The DAW owns the clock: steps derive from song position (ppq), so loops,
 // jumps and mid-bar starts all land sample-accurately without local state.
-void DrumEngine::setHostTransport(double ppq, double bpm, bool playing) {
+void DrumEngine::setHostTransport(double ppq, double bpm, bool playing) noexcept {
     if (!std::isfinite(ppq)) ppq = 0;
     if (!(std::isfinite(bpm) && bpm > 1.0)) bpm = 120;
     if (playing && !hostPlaying_) {
@@ -502,13 +573,13 @@ void DrumEngine::setHostTransport(double ppq, double bpm, bool playing) {
 // Nominal song position of absolute 16th k, with the current swing. Swing
 // shifts odd 16ths late by up to DR_SWING_MAX of a step (0.25 ppq), matching
 // fireStep()'s `dur - offNow + offNext` timing in the ppq domain.
-double DrumEngine::hostStepPpq(long k) const {
+double DrumEngine::hostStepPpq(long k) const noexcept {
     double swing = clampd((double)p_[DG_MASTER_SWING], 0.0, 1.0);
     return (double)k * 0.25 + ((k & 1) ? swing * DR_SWING_MAX * 0.25 : 0.0);
 }
 
 // Smallest k >= 0 whose p(k) has not passed yet. k < 0 (pre-roll) never fires.
-void DrumEngine::hostResync() {
+void DrumEngine::hostResync() noexcept {
     long k = (long)std::floor(hostPpq_ / 0.25) - 1;
     if (k < 0) k = 0;
     while (hostStepPpq(k) < hostPpq_ - 1e-9) k++;
@@ -525,10 +596,10 @@ void DrumEngine::hostResync() {
     }
 }
 
-void DrumEngine::fireHostStep(long k) {
+void DrumEngine::fireHostStep(long k) noexcept {
     int  s   = (int)(k % DR_STEPS);
     long bar = k / DR_STEPS;
-    chainPos_ = (int)(bar % (long)chain_.size());
+    chainPos_ = (int)(bar % (long)chainLen_);
     int pat = chain_[(size_t)chainPos_];
     for (int i = 0; i < DR_NPADS; i++) {
         if (polyLaneEnabled(i)) continue;
@@ -538,19 +609,19 @@ void DrumEngine::fireHostStep(long k) {
     step_ = s;
 }
 
-bool DrumEngine::polyLaneEnabled(int pad) const {
+bool DrumEngine::polyLaneEnabled(int pad) const noexcept {
     return pad >= 0 && pad < DR_NPADS && hasRhythm_
         && rhythm_.lanes[(size_t)pad].scheduled();
 }
 
-bool DrumEngine::hasPolyRhythm() const {
+bool DrumEngine::hasPolyRhythm() const noexcept {
     if (!hasRhythm_) return false;
     for (const auto& lane : rhythm_.lanes)
         if (lane.scheduled()) return true;
     return false;
 }
 
-void DrumEngine::fireRhythmEvent(const DrumRhythmEvent& event) {
+void DrumEngine::fireRhythmEvent(const DrumRhythmEvent& event) noexcept {
     if (event.lane >= 0 && event.lane < 16) lanePositions_[(size_t)event.lane] = event.sourceBar * 16 + event.sourceStep + 1;
     if (event.lane < 0 || event.lane >= DR_NPADS || !polyLaneEnabled(event.lane)) return;
     const int pat = std::max(0, std::min(DR_NPATTERNS - 1, event.sourceBar));
@@ -563,7 +634,7 @@ void DrumEngine::fireRhythmEvent(const DrumRhythmEvent& event) {
 // Hosted twin of fireHostStep (docs/sq4-clips.md §6): byte source is the
 // ClipHost's live clip instead of pats_/chain_. Each pad's val is
 // independent (no tie/slide lookahead), so this is a straight per-pad scan.
-void DrumEngine::hostTempo(double bpm, double swing, double anchorFrame) {
+void DrumEngine::hostTempo(double bpm, double swing, double anchorFrame) noexcept {
     const bool changed = bpm != effectiveBpm() || swing != hostSwing_ || anchorFrame != anchorFrame_;
     setBpmOverride(bpm); anchorFrame_ = anchorFrame; hostSwing_ = swing;
     clipHost_.setTempo(effectiveBpm(), swing, sr_, anchorFrame);
@@ -572,12 +643,12 @@ void DrumEngine::hostTempo(double bpm, double swing, double anchorFrame) {
     // Anchor may be fractional; retime at the current integer audio frame.
     clipRhythmScheduler_.retime(std::max(0.0, (hostFrame_ - anchorFrame_) * effectiveBpm() / (60.0 * sr_)), (int64_t)hostFrame_);
 }
-void DrumEngine::hostClip(const uint8_t* data, int bytes, int bars, double at, int tag, const DrumRhythm* rhythm, const AutoBank* automation) {
+void DrumEngine::hostClip(const uint8_t* data, int bytes, int bars, double at, int tag, const DrumRhythm* rhythm, const AutoBank* automation) noexcept {
     autoPlayer_.schedule(automation);
     pendingClipRhythm_ = rhythm ? *rhythm : DrumRhythm{}; pendingClipHasRhythm_ = rhythm != nullptr;
     clipHost_.scheduleClip(data, (size_t)bytes, bars, at, tag);
 }
-void DrumEngine::hostClipUpdate(const uint8_t* data, int bytes, int bars, const DrumRhythm* rhythm, const AutoBank* automation) {
+void DrumEngine::hostClipUpdate(const uint8_t* data, int bytes, int bars, const DrumRhythm* rhythm, const AutoBank* automation) noexcept {
     const bool pending = clipHost_.hasPending();
     autoPlayer_.update(automation, pending);
     clipHost_.updateClip(data, (size_t)bytes, bars);
@@ -587,7 +658,7 @@ void DrumEngine::hostClipUpdate(const uint8_t* data, int bytes, int bars, const 
         syncClipRhythm(false);
     }
 }
-void DrumEngine::syncClipRhythm(bool launch) {
+void DrumEngine::syncClipRhythm(bool launch) noexcept {
     if (clipRhythmHasNext_) clipRhythmScheduler_.returnEvent(clipRhythmNext_);
     clipRhythmHasNext_ = false;
     const double beat = std::max(0.0, (hostFrame_ - anchorFrame_) * effectiveBpm() / (60.0 * sr_));
@@ -603,13 +674,13 @@ void DrumEngine::syncClipRhythm(bool launch) {
     } else clipRhythmScheduler_.updateRhythm(clipRhythm_, beat, (uint64_t)std::max(0.0, std::ceil(beat * 4 - 1e-9)));
     clipRhythmScheduler_.retime(beat, (int64_t)hostFrame_);
 }
-void DrumEngine::fireClipRhythm(const DrumRhythmEvent& event) {
+void DrumEngine::fireClipRhythm(const DrumRhythmEvent& event) noexcept {
     if (event.lane < 0 || event.lane >= 16 || event.sourceBar < 0 || event.sourceBar >= clipHost_.clipBars()) return;
     lanePositions_[(size_t)event.lane] = event.sourceBar * 16 + event.sourceStep + 1;
     const auto value = clipHost_.clipData()[(event.sourceBar * 16 + event.lane) * 16 + event.sourceStep];
     if (value) emitSequencerHit(event.lane, value == 2 ? DR_ACCENT_VEL : DR_PLAIN_VEL);
 }
-int DrumEngine::renderClipTiming(double frame, int maxRun) {
+int DrumEngine::renderClipTiming(double frame, int maxRun) noexcept {
     // One transport sample first, so a swap/stop is applied before lane hits.
     clipHost_.tick(frame, 1, [&](int abs) { clipFireAt(abs); }, [&](bool) {
         autoPlayer_.swap();
@@ -635,7 +706,7 @@ int DrumEngine::renderClipTiming(double frame, int maxRun) {
     return run;
 }
 
-void DrumEngine::clipFireAt(int abs) {
+void DrumEngine::clipFireAt(int abs) noexcept {
     const uint8_t* clip = clipHost_.clipData();
     const int bar = abs / DR_STEPS, s = abs % DR_STEPS;
     for (int i = 0; i < DR_NPADS; i++) {
@@ -647,14 +718,14 @@ void DrumEngine::clipFireAt(int abs) {
 
 // ---- fireStep (js:493-518). The host-tempo override bypasses the 60..200 ----
 // ---- param clamp — the sequencer follows whatever the DAW runs at.       ----
-void DrumEngine::fireStep() {
+void DrumEngine::fireStep() noexcept {
     ++internalGridOrdinal_;
     double bpm = effectiveBpm();
     double dur = (60.0 / bpm / 4.0) * sr_;
     double swing = p_[DG_MASTER_SWING];
     if (step_ + 1 >= DR_STEPS) {                    // bar wrap advances the chain
         step_ = -1;
-        chainPos_ = (chainPos_ + 1) % (int)chain_.size();
+        chainPos_ = (chainPos_ + 1) % chainLen_;
     }
     int s = (step_ + 1) % DR_STEPS;
     int pat = chain_[(size_t)chainPos_];
@@ -671,7 +742,7 @@ void DrumEngine::fireStep() {
 }
 
 // ---- padMod (js:145-169) ----
-DrumEngine::Mod DrumEngine::padMod(int padI, const PadVoice& v) const {
+DrumEngine::Mod DrumEngine::padMod(int padI, const PadVoice& v) const noexcept {
     Mod m;
     double dec = std::max(0.002, (double)param(dpid(padI, DP_MODENV_DEC)) / 4.5);
     double env = std::exp(-(double)v.t / (dec * sr_));
@@ -699,7 +770,7 @@ DrumEngine::Mod DrumEngine::padMod(int padI, const PadVoice& v) const {
 // ---- setupOsc (js:171-230). base = dpid(pad, DP_OSCA_TABLE or DP_OSCB_TABLE);
 // the 8 osc fields are contiguous: table,pos,tune,fine,phase,unison,detune,level.
 bool DrumEngine::setupOsc(OscState& o, int base, double pitchEnv,
-                          double mPos, double mFine, double mPitch, int n) {
+                          double mPos, double mFine, double mPitch, int n) noexcept {
     int ti = (int)param(base);
     const DrumTable* table =
         (ti >= 0 && ti < (int)curTables_->size() && (*curTables_)[(size_t)ti]->data)
@@ -717,6 +788,8 @@ bool DrumEngine::setupOsc(OscState& o, int base, double pitchEnv,
 
     int uni = std::max(1, std::min(DR_MAXUNI, (int)param(base + 5)));
     double det = param(base + 6);
+    if (!std::isfinite(det)) det = 0.0;
+    det = clampd(det, 0.0, 1.0);
     const double spr = 0.6;
 
     double pos = clampd(param(base + 1) + mPos, 0.0, 1.0);
@@ -727,9 +800,16 @@ bool DrumEngine::setupOsc(OscState& o, int base, double pitchEnv,
     o.posF = posF;
     o.f0 = f0;
 
+    if (o.phaseNeedsInit) {
+        const double ph0 = std::fmod(o.phaseNorm * (double)table->size, (double)table->size);
+        for (int u = 0; u < DR_MAXUNI; ++u) o.phases[u] = ph0;
+        o.phaseNeedsInit = false;
+    }
+
     double cps = freq / sr_;
     o.data = table->data;
-    o.tableOwner = (*curTables_)[(size_t)ti];
+    o.table = table;
+    o.tableIdx = ti;
     o.frames = table->frames;
     o.mips = table->mips;
     o.mask = table->mask;
@@ -754,13 +834,16 @@ bool DrumEngine::setupOsc(OscState& o, int base, double pitchEnv,
 // pan gains ramp from the previous sub-block's targets (staircase-free pitch
 // env / mod sweeps), and table reads are cubic Hermite. Same scheme as
 // Engine::renderOsc — see there for the ramp-validity rules. ----
-void DrumEngine::renderOsc(OscState& o, float* tmpL, float* tmpR, int off, int n) {
+void DrumEngine::renderOsc(OscState& o, float* tmpL, float* tmpR, int off, int n) noexcept {
     const float* data = o.data;
     const int mask = o.mask, size = o.size;
     const double invN = 1.0 / n;
     const bool rp = o.havePrev && o.pUni == o.uni && o.pData == data;
     const double ft1 = o.posF - o.f0;
-    const double ft0 = rp ? clampd(o.pPosF - o.f0, -1.0, 1.0) : ft1;
+    // Snap morph fraction when crossing a frame boundary (matches web) so an
+    // upward crossing never extrapolates a negative ft0.
+    const double ft0 = (rp && (int)std::floor(o.pPosF) == o.f0)
+        ? clampd(o.pPosF - o.f0, 0.0, 1.0) : ft1;
     const double dFt = (ft1 - ft0) * invN;
     // Derive the mip from the actual linearly ramped increment, not a
     // logarithmic pitch target. Both tables remain below Nyquist throughout
@@ -833,24 +916,33 @@ void DrumEngine::renderOsc(OscState& o, float* tmpL, float* tmpR, int off, int n
 // DR_SWITCH_FADE. A second switch inside the fade simply restarts it from the
 // current mix, exactly like the filter-type case.
 void DrumEngine::renderOscLayer(PadVoice& v, int padI, double pitchEnv, const Mod& m,
-                                float* tmpL, float* tmpR, int at, int count) {
-    const OscState before = v.oA;                 // pre-setup: the outgoing config
+                                float* tmpL, float* tmpR, int at, int count) noexcept {
+    // OscState is POD (no shared_ptr): copying into `before` does zero atomic
+    // refcount ops. Lifetime pins live on v.oAOwner / v.oAxOwner and only update
+    // when the table pointer actually changes.
+    const OscState before = v.oA;
     const bool aOn = setupOsc(v.oA, dpid(padI, DP_OSCA_TABLE), pitchEnv,
                               m.posA, m.fineA, m.pitch, count);
     if (aOn && before.havePrev && before.data != nullptr
         && (v.oA.data != before.data || v.oA.uni != before.uni)) {
         v.oAx = before;
+        v.oAxOwner = (v.oA.table != before.table) ? std::move(v.oAOwner) : v.oAOwner;
         v.oAx.havePrev = false;      // frozen configuration: nothing to ramp from
         v.oAxLen = std::max(1, (int)(DR_SWITCH_FADE * sr_));
         v.oAxLeft = v.oAxLen;
         v.oA.havePrev = false;       // and the incoming one has no valid previous target
+    }
+    if (aOn && v.oAOwner.get() != v.oA.table && v.oA.tableIdx >= 0
+        && v.oA.tableIdx < (int)curTables_->size()) {
+        v.oAOwner = (*curTables_)[(size_t)v.oA.tableIdx];
     }
 
     if (v.oAxLeft <= 0) {
         if (aOn) renderOsc(v.oA, tmpL, tmpR, at, count);
         else {
             v.oA.havePrev = false;
-            v.oA.data = nullptr; v.oA.tableOwner.reset();
+            v.oA.data = nullptr; v.oA.table = nullptr;
+            if (v.oAOwner) v.oAOwner.reset();
         }
         return;
     }
@@ -861,7 +953,8 @@ void DrumEngine::renderOscLayer(PadVoice& v, int padI, double pitchEnv, const Mo
     if (aOn) renderOsc(v.oA, yL_, yR_, 0, count);
     else {
         v.oA.havePrev = false;
-        v.oA.data = nullptr; v.oA.tableOwner.reset();
+        v.oA.data = nullptr; v.oA.table = nullptr;
+        if (v.oAOwner) v.oAOwner.reset();
     }
     for (int i = 0; i < count; i++) {
         double wOut, wIn;
@@ -871,7 +964,8 @@ void DrumEngine::renderOscLayer(PadVoice& v, int padI, double pitchEnv, const Mo
     }
     v.oAxLeft = std::max(0, v.oAxLeft - count);
     if (v.oAxLeft == 0) {
-        v.oAx.data = nullptr; v.oAx.tableOwner.reset();
+        v.oAx.data = nullptr; v.oAx.table = nullptr;
+        if (v.oAxOwner) v.oAxOwner.reset();
     }
 }
 
@@ -888,7 +982,7 @@ static const int    DR_SINC_RES   = 256;     // table points per output sample
 static const int    DR_SINC_HALF  = 11;      // prototype half width, output samples
 static const double DR_SINC_CUT   = 0.47;    // cycles per output sample at -6 dB
 static const double DR_SINC_BETA  = 7.0;
-static const double DR_SINC_MAXAST = 5.8;    // wider kernels stop narrowing (<= 64 taps/side)
+static const double DR_SINC_MAXAST = 24.0;   // covers >4.5 octaves pitch-up without aliasing
 static const double DR_SINC_BLEND = 1.05;    // ast where the Hermite read is fully replaced
 
 struct DrSincTable {
@@ -983,15 +1077,16 @@ static void runSampleLayer(const DrumSampleRun& c, double& pos, bool& done,
             const double reach = DR_SINC_HALF * sc;
             const int k0 = (int)std::ceil(pos - reach), k1 = (int)std::floor(pos + reach);
             double acc = 0, wsum = 0;
+            constexpr int kMaxIdx = DR_SINC_HALF * DR_SINC_RES;
             for (int k = k0; k <= k1; ++k) {
                 const double u = std::fabs((double)k - pos) * inv;
-                const int ti = (int)u;
+                const int ti = std::min(kMaxIdx, (int)u);
                 const double* tp = kDrSinc.t + ti;
                 const double w = tp[0] + (u - ti) * (tp[1] - tp[0]);
                 acc += w * d[k < 0 ? 0 : (k > last ? last : k)];
                 wsum += w;
             }
-            const double kern = acc / wsum;
+            const double kern = std::fabs(wsum) > 1e-12 ? acc / wsum : rd(pos);
             const double mix = std::min((ast - 1.0) / (DR_SINC_BLEND - 1.0), 1.0);
             value = mix >= 1.0 ? kern : rd(pos) + (kern - rd(pos)) * mix;
         } else {
@@ -1018,7 +1113,7 @@ static void runSampleLayer(const DrumSampleRun& c, double& pos, bool& done,
 // can serve both sides of a sample-slot crossfade.
 void DrumEngine::renderSample(SampleState& state, int padI, double pitchEnv,
                               double modStart, double modFine, double modPitch,
-                              float* tmpL, float* tmpR, int off, int n) const {
+                              float* tmpL, float* tmpR, int off, int n) const noexcept {
     const auto& bank = drumOneShots();
     if (bank.empty()) return;
     if (state.done && state.xfLeft <= 0) return;
@@ -1101,17 +1196,19 @@ void DrumEngine::renderSample(SampleState& state, int padI, double pitchEnv,
     state.havePrev = true;
 }
 
-// ---- setupFilter (js:282-301): Cytomic SVF; smoothing is chunk-invariant
-// (Finding 6) and runFilter ramps cutPrev -> cutTarget (Finding 7). ----
-void DrumEngine::setupFilter(FilterState& fs, int padI, double mCut, double mRes, int n) {
+// ---- setupFilter (js:282-301): Cytomic SVF; cutoff smoothed in log2(Hz)
+// (perceptually uniform sweeps) and k1 ramped smoothly in runFilter. ----
+void DrumEngine::setupFilter(FilterState& fs, int padI, double mCut, double mRes, int n) noexcept {
     int ftype = (int)param(dpid(padI, DP_FLT_TYPE));
     fs.ftype = ftype;
     double fc = param(dpid(padI, DP_FLT_CUT)) * std::pow(2.0, mCut * DR_MOD_LOG_D);
     if (!std::isfinite(fc)) fc = 20;
     fc = clampd(fc, 20.0, sr_ * 0.45);
-    if (fs.cutSm <= 0) fs.cutSm = fc;
-    fs.cutSm += (fc - fs.cutSm) * smoothCoef(n, DR_CUT_TAU * sr_);
-    fs.cutTarget = fs.cutSm;
+    const double logFc = std::log2(fc);
+    if (fs.cutSm <= 0) fs.cutLogSm = logFc;
+    else fs.cutLogSm += (logFc - fs.cutLogSm) * smoothCoef(n, DR_CUT_TAU * sr_);
+    fs.cutSm = std::exp2(fs.cutLogSm);
+    fs.cutLogTarget = fs.cutLogSm;
     double res = clampd(param(dpid(padI, DP_FLT_RES)) + mRes, 0.0, 0.999);
     vizCut[(size_t)padI] = (float)fs.cutSm;
     vizRes[(size_t)padI] = (float)res;
@@ -1122,7 +1219,7 @@ void DrumEngine::setupFilter(FilterState& fs, int padI, double mCut, double mRes
 
 // ---- runFilter (js:303-367): ADAA lcosh drive, SVF, LP24 second pass ----
 void DrumEngine::runFilter(FilterState& fs, const float* inL, const float* inR,
-                           float* outL, float* outR, double drive, int n) const {
+                           float* outL, float* outR, double drive, int n) const noexcept {
     const double adaaTarget = clampd(drive / DR_ADAA_FADE_WIDTH, 0.0, 1.0);
     const double adaaStart = fs.adaaMix;
     // The drive stage (2x oversampler, see DriveOs.h) is in the path only while
@@ -1153,16 +1250,14 @@ void DrumEngine::runFilter(FilterState& fs, const float* inL, const float* inR,
     }
     fs.adaaMix = active ? adaaTarget : 0;
 
-    // Finding 7: cutoff ramps from the previous chunk's value; coefficients
-    // recomputed per <=32-sample sub-block.
+    // Finding 7: cutoff ramps in log2(Hz) space and k1 ramps linearly across
+    // <=32-sample sub-blocks.
     const int ftype = fs.ftype;
-    const double k1 = fs.k1;
-    const double c1c = fs.cutTarget;
-    const double c0c = fs.cutPrev > 0 ? fs.cutPrev : c1c;
+    const double k1End = fs.k1;
+    const double k1Start = fs.k1Prev > 0 ? fs.k1Prev : k1End;
+    const double lc1 = fs.cutLogTarget;
+    const double lc0 = fs.haveCutPrev ? fs.cutLogPrev : lc1;
 
-    // Finding D9: the output selector used to be a switch inside the sample
-    // loop. A generic lambda takes it per sub-block instead, so the inner loop
-    // is branch-free and each output form inlines on its own.
     auto stage = [](float* buf, double* F, int o1, int at, int m,
                     double a1, double a2, double a3, auto sel) {
         double ic1 = F[o1], ic2 = F[o1 + 1];
@@ -1171,48 +1266,60 @@ void DrumEngine::runFilter(FilterState& fs, const float* inL, const float* inR,
             const double v3 = x - ic2;
             const double v1 = a1 * ic1 + a2 * v3;
             const double v2 = ic2 + a2 * ic1 + a3 * v3;
-            ic1 = 2 * v1 - ic1;
-            ic2 = 2 * v2 - ic2;
+            ic1 = drumFlushDenormal(2 * v1 - ic1);
+            ic2 = drumFlushDenormal(2 * v2 - ic2);
             buf[i] = (float)sel(x, v1, v2);
         }
         F[o1] = ic1; F[o1 + 1] = ic2;
     };
     const auto selLp = [](double, double, double v2) { return v2; };
-    const auto selBp = [k1](double, double v1, double) { return k1 * v1; };
-    const auto selNo = [k1](double x, double v1, double v2) { return x - k1 * v1 - v2; };
-    const auto selHp = [k1](double x, double v1, double) { return x - k1 * v1; };
 
     // One full pass over the chunk for one filter type, on its own state.
     auto runSvf = [&](float* bufL, float* bufR, double* F, int type, bool two) {
         for (int at = 0; at < n; at += 32) {
             const int m = std::min(32, n - at);
-            const double cut = c0c + (c1c - c0c) * ((double)(at + m) / n);
+            const double u = (double)(at + m) / n;
+            const double cut = std::exp2(lc0 + (lc1 - lc0) * u);
+            const double k1 = k1Start + (k1End - k1Start) * u;
             const double gC = std::tan((kPi * cut) / sr_);
             const double a1 = 1 / (1 + gC * (gC + k1));
             const double a2 = gC * a1, a3 = gC * a2;
+            const auto selBp = [k1](double, double v1, double) { return k1 * v1; };
+            // DRUM_FILTER_TYPES: 0=LP12, 1=LP24, 2=BP12, 3=HP12, 4=NOTCH.
+            const auto selHp = [k1](double x, double v1, double v2) { return x - k1 * v1 - v2; };
+            const auto selNo = [k1](double x, double v1, double) { return x - k1 * v1; };
             for (int ch = 0; ch < 2; ch++) {
                 float* buf = ch == 0 ? bufL : bufR;
                 const int o1 = ch * 2;
                 switch (type) {
                     case 0: case 1: stage(buf, F, o1, at, m, a1, a2, a3, selLp); break;
                     case 2:         stage(buf, F, o1, at, m, a1, a2, a3, selBp); break;
-                    case 3:         stage(buf, F, o1, at, m, a1, a2, a3, selNo); break;
-                    default:        stage(buf, F, o1, at, m, a1, a2, a3, selHp); break;
+                    case 3:         stage(buf, F, o1, at, m, a1, a2, a3, selHp); break;
+                    default:        stage(buf, F, o1, at, m, a1, a2, a3, selNo); break;
                 }
             }
-            if (two)
+            if (two) {
+                // Critically damped second stage (k2 = 2.0): delivers true 24 dB/oct
+                // rolloff while keeping peak resonance bounded instead of stacking
+                // two resonant peaks (+46 dB at res=0.999).
+                constexpr double k2 = 2.0;
+                const double a1_2 = 1 / (1 + gC * (gC + k2));
+                const double a2_2 = gC * a1_2, a3_2 = gC * a2_2;
                 for (int ch = 0; ch < 2; ch++)
-                    stage(ch == 0 ? bufL : bufR, F, 4 + ch * 2, at, m, a1, a2, a3, selLp);
+                    stage(ch == 0 ? bufL : bufR, F, 4 + ch * 2, at, m, a1_2, a2_2, a3_2, selLp);
+            }
         }
     };
 
-    // Discrete-switch crossfade. A type change forks the state: the outgoing
-    // type keeps running on svfOld while the incoming one takes over svf, and
-    // the two are mixed over DR_SWITCH_FADE. A second change inside the fade
-    // simply restarts it from the current mix (2 x 3 ms apart never happens in
-    // practice, and restarting is still far smaller a step than a hard switch).
+    // Discrete-switch equal-power crossfade. A type change forks the state:
+    // the outgoing type keeps running on svfOld while the incoming one takes
+    // over svf, and the two are mixed equal-power over DR_SWITCH_FADE.
     if (fs.pFtype >= 0 && (fs.pFtype != ftype || fs.pTwoPole != fs.twoPole)) {
         std::copy(std::begin(fs.svf), std::end(fs.svf), std::begin(fs.svfOld));
+        if (fs.twoPole && !fs.pTwoPole) {
+            // Clear stale stage-2 state when entering LP24.
+            fs.svf[4] = fs.svf[5] = fs.svf[6] = fs.svf[7] = 0.0;
+        }
         fs.xfType = fs.pFtype;
         fs.xfTwoPole = fs.pTwoPole;
         fs.xfLen = std::max(1, (int)(DR_SWITCH_FADE * sr_));
@@ -1229,41 +1336,23 @@ void DrumEngine::runFilter(FilterState& fs, const float* inL, const float* inR,
         std::copy(outR, outR + m, oldR);
         runSvf(oldL, oldR, fs.svfOld, fs.xfType, fs.xfTwoPole);
         runSvf(outL, outR, fs.svf, ftype, fs.twoPole);
-        const double inv = 1.0 / fs.xfLen;
         for (int i = 0; i < m; i++) {
-            const int left = fs.xfLeft - i;
-            const double w = left > 0 ? 1.0 - (double)left * inv : 1.0;  // 0 -> 1
-            outL[i] = (float)(oldL[i] + (outL[i] - oldL[i]) * w);
-            outR[i] = (float)(oldR[i] + (outR[i] - oldR[i]) * w);
+            double wOut, wIn;
+            switchWeights(fs.xfLeft, i, fs.xfLen, wOut, wIn);
+            outL[i] = (float)(wOut * oldL[i] + wIn * outL[i]);
+            outR[i] = (float)(wOut * oldR[i] + wIn * outR[i]);
         }
         fs.xfLeft = std::max(0, fs.xfLeft - m);
     } else {
         runSvf(outL, outR, fs.svf, ftype, fs.twoPole);
     }
-    fs.cutPrev = c1c;
-}
-
-// ---- ampEnv (js:369-383): one-shot AHD, DECAY morphs linear->exp by CURVE ----
-double DrumEngine::ampEnv(const PadVoice& v, int padI, int i) const {
-    double att = std::max(1.0, param(dpid(padI, DP_AENV_ATT)) * sr_);
-    double hold = param(dpid(padI, DP_AENV_HOLD)) * sr_;
-    double dec = std::max(1.0, param(dpid(padI, DP_AENV_DEC)) * sr_);
-    double t = (double)v.t + i;
-    if (t < att) return t / att;
-    double td = t - att - hold;
-    if (td < 0) return 1;
-    if (td >= dec) return 0;
-    double lin = 1 - td / dec;
-    // Finding D3: the raw exponential still sits at e^-4.5 (0.011) when td
-    // reaches dec, so the envelope used to end with a -40 dB step. Normalise it
-    // to reach exactly 0 at the boundary; the shape is otherwise unchanged.
-    double ex = (std::exp(-4.5 * td / dec) - kExpEnd) * kExpNorm;
-    double c = param(dpid(padI, DP_AENV_CURVE));
-    return lin + (ex - lin) * c;
+    fs.cutLogPrev = lc1;
+    fs.haveCutPrev = true;
+    fs.k1Prev = k1End;
 }
 
 // ---- renderPad (js:385-454) ----
-void DrumEngine::renderPad(PadVoice& v, int padI, float* L, float* R, int off, int n) {
+void DrumEngine::renderPad(PadVoice& v, int padI, float* L, float* R, int off, int n) noexcept {
     Mod m = padMod(padI, v);
     float* tmpL = tmpL_;
     float* tmpR = tmpR_;
@@ -1293,37 +1382,69 @@ void DrumEngine::renderPad(PadVoice& v, int padI, float* L, float* R, int off, i
         double y = v.noiseY;
         for (int i = 0; i < n; i++) {
             double w = rng_.next() * 2.0 - 1.0;
-            y += (w - y) * a;
+            y = drumFlushDenormal(y + (w - y) * a);
             float s = (float)(y * noiseGain);
             tmpL[i] += s; tmpR[i] += s;
         }
         v.noiseY = y;
     }
 
-    // Fixed-Hz sine ring modulation creates inharmonic sidebands for bells,
-    // struck metal and cymbals. MIX=0 is an exact bypass; sqrt(2) compensates
-    // the sine carrier's RMS loss at full wet.
+    // Fixed-Hz sine ring modulation (hoisted to complex phasor rotation).
     const double ringMix = clampd(param(dpid(padI, DP_RING_MIX)), 0.0, 1.0);
     if (ringMix > 1e-6) {
         const double ringFreq = clampd(param(dpid(padI, DP_RING_FREQ)), 20.0, sr_ * 0.45);
         const double ringInc = ringFreq / sr_;
-        double phase = v.ringPhase;
+        const double w = 2.0 * kPi * ringInc;
+        const double cosInc = std::cos(w), sinInc = std::sin(w);
+        const double theta0 = v.ringPhase * 2.0 * kPi;
+        double rc = std::cos(theta0), rs = std::sin(theta0);
+        constexpr double kSqrt2 = 1.41421356237309504880;
         for (int i = 0; i < n; ++i) {
-            const double carrier = std::sin(phase * 2.0 * kPi) * std::sqrt(2.0);
+            const double carrier = rs * kSqrt2;
             const float gain = (float)(1.0 + ringMix * (carrier - 1.0));
             tmpL[i] *= gain;
             tmpR[i] *= gain;
-            phase += ringInc;
-            if (phase >= 1.0) phase -= 1.0;
+            const double nc = rc * cosInc - rs * sinInc;
+            rs = rs * cosInc + rc * sinInc;
+            rc = nc;
         }
-        v.ringPhase = phase;
+        v.ringPhase = std::fmod(v.ringPhase + ringInc * n, 1.0);
     }
 
+    // Filter with 3 ms equal-power crossfade on DP_FLT_ON toggle.
+    const bool fltOn = std::fpclassify(param(dpid(padI, DP_FLT_ON))) != FP_ZERO;
+    if (!v.f.hasOnPrev) {
+        v.f.hasOnPrev = true;
+        v.f.onPrev = fltOn;
+        v.f.onXfLeft = 0;
+    } else if (fltOn != v.f.onPrev) {
+        if (fltOn) {
+            std::fill(std::begin(v.f.svf), std::end(v.f.svf), 0.0);
+            std::fill(std::begin(v.f.svfOld), std::end(v.f.svfOld), 0.0);
+            v.f.osL.reset(); v.f.osR.reset(); v.f.adaaMix = 0;
+            v.f.cutSm = 0; v.f.cutLogSm = 0; v.f.haveCutPrev = false; v.f.k1Prev = -1;
+            v.f.pFtype = -1; v.f.xfLeft = 0;
+        }
+        v.f.onPrev = fltOn;
+        v.f.onXfLen = std::max(1, (int)std::lround(DR_SWITCH_FADE * sr_));
+        v.f.onXfLeft = v.f.onXfLen;
+    }
     const float* srcL = tmpL;
     const float* srcR = tmpR;
-    if (std::fpclassify(param(dpid(padI, DP_FLT_ON))) != FP_ZERO) {
+    if (fltOn || v.f.onXfLeft > 0) {
         setupFilter(v.f, padI, m.cut, m.res, n);
         runFilter(v.f, tmpL, tmpR, fL_, fR_, param(dpid(padI, DP_FLT_DRIVE)), n);
+        if (v.f.onXfLeft > 0) {
+            for (int i = 0; i < n; ++i) {
+                double wOut, wIn;
+                switchWeights(v.f.onXfLeft, i, v.f.onXfLen, wOut, wIn);
+                const double dryW = fltOn ? wOut : wIn;
+                const double wetW = fltOn ? wIn : wOut;
+                fL_[i] = (float)(dryW * tmpL[i] + wetW * fL_[i]);
+                fR_[i] = (float)(dryW * tmpR[i] + wetW * fR_[i]);
+            }
+            v.f.onXfLeft = std::max(0, v.f.onXfLeft - n);
+        }
         srcL = fL_; srcR = fR_;
     }
 
@@ -1338,22 +1459,48 @@ void DrumEngine::renderPad(PadVoice& v, int padI, float* L, float* R, int off, i
     double panA = ((pan + 1) * kPi) / 4;
     double panL = std::cos(panA), panR = std::sin(panA);
     const double chokeSlew = 1.0 - std::exp(-1.0 / (DR_CHOKE_SLEW * sr_));
+
+    // Hoisted AHD amp envelope (replaces per-sample std::exp with recursive
+    // ex *= rExp, matching worklet-drum.js).
+    const double att = std::max(1.0, (double)param(dpid(padI, DP_AENV_ATT)) * sr_);
+    const double hold = (double)param(dpid(padI, DP_AENV_HOLD)) * sr_;
+    const double dec = std::max(1.0, (double)param(dpid(padI, DP_AENV_DEC)) * sr_);
+    const double curve = (double)param(dpid(padI, DP_AENV_CURVE));
+    const double decStart = att + hold;
+    const double decEnd = decStart + dec;
+    const double invDec = 1.0 / dec;
+    const double rExp = std::exp(-4.5 * invDec);
+    double ex = -1.0;
+
     for (int i = 0; i < n; i++) {
         const double xl = srcL[i], xr = srcR[i];
-        const double yL = xl - v.dcxL + dcR_ * v.dcyL;   // per-voice DC block
-        const double yR = xr - v.dcxR + dcR_ * v.dcyR;
+        const double yL = drumFlushDenormal(xl - v.dcxL + dcR_ * v.dcyL);   // per-voice DC block
+        const double yR = drumFlushDenormal(xr - v.dcxR + dcR_ * v.dcyR);
         v.dcxL = xl; v.dcyL = yL;
         v.dcxR = xr; v.dcyR = yR;
 
         if (v.choking) {
-            v.ampLevel *= 1 - chokeCoef_;
-            v.chokeSm += (v.ampLevel - v.chokeSm) * chokeSlew;
+            v.ampLevel = drumFlushDenormal(v.ampLevel * (1.0 - chokeCoef_));
+            v.chokeSm = drumFlushDenormal(v.chokeSm + (v.ampLevel - v.chokeSm) * chokeSlew);
             if (v.chokeSm < 1e-4) {
                 v.kill();
                 break;
             }
         } else {
-            v.ampLevel = ampEnv(v, padI, i);
+            const double t = (double)v.t + i;
+            if (t < att) {
+                v.ampLevel = t / att;
+            } else if (t < decStart) {
+                v.ampLevel = 1.0;
+            } else if (t < decEnd) {
+                const double td = t - decStart;
+                if (ex < 0.0) ex = std::exp(-4.5 * td * invDec);
+                else ex *= rExp;
+                const double lin = 1.0 - td * invDec;
+                v.ampLevel = lin + ((ex - kExpEnd) * kExpNorm - lin) * curve;
+            } else {
+                v.ampLevel = 0.0;
+            }
         }
         const double amp = (v.choking ? v.chokeSm : v.ampLevel) * (lg0 + dLg * i);
         L[off + i] += (float)(yL * amp * panL);
@@ -1362,9 +1509,7 @@ void DrumEngine::renderPad(PadVoice& v, int padI, float* L, float* R, int off, i
     v.lgPrev = lg1;
 
     v.t += n;
-    double end = (param(dpid(padI, DP_AENV_ATT)) + param(dpid(padI, DP_AENV_HOLD))
-                + param(dpid(padI, DP_AENV_DEC))) * sr_;
-    if (v.active && !v.choking && (double)v.t >= end && v.ampLevel < 1e-4) v.kill();
+    if (v.active && !v.choking && (double)v.t >= decEnd && v.ampLevel < 1e-4) v.kill();
 }
 
 // ---- process (js:456-491). Chunks to <=128 samples so padMod's block-  ----
@@ -1372,10 +1517,11 @@ void DrumEngine::renderPad(PadVoice& v, int padI, float* L, float* R, int off, i
 // ---- additionally splits at step boundaries (samplesToNext) so steps   ----
 // ---- fire sample-accurately regardless of the host buffer size.        ----
 // Points a pad or group strip at its side-chain key for this chunk.
-void DrumEngine::routeKey(DrumFx& fx, int pos) {
+void DrumEngine::routeKey(DrumFx& fx, int pos, bool forGroup) noexcept {
     const int src = fx.keySource();
     if (src >= 1 && src <= DR_NPADS) {
-        fx.setKey(padDryL_[src - 1], padDryR_[src - 1]);
+        if (forGroup) fx.setKey(padDryDlyL_[src - 1], padDryDlyR_[src - 1]);
+        else          fx.setKey(padDryL_[src - 1], padDryR_[src - 1]);
     } else if (src > DR_NPADS && src - DR_NPADS < KEY_CHANNELS) {
         const float* key = extKey_[(size_t)(src - DR_NPADS)];
         fx.setKey(key ? key + pos : nullptr, key ? key + pos : nullptr);
@@ -1384,7 +1530,7 @@ void DrumEngine::routeKey(DrumFx& fx, int pos) {
     }
 }
 
-void DrumEngine::render(float* outs[DR_NBUSES][2], int n) {
+void DrumEngine::render(float* outs[DR_NBUSES][2], int n) noexcept {
     for (int b = 0; b < DR_NBUSES; b++)
         for (int c = 0; c < 2; c++)
             std::fill(outs[b][c], outs[b][c] + n, 0.0f);
@@ -1399,10 +1545,8 @@ void DrumEngine::render(float* outs[DR_NBUSES][2], int n) {
 
     // Finding J1: start from the raw targets for everything that is not
     // smoothed, then hand the DSP the smoothed view; advanceSmoothers moves it
-    // once per chunk below. The FX chains are re-parameterised per chunk too
-    // (they used to see one value for the whole host block), which is what
-    // makes an automated FX amount a ramp instead of a step.
-    beginBlockParams(n);
+    // once per chunk below over a fixed time ramp independent of block size.
+    beginBlockParams();
 
     // Host-locked mode: step times come from song position, not samplesToNext_.
     // Hosted clip mode owns the transport exclusively: it suppresses both
@@ -1550,6 +1694,14 @@ void DrumEngine::render(float* outs[DR_NBUSES][2], int n) {
             if (tl.active) renderPad(tl, i, padDryL_[i], padDryR_[i], 0, run);
             if (fd.active) renderPad(fd, i, padDryL_[i], padDryR_[i], 0, run);
             if (v.active) renderPad(v, i, padDryL_[i], padDryR_[i], 0, run);
+            // Delay dry key by kDriveLatency (35 samples) so the post-padFX
+            // group compressor side-chain aligns sample-accurately with the bus.
+            for (int s = 0; s < run; ++s) {
+                padKeyDlyL_[(size_t)i].write(padDryL_[i][s]);
+                padKeyDlyR_[(size_t)i].write(padDryR_[i][s]);
+                padDryDlyL_[i][s] = padKeyDlyL_[(size_t)i].read((double)(kDriveLatency + 1));
+                padDryDlyR_[i][s] = padKeyDlyR_[(size_t)i].read((double)(kDriveLatency + 1));
+            }
         }
         // Web renderFx: the kit's output gain (master.volume^2 * 1.6) makes a
         // KICK key as strong as the kick in the drum track.
@@ -1566,7 +1718,7 @@ void DrumEngine::render(float* outs[DR_NBUSES][2], int n) {
             // Each pad owns a continuous insert chain, including its delay
             // tail. Reverb is sent to the shared network below so pads on the
             // same output bus share one tail.
-            routeKey(padFx_[(size_t)i], pos);
+            routeKey(padFx_[(size_t)i], pos, false);
             padFx_[(size_t)i].processInsert(padL_, padR_, verbSendL_, verbSendR_, run);
             if (capture) {
                 float mono[128];
@@ -1602,7 +1754,7 @@ void DrumEngine::render(float* outs[DR_NBUSES][2], int n) {
         // master gain, DC block and the safety limiter run once per bus.
         if (padFxEnabled_)
             for (int b = 0; b < DR_NBUSES; ++b) {
-                routeKey(groupFx_[(size_t)b], pos);
+                routeKey(groupFx_[(size_t)b], pos, true);
                 groupFx_[(size_t)b].process(outs[b][0] + pos, outs[b][1] + pos, run);
             }
         if (padFxEnabled_)
@@ -1615,7 +1767,10 @@ void DrumEngine::render(float* outs[DR_NBUSES][2], int n) {
     }
     if (internalRun || hostRun) rhythmFrame_ += (std::uint64_t)n;
     queueHits_ = false;
-    if (hostRun) hostEndPpq_ = hostPpq_ + n * ppqPerSample;
+    if (hostRun) {
+        hostEndPpq_ = hostPpq_ + n * ppqPerSample;
+        hostPpq_ = hostEndPpq_;
+    }
 
     curTables_ = nullptr;
     renderEpoch_.fetch_add(1, std::memory_order_seq_cst);      // even: out of render

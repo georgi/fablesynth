@@ -104,13 +104,27 @@ double eqCurveDb(const std::vector<EqBand>& bands, double f, double sampleRate) 
 }
 
 void analyserSpectrumDb(const float* time, int n, float* outDb) {
-    std::vector<double> re((size_t)n), im((size_t)n, 0.0);
-    for (size_t i = 0; i < re.size(); ++i) {
-        const double x = (double)i / n;
-        re[i] = time[i] * (0.42 - 0.5 * std::cos(2 * PI * x) + 0.08 * std::cos(4 * PI * x));
+    if (n <= 0 || !time || !outDb) return;
+    // Reusable thread-local FFT scratch + Blackman window (zero per-call heap allocations).
+    thread_local std::vector<double> re, im, win;
+    thread_local int cachedN = 0;
+    if (cachedN != n) {
+        cachedN = n;
+        re.resize((size_t)n);
+        im.resize((size_t)n);
+        win.resize((size_t)n);
+        for (int i = 0; i < n; ++i) {
+            const double x = (double)i / n;
+            win[(size_t)i] = 0.42 - 0.5 * std::cos(2 * PI * x) + 0.08 * std::cos(4 * PI * x);
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        re[(size_t)i] = time[i] * win[(size_t)i];
+        im[(size_t)i] = 0.0;
     }
     fable::fft(re.data(), im.data(), n, false);
-    for (size_t k = 0; k < re.size() / 2; ++k)
+    const size_t half = (size_t)n / 2;
+    for (size_t k = 0; k < half; ++k)
         outDb[k] = (float)(20 * std::log10(std::sqrt(re[k] * re[k] + im[k] * im[k]) / n));
 }
 

@@ -234,14 +234,14 @@ int main(int argc, char** argv) {
         root.deleteRecursively();
     }
 
-    // ---- Embedded fonts (visual-parity spec §1): the shared Theme must serve
-    // the web's real typefaces, not the default-font stand-ins. ----
-    check(fui::dispFont(10.0f).getTypefaceName() == "Michroma", "dispFont is embedded Michroma");
-    check(fui::monoFont(10.0f).getTypefaceName().startsWith("IBM Plex Mono"), "monoFont is embedded IBM Plex Mono");
-    check(fui::monoFont(10.0f, true).getTypefaceName().startsWith("IBM Plex Mono"), "bold monoFont is embedded IBM Plex Mono");
-    check(fui::monoFontMedium(10.0f).getTypefaceName().startsWith("IBM Plex Mono"), "monoFontMedium is embedded IBM Plex Mono");
+    // ---- Embedded fonts (Minimal skin): the shared Theme must serve Geist
+    // display + Geist Mono, not the default-font stand-ins. ----
+    check(fui::dispFont(10.0f).getTypefaceName().startsWith("Geist"), "dispFont is embedded Geist");
+    check(fui::monoFont(10.0f).getTypefaceName().startsWith("Geist Mono"), "monoFont is embedded Geist Mono");
+    check(fui::monoFont(10.0f, true).getTypefaceName().startsWith("Geist Mono"), "bold monoFont is embedded Geist Mono");
+    check(fui::monoFontMedium(10.0f).getTypefaceName().startsWith("Geist Mono"), "monoFontMedium is embedded Geist Mono");
     check(fui::monoFont(10.0f).getHeight() > 12.0f, "monoFont sizes by em (point height)");
-    check(fui::dispFont(10.0f).getHeight() > 13.5f, "dispFont sizes by em (point height)");
+    check(fui::dispFont(10.0f).getHeight() > 12.0f, "dispFont sizes by em (point height)");
 
     // ---- shared hosted parameter backing ---------------------------------
     // A bank uses canonical descriptors, exposes the same parameter gestures
@@ -1257,8 +1257,13 @@ int main(int argc, char** argv) {
         if (tabs != nullptr && chain != nullptr) {
             tabs->setToggleState(true, juce::dontSendNotification);
             tabs->onClick();
+            focusView.resized();
+            auto& viewport = focusView.deviceViewportForTest();
             check(chain->isVisible() && chain->getHeight() >= 550,
                   "hosted FX page has room for the web visualizers", track);
+            check(viewport.getViewedComponent() != nullptr
+                      && viewport.getViewedComponent()->getHeight() <= viewport.getHeight(),
+                  "hosted FX page fits inside the focus viewport without vertical clipping", track);
             if (track == 0) chain->setPad(0, "KICK");
             auto* eq = findFxComponent<fui::FxModuleView>(*chain, "EQ visual FX");
             check(eq != nullptr, "every hosted instrument has interactive EQ", track);
@@ -1279,6 +1284,20 @@ int main(int argc, char** argv) {
             if (auto out = dir.getChildFile("sq4-fx-track-" + juce::String(track) + ".png").createOutputStream()) {
                 out->setPosition(0); out->truncate();
                 juce::PNGImageFormat().writeImageToStream(ed2->createComponentSnapshot(ed2->getLocalBounds()), *out);
+            }
+            if (track == 0) {
+                if (auto* groupTab = findFxComponent<juce::TextButton>(*body, "GROUP FX")) {
+                    groupTab->setToggleState(true, juce::dontSendNotification);
+                    groupTab->onClick();
+                    focusView.resized();
+                    check(viewport.getViewedComponent() != nullptr
+                              && viewport.getViewedComponent()->getHeight() <= viewport.getHeight(),
+                          "DR-1 GROUP FX fits inside the focus viewport without vertical clipping");
+                    if (auto out = dir.getChildFile("sq4-fx-track-0-group.png").createOutputStream()) {
+                        out->setPosition(0); out->truncate();
+                        juce::PNGImageFormat().writeImageToStream(ed2->createComponentSnapshot(ed2->getLocalBounds()), *out);
+                    }
+                }
             }
         }
     }
@@ -1413,6 +1432,27 @@ int main(int argc, char** argv) {
         p.conductor().pasteClip(2, 1, bassBefore); p.conductor().pasteClip(2, 2, leadBefore);
     }
     ed2->exitFocus();
+    {
+        // Master FX navigation must never leave Session view hidden or stuck,
+        // and switching to an instrument must leave Master FX cleanly.
+        ed2->header().onMasterFxToggle();
+        check(ed2->header().isMasterFxOpen(), "master FX opens from session view");
+        check(!ed2->grid().isVisible(), "session grid hides while master FX is open");
+        check(!ed2->keyPressed(juce::KeyPress('a', juce::ModifierKeys::commandModifier, 0)),
+              "session grid shortcuts do not run while master FX is open");
+        ed2->enterFocus(1, 2);
+        check(!ed2->header().isMasterFxOpen(), "switching to an instrument closes master FX");
+        check(ed2->grid().isVisible() && ed2->deviceFocus().isVisible(),
+              "focus launcher rail and device view are visible after leaving master FX");
+        ed2->exitFocus();
+        check(!ed2->header().isMasterFxOpen() && ed2->grid().isVisible() && !ed2->deviceFocus().isVisible(),
+              "exiting focus restores full session view cleanly");
+        ed2->header().onMasterFxToggle();
+        check(ed2->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+              "Esc closes master FX");
+        check(!ed2->header().isMasterFxOpen() && ed2->grid().isVisible(),
+              "Esc from master FX restores session view");
+    }
 
     delete ed;
 
@@ -2338,6 +2378,96 @@ int main(int argc, char** argv) {
                   "a default POLY on a clip that never had one stays absent");
             check(!conductor.updateClipRhythm(0, 0, untouched), "DR-1 clips reject melodic POLY");
         }
+    }
+
+    // ---- live master audio recording (24-bit stereo WAV, lock-free) --------
+    std::printf("\n== live audio recording ==\n");
+    {
+        auto recProc = std::make_unique<SeqAudioProcessor>();
+        recProc->prepareToPlay(48000.0, 256);
+        recProc->applySessionPreset(0);
+        recProc->conductor().launchScene(2); // DROP A: full 4-track groove
+        recProc->drainAcks();
+
+        const auto suggested = recProc->suggestedRecordingFilename();
+        check(suggested.endsWithIgnoreCase(".wav") && suggested.length() > 10,
+              "suggestedRecordingFilename produces a valid .wav name");
+
+        const auto wavFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+            .getChildFile("sq4-host-rec-test-" + juce::String(juce::Time::currentTimeMillis()) + ".wav");
+        check(!recProc->isRecording(), "recorder starts idle");
+        check(recProc->startRecording(wavFile), "startRecording opens a 24-bit WAV target");
+        check(recProc->isRecording(), "isRecording reports true while recording");
+
+        constexpr int totalFrames = 24000; // 0.5 s @ 48 kHz
+        constexpr int blockSize = 256;
+        std::vector<float> refL, refR;
+        refL.reserve(totalFrames);
+        refR.reserve(totalFrames);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        int done = 0;
+        while (done < totalFrames) {
+            const int chunk = std::min(blockSize, totalFrames - done);
+            buf.setSize(2, chunk, false, false, true);
+            buf.clear();
+            recProc->processBlock(buf, midi);
+            recProc->drainAcks();
+            for (int i = 0; i < chunk; ++i) {
+                refL.push_back(buf.getSample(0, i));
+                refR.push_back(buf.getSample(1, i));
+            }
+            done += chunk;
+        }
+        check(recProc->recordedFrames() == (std::uint64_t)totalFrames,
+              "recordedFrames tracks exact captured frames", (double)recProc->recordedFrames());
+        check(std::abs(recProc->recordedSeconds() - 0.5) < 1.0e-3,
+              "recordedSeconds matches captured duration", recProc->recordedSeconds());
+
+        // Capture a visual snapshot of the SQ-4 header while actively recording.
+        {
+            std::unique_ptr<juce::AudioProcessorEditor> recEd(recProc->createEditor());
+            recEd->setBounds(0, 0, 1290, 722);
+            recEd->resized();
+            auto dir = juce::File::getCurrentWorkingDirectory().getChildFile("build/fx-visuals");
+            dir.createDirectory();
+            if (auto out = dir.getChildFile("sq4-recording-active.png").createOutputStream()) {
+                out->setPosition(0); out->truncate();
+                juce::PNGImageFormat().writeImageToStream(
+                    recEd->createComponentSnapshot(recEd->getLocalBounds()), *out);
+            }
+        }
+
+        const auto res = recProc->stopRecording();
+        check(!recProc->isRecording(), "stopRecording returns recorder to idle");
+        check(res.ok && res.frames == (std::uint64_t)totalFrames && res.droppedFrames == 0
+                  && std::abs(res.sampleRate - 48000.0) < 0.1,
+              "stopRecording flushes all frames cleanly with zero drops", (double)res.droppedFrames);
+
+        juce::WavAudioFormat wavFmt;
+        std::unique_ptr<juce::AudioFormatReader> reader(
+            wavFmt.createReaderFor(wavFile.createInputStream().release(), true));
+        check(reader != nullptr, "written WAV file opens with WavAudioFormat");
+        if (reader != nullptr) {
+            check(reader->numChannels == 2 && reader->bitsPerSample == 24
+                      && std::abs(reader->sampleRate - 48000.0) < 0.1
+                      && reader->lengthInSamples == totalFrames,
+                  "WAV header is 48 kHz stereo 24-bit with exact frame count",
+                  (double)reader->lengthInSamples);
+            juce::AudioBuffer<float> readBack(2, totalFrames);
+            reader->read(&readBack, 0, totalFrames, 0, true, true);
+            float peak = 0.0f, maxErr = 0.0f;
+            for (int i = 0; i < totalFrames; ++i) {
+                const float l = readBack.getSample(0, i), r = readBack.getSample(1, i);
+                peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
+                maxErr = std::max(maxErr, std::max(std::abs(l - refL[(size_t)i]),
+                                                   std::abs(r - refR[(size_t)i])));
+            }
+            check(peak > 0.05f, "recorded WAV contains audible master mix", peak);
+            check(maxErr < 2.0e-5f, "recorded 24-bit WAV matches exact processBlock output", maxErr);
+        }
+        wavFile.deleteFile();
+        recProc->releaseResources();
     }
 
     std::printf(failures ? "\n%d FAILURES\n" : "\nALL PASS\n", failures);

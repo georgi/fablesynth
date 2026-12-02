@@ -1048,7 +1048,7 @@ void FxModuleView::drawEq(juce::Graphics &g, float width, float height) {
         float x = X(displayValue(prefix_ + "fx.eq." + juce::String(eqKeys[i][0]))),
               y = Y(displayValue(prefix_ + "fx.eq." + juce::String(eqKeys[i][1])));
         bool selected = i == selected_, on = displayValue(prefix_ + "fx.eq." + juce::String(eqKeys[i][4])) > .5f;
-        g.setColour(selected && on ? col::acN : juce::Colour(0xff11141c));
+        g.setColour(selected && on ? col::acN : juce::Colour(0xff111113));
         g.fillEllipse(x - 7, y - 7, 14, 14);
         g.setColour(selected ? col::text : col::acN);
         g.drawEllipse(x - 7, y - 7, 14, 14, 1.2f);

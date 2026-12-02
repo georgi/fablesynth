@@ -52,7 +52,7 @@ describe('BL-1 wasm engine', () => {
   it('reports the FX latency and the BassParams id table', () => {
     const h = makeBassWasmProcessor(SR);
     h.sendInit({});
-    expect(h.sent.find((m) => m.t === 'latency')).toEqual({ t: 'latency', n: 107 });
+    expect(h.sent.find((m) => m.t === 'latency')).toEqual({ t: 'latency', n: 121 });
   });
 
   for (const name of ['ACID LINE', 'RUBBER SUB', 'NEON SQUELCH']) {

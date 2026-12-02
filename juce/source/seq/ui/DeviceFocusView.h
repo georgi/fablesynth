@@ -79,13 +79,12 @@ public:
     void visibilityChanged() override;
 
 private:
-    // DR-1 is taller than the compact focus slot's aspect. Host it on a
-    // responsive logical canvas derived from the 1027 x 754 body slot so
-    // the FX-page extent fills both axes: 1027 * (kDrumHeight - 103) / 754 = 1276.
-    static constexpr int kDrumWidth = 1276, kDrumHeight = 1040;
-    // BL-1's full-width KEYS row needs the same treatment:
-    // 1027 * (kBassHeight - 103) / 762 = 1317.
-    static constexpr int kBassWidth = 1317, kBassHeight = 1080;
+    // Host DR-1 and BL-1 on their native 1460-wide logical canvases so every
+    // page (including DR-1 PAD FX / GROUP FX / SEQUENCER at 649 logical px and
+    // BL-1's 625 logical px pages) fits inside the 1017 x 456 focus viewport
+    // without vertical clipping or scrolling until automation is expanded.
+    static constexpr int kDrumWidth = 1460, kDrumHeight = 1040;
+    static constexpr int kBassWidth = 1460, kBassHeight = 1080;
 
     void timerCallback() override;
     void flushActiveModel();

@@ -1,19 +1,32 @@
-import { loadFont as loadMichroma } from '@remotion/google-fonts/Michroma';
-import { loadFont as loadPlex } from '@remotion/google-fonts/IBMPlexMono';
+import { continueRender, delayRender, staticFile } from 'remotion';
 
-export const DISPLAY = loadMichroma().fontFamily;
-export const MONO = loadPlex('normal', { weights: ['400', '600'], subsets: ['latin'] }).fontFamily;
+const fontHandle = delayRender('Loading Minimal Geist fonts');
+Promise.all([
+  new FontFace('Geist', `url(${staticFile('fonts/Geist-Light.ttf')})`, { weight: '300' }).load(),
+  new FontFace('Geist', `url(${staticFile('fonts/Geist-Regular.ttf')})`, { weight: '400' }).load(),
+  new FontFace('Geist Mono', `url(${staticFile('fonts/GeistMono-Light.ttf')})`, { weight: '300' }).load(),
+  new FontFace('Geist Mono', `url(${staticFile('fonts/GeistMono-Regular.ttf')})`, { weight: '400' }).load(),
+  new FontFace('Geist Mono', `url(${staticFile('fonts/GeistMono-Medium.ttf')})`, { weight: '600' }).load(),
+])
+  .then((loaded) => {
+    for (const f of loaded) document.fonts.add(f);
+    continueRender(fontHandle);
+  })
+  .catch(() => continueRender(fontHandle));
+
+export const DISPLAY = '"Geist", "Avenir Next", sans-serif';
+export const MONO = '"Geist Mono", "SF Mono", Menlo, monospace';
 
 export const C = {
-  void: '#06070b',
-  panel: '#181c26',
-  ice: '#dfe6f3',
-  dim: '#6b768c',
-  cyan: '#4de8ff',
-  amber: '#ffa14d',
-  violet: '#b18cff',
-  green: '#4dff9e',
-  orange: '#ff7a3d',
+  void: '#0a0a0b',
+  panel: '#0e0e10',
+  ice: '#f2f2f0',
+  dim: '#8a8a90',
+  cyan: '#6fd0e6',
+  amber: '#e8c27e',
+  violet: '#c3a8ee',
+  green: '#8edcae',
+  orange: '#e0a57a',
 };
 
 // The soundtrack is PHASE RUNNER at 126 BPM, rendered by the SQ-4 engine.

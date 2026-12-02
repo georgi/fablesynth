@@ -11,8 +11,26 @@
 namespace fable {
 
 namespace {
-bool exactlyDifferent(double a, double b) {
+bool exactlyDifferent(double a, double b) noexcept {
     return std::isless(a, b) || std::isgreater(a, b) || std::isunordered(a, b);
+}
+
+inline double blFlushDenormal(double x) noexcept {
+    return std::fabs(x) < 1e-25 ? 0.0 : x;
+}
+
+// Smooth C1 soft-knee limiter for extreme-resonance (res > 0.96) SVF feedback:
+// 100% linear inside [-knee, +knee] (exact small-signal Q / transfer curve),
+// asymptoting smoothly to +/- (knee + head) so LP24 self-oscillation at
+// res = 0.999 rings musically without exploding.
+inline double softLimitSvf(double v) noexcept {
+    constexpr double knee = 3.0;
+    constexpr double head = 3.0;
+    const double a = std::fabs(v);
+    if (a <= knee) return v;
+    const double excess = (a - knee) / head;
+    const double lim = knee + head * (excess / (1.0 + excess));
+    return v > 0.0 ? lim : -lim;
 }
 }
 
@@ -23,14 +41,14 @@ constexpr double kPi = 3.141592653589793238462643383279502884;
 constexpr double kLn2 = 0.693147180559945309417232121458176568;
 
 // js:33-36 — log-cosh for the ADAA drive antiderivative
-static inline double lcosh(double z) {
+static inline double lcosh(double z) noexcept {
     double a = std::fabs(z);
     return a + std::log1p(std::exp(-2.0 * a)) - kLn2;
 }
 
 constexpr double kAdaaFadeWidth = 0.1;
 
-static inline double clampd(double v, double lo, double hi) {
+static inline double clampd(double v, double lo, double hi) noexcept {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
@@ -40,7 +58,7 @@ static inline double clampd(double v, double lo, double hi) {
 static const double BL_POS_TAU = 16.0 / (48000.0 * 0.4307829160924542);
 constexpr int BL_FLT_SUB = 16;   // filter envelope / coefficient update interval
 static const double BL_CUT_TAU = 128.0 / (48000.0 * kLn2);
-static inline double smoothCoef(int n, double tauSr) { return 1 - std::exp(-(double)n / tauSr); }
+static inline double smoothCoef(int n, double tauSr) noexcept { return 1 - std::exp(-(double)n / tauSr); }
 
 // Finding J1: how each parameter crosses the APVTS -> engine boundary.
 //  Snap — discrete or structural (enums, unison count, sequencer timing, and
@@ -50,7 +68,7 @@ static inline double smoothCoef(int n, double tauSr) { return 1 - std::exp(-(dou
 //         log of frequency, so linear here IS log-domain pitch).
 //  Log  — the filter cutoff, in Hz.
 enum class BassSmooth : unsigned char { Snap, Lin, Log };
-static BassSmooth bassSmoothKind(int id) {
+static BassSmooth bassSmoothKind(int id) noexcept {
     switch (id) {
         case BL_OSC_POS: case BL_OSC_TUNE: case BL_OSC_FINE:
         case BL_OSC_DETUNE: case BL_OSC_SPREAD: case BL_OSC_LEVEL:
@@ -68,7 +86,7 @@ static BassSmooth bassSmoothKind(int id) {
 }
 
 // Finding 10: cubic Hermite (Catmull-Rom) table read, indices pre-wrapped.
-static inline double rdH(const float* d, int off, int im1, int i0, int i1, int i2, double f) {
+static inline double rdH(const float* d, int off, int im1, int i0, int i1, int i2, double f) noexcept {
     const double ym1 = d[off + im1], y0 = d[off + i0], y1 = d[off + i1], y2 = d[off + i2];
     const double c1 = 0.5 * (y1 - ym1);
     const double c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
@@ -85,16 +103,27 @@ void BassEngine::prepare(double sampleRate) {
     sr_ = sampleRate;
     dcR_ = std::pow(BL_DC_R, 48000.0 / sr_);   // Finding 9
     xfLen_ = std::max(8, (int)std::lround(BL_SWITCH_XFADE * sr_));  // Finding J2
-    snapParams();                              // Finding J1: no ramp across a re-prepare
+    reset();
+    collectRetiredTables();        // message thread: reclaim anything pending
+}
+
+// Non-destructive reset: clears runtime audio/voice/filter/transport/RNG state
+// without allocating or touching params, patterns, chain, or wavetables.
+void BassEngine::reset() noexcept {
+    rng_ = Rng{};                  // deterministic re-seed on prepare/reset
+    snapParams();                  // Finding J1: no ramp across a reset/re-prepare
     panic();
+    sustainDown_ = false;
+    sustainHolding_ = false;
+    pitchBendTarget_ = pitchBendSm_ = 0.0;
+    modWheelTarget_ = modWheelSm_ = 0.0;
+    aftertouchTarget_ = aftertouchSm_ = 0.0;
     {
         const double c = clampd(p_[BL_FLT_CUT], 20.0, sr_ * 0.45);
         cutSm_ = c; cutPrev_ = c; cutLog2Sm_ = std::log2(c);
     }
-    held_.clear();
-    held_.reserve(128);            // Finding B6: keyOn never allocates after this
     // Finding B6: the transport state is in samples at the OLD rate (and the
-    // host lock caches an old ppq), so a re-prepare must clear it too.
+    // host lock caches an old ppq), so a re-prepare/reset must clear it too.
     playing_ = false;
     step_ = -1;
     chainPos_ = 0;
@@ -114,7 +143,6 @@ void BassEngine::prepare(double sampleRate) {
     shVal_ = 0; shPhase_ = -1;
     oscXfPos_ = fltXfPos_ = 1 << 30;
     std::fill(std::begin(svfOld_), std::end(svfOld_), 0.0);
-    collectRetiredTables();        // message thread: reclaim anything pending
 }
 
 // Finding J3: the previous scheme published the set through the free-function
@@ -160,7 +188,7 @@ void BassEngine::collectRetiredTables() {
 }
 
 // Finding B3 — see BassEngine.h for the derivation of the taper.
-void BassEngine::resToK(double res, bool twoPole, double& k1, double& k2) {
+void BassEngine::resToK(double res, bool twoPole, double& k1, double& k2) noexcept {
     res = clampd(res, 0.0, 0.999);   // 0.999, not 1.0 — see BassEngine.h
     if (twoPole) {
         const double r2 = res * res;
@@ -175,7 +203,7 @@ void BassEngine::resToK(double res, bool twoPole, double& k1, double& k2) {
 
 // A target change owns one fixed-duration, sample-clocked ramp. Re-arming it
 // for every render call made its duration depend on host/MIDI fragmentation.
-void BassEngine::beginParamRamp(int) {
+void BassEngine::beginParamRamp(int) noexcept {
     if (target_ == rampTarget_) return;
     ps_ = p_;
     rampTarget_ = target_;
@@ -187,7 +215,7 @@ void BassEngine::beginParamRamp(int) {
 // amounts and times move linearly; the cutoff moves geometrically, so a decade
 // sweep is perceptually even. Discrete parameters were already taken by
 // applyDiscreteParams before the first chunk.
-void BassEngine::advanceParams(int n) {
+void BassEngine::advanceParams(int n) noexcept {
     if (!smoothParams_) { p_ = target_; return; }
     if (rampPos_ < rampLen_)
         rampPos_ += std::min(n, rampLen_ - rampPos_);
@@ -207,7 +235,7 @@ void BassEngine::advanceParams(int n) {
     }
 }
 
-void BassEngine::advanceParamSmoothingForTesting(int n) {
+void BassEngine::advanceParamSmoothingForTesting(int n) noexcept {
     beginParamRamp(0);
     advanceParams(n);
 }
@@ -215,7 +243,7 @@ void BassEngine::advanceParamSmoothingForTesting(int n) {
 // Discrete parameters take effect once per render call — the sequencer reads
 // tempo/swing before the first chunk is even sized, and a host cannot move an
 // enum inside a block anyway. A switch arms its J2 crossfade here.
-void BassEngine::applyDiscreteParams() {
+void BassEngine::applyDiscreteParams() noexcept {
     const float oTbl = p_[BL_OSC_TABLE], oSh = p_[BL_SUB_SHAPE], oOct = p_[BL_SUB_OCT];
     const float oFt = p_[BL_FLT_TYPE];
     for (int i = 0; i < BL_NUM_PARAMS; ++i)
@@ -240,7 +268,7 @@ void BassEngine::applyDiscreteParams() {
 
 // ---------- voice control (js:126-173) ----------
 
-void BassEngine::noteOn(int semi, bool acc, float vel) {
+void BassEngine::noteOn(int semi, bool acc, float vel) noexcept {
     const bool cold = (ampStage_ == 0 && ampSm_ < 1e-4);
     gate_ = true;
     acc_ = acc;
@@ -257,6 +285,7 @@ void BassEngine::noteOn(int semi, bool acc, float vel) {
         // cutoff smoother starts at base cutoff + keytrack before the envelope peak.
         accSm_ = 0.0;
         gainSm_ = vel_ * 0.9;
+        k1Prev_ = -1.0;
         const int ti = (int)p_[BL_OSC_TABLE];
         const double tblSize = (curTables_ && ti >= 0 && ti < (int)curTables_->size() && (*curTables_)[(size_t)ti].size > 0)
                                    ? (double)(*curTables_)[(size_t)ti].size : 2048.0;
@@ -265,7 +294,7 @@ void BassEngine::noteOn(int semi, bool acc, float vel) {
         subIncPrev_ = -1;
         havePrev_ = false;
         const double track = clampd(p_[BL_FLT_TRACK], 0.0, 1.0);
-        const double noteAbs = BL_ROOT_MIDI + semi + p_[BL_OSC_TUNE];
+        const double noteAbs = BL_ROOT_MIDI + semi + pitchBendSm_ + p_[BL_OSC_TUNE];
         const double keyOct = ((noteAbs - BL_KEYTRACK_REF) / 12.0) * track;
         const double baseCut = std::max(20.0, (double)p_[BL_FLT_CUT]);
         const double minLog2 = std::log2(20.0);
@@ -277,20 +306,20 @@ void BassEngine::noteOn(int semi, bool acc, float vel) {
     ampStage_ = 1;
 }
 
-void BassEngine::glideTo(int semi, bool acc) {
+void BassEngine::glideTo(int semi, bool acc) noexcept {
     semiTarget_ = semi;
     sliding_ = true;
     if (acc) acc_ = true;          // an accented slide target keeps the bite
     gate_ = true;
 }
 
-void BassEngine::release() {
+void BassEngine::release() noexcept {
     gate_ = false;
     acc_ = false;                  // discharge accent cleanly on release
     if (ampStage_ != 0) ampStage_ = 3;
 }
 
-void BassEngine::kill() {
+void BassEngine::kill() noexcept {
     gate_ = false; acc_ = false; accSm_ = 0.0; sliding_ = false;
     ampStage_ = 0; ampLevel_ = 0; ampSm_ = 0;
     fenvT_ = 1e9;
@@ -298,6 +327,7 @@ void BassEngine::kill() {
     osL_.reset(); osR_.reset();
     driveMix_ = 0;
     posSm_ = -1; cutSm_ = 0; cutPrev_ = -1; cutLog2Sm_ = -1e9;
+    k1Prev_ = -1.0; fltSoftSat_ = false;
     havePrev_ = false; subIncPrev_ = -1;
     monoPrev_ = false; gainSm_ = -1;
     // Finding J2: a fade in flight must not survive into the next note — its
@@ -305,60 +335,108 @@ void BassEngine::kill() {
     oscXfPos_ = fltXfPos_ = 1 << 30;
 }
 
-void BassEngine::panic() {
-    kill();
-    held_.clear();
+void BassEngine::heldRemove(int semi) noexcept {
+    int w = 0;
+    for (int i = 0; i < heldCount_; ++i)
+        if (held_[(size_t)i] != semi) held_[(size_t)w++] = held_[(size_t)i];
+    heldCount_ = w;
 }
 
-void BassEngine::keyOn(int semi, float vel, bool acc) {
+void BassEngine::allNotesOff() noexcept {
+    heldCount_ = 0;
+    sustainHolding_ = false;
+    release();
+}
+
+void BassEngine::panic() noexcept {
+    kill();
+    heldCount_ = 0;
+    sustainHolding_ = false;
+}
+
+void BassEngine::setSustainPedal(bool down) noexcept {
+    sustainDown_ = down;
+    if (!down && sustainHolding_) {
+        sustainHolding_ = false;
+        if (!isPlaying() && heldCount_ == 0)
+            release();
+    }
+}
+
+void BassEngine::setPitchBend(double semitones) noexcept {
+    pitchBendTarget_ = std::isfinite(semitones) ? clampd(semitones, -24.0, 24.0) : 0.0;
+}
+
+void BassEngine::setModWheel(double amount) noexcept {
+    modWheelTarget_ = std::isfinite(amount) ? clampd(amount, 0.0, 1.0) : 0.0;
+}
+
+void BassEngine::setChannelPressure(double amount) noexcept {
+    aftertouchTarget_ = std::isfinite(amount) ? clampd(amount, 0.0, 1.0) : 0.0;
+}
+
+void BassEngine::keyOn(int semi, float vel, bool acc) noexcept {
     if (isPlaying()) return;       // audition when stopped · sequencer owns the voice
-    held_.erase(std::remove(held_.begin(), held_.end(), semi), held_.end());
-    const bool legato = !held_.empty() && gate_;
-    held_.push_back(semi);
+    semi = std::clamp(semi, -BL_ROOT_MIDI, 127 - BL_ROOT_MIDI);
+    heldRemove(semi);
+    const bool legato = (heldCount_ > 0 || sustainHolding_) && gate_;
+    sustainHolding_ = false;
+    if (heldCount_ >= (int)held_.size()) {
+        for (int i = 1; i < heldCount_; ++i) held_[(size_t)(i - 1)] = held_[(size_t)i];
+        --heldCount_;
+    }
+    held_[(size_t)heldCount_++] = semi;
     if (legato) glideTo(semi, acc);
     else        noteOn(semi, acc, vel);
 }
 
-void BassEngine::keyOff(int semi) {
-    held_.erase(std::remove(held_.begin(), held_.end(), semi), held_.end());
+void BassEngine::keyOff(int semi) noexcept {
+    semi = std::clamp(semi, -BL_ROOT_MIDI, 127 - BL_ROOT_MIDI);
+    heldRemove(semi);
     if (isPlaying()) return;
-    if (held_.empty()) {
-        release();
-    } else if (exactlyDifferent(semiTarget_, (double)held_.back())) {
-        glideTo(held_.back(), false);
+    if (heldCount_ == 0) {
+        if (sustainDown_) {
+            if (gate_) sustainHolding_ = true;
+        } else {
+            sustainHolding_ = false;
+            release();
+        }
+    } else if (exactlyDifferent(semiTarget_, (double)held_[(size_t)(heldCount_ - 1)])) {
+        glideTo(held_[(size_t)(heldCount_ - 1)], false);
     }
 }
 
 // ---------- sequencer (js:109-121, 176-218) ----------
 
-void BassEngine::play() {
+void BassEngine::play() noexcept {
     if (hostPlaying_) return;      // host owns the transport while rolling
     lfoClock_.reset();
     playing_ = true; step_ = -1; chainPos_ = 0;
     polyK_ = 0;
     samplesToNext_ = 0; samplesToGateOff_ = -1; songPos_ = 0;
-    held_.clear();
+    heldCount_ = 0;
+    sustainHolding_ = false;
 }
 
 // ---------- melodic POLY (worklet-bass.js) ----------
 
-double BassEngine::polyDuration(const SequenceRhythm& r, double bpm) const {
+double BassEngine::polyDuration(const SequenceRhythm& r, double bpm) const noexcept {
     return 60.0 / std::max(60.0, std::min(200.0, bpm > 0 ? bpm : 120.0)) * sr_
          * (r.fit ? (double)r.cycleBeats / r.steps : .25);
 }
 
-double BassEngine::polyFrame(const SequenceRhythm& r, long k, double dur, double swing) {
+double BassEngine::polyFrame(const SequenceRhythm& r, long k, double dur, double swing) noexcept {
     return (double)k * dur + (!r.fit && (k & 1) ? std::min(1.0, std::max(0.0, swing)) * BL_SWING_MAX * dur : 0.0);
 }
 
 // polyPhase(..., Math.ceil): the first boundary at or after `elapsed`.
-long BassEngine::polyPhaseCeil(const SequenceRhythm& r, double elapsed, double dur, double swing) {
+long BassEngine::polyPhaseCeil(const SequenceRhythm& r, double elapsed, double dur, double swing) noexcept {
     long k = std::max(0L, (long)std::floor(elapsed / dur));
     if (polyFrame(r, k, dur, swing) > elapsed + 1e-6) k = std::max(0L, k - 1);
     return polyFrame(r, k, dur, swing) >= elapsed - 1e-6 ? k : k + 1;
 }
 
-void BassEngine::setSequenceRhythm(const SequenceRhythm& r) {
+void BassEngine::setSequenceRhythm(const SequenceRhythm& r) noexcept {
     if (hostClipMode_ || !validSequenceRhythm(r)) return;
     const SequenceRhythm old = seqRhythm_;
     seqRhythm_ = r;
@@ -385,7 +463,7 @@ void BassEngine::setSequenceRhythm(const SequenceRhythm& r) {
 
 // polyEmit: the source cell of bar one; its slide lookahead is the next
 // source cell, and a rest breaks a held slide.
-void BassEngine::polyEmit(long k, double dur) {
+void BassEngine::polyEmit(long k, double dur) noexcept {
     BassStep st = readStep(pats_.data(), 0, polySource(seqRhythm_, k));
     if (st.on && seqEnabled_) {
         // Scale position: the step's sixteenth on the straight grid (worklet polyEmit).
@@ -400,7 +478,7 @@ void BassEngine::polyEmit(long k, double dur) {
     }
 }
 
-void BassEngine::polyFire(double bpm) {
+void BassEngine::polyFire(double bpm) noexcept {
     const long k = polyK_++;
     const double dur = polyDuration(seqRhythm_, bpm);
     polyEmit(k, dur);
@@ -410,13 +488,13 @@ void BassEngine::polyFire(double bpm) {
     samplesToNext_ += polyFrame(seqRhythm_, k + 1, dur, sw) - polyFrame(seqRhythm_, k, dur, sw);
 }
 
-void BassEngine::stop() {
+void BassEngine::stop() noexcept {
     playing_ = false; step_ = -1;
     samplesToGateOff_ = -1;
     release();
 }
 
-void BassEngine::setPatterns(const uint8_t* data, int n) {
+void BassEngine::setPatterns(const uint8_t* data, int n) noexcept {
     if (data && n == (int)pats_.size())
         std::copy(data, data + n, pats_.begin());
 }
@@ -424,7 +502,7 @@ void BassEngine::setPatterns(const uint8_t* data, int n) {
 // Finding B6: audio-thread safe — a fixed array and a count, no allocation.
 // Entries past BL_NPATTERNS are dropped (a chain can never be longer than the
 // pattern bank; BassProcessor already clamps the bar count the same way).
-void BassEngine::setChain(const int* list, int n) {
+void BassEngine::setChain(const int* list, int n) noexcept {
     if (!list || n <= 0) return;
     chainLen_ = std::min(n, BL_NPATTERNS);
     for (int i = 0; i < chainLen_; ++i)
@@ -432,18 +510,18 @@ void BassEngine::setChain(const int* list, int n) {
     chainPos_ = std::min(chainPos_, chainLen_ - 1);
 }
 
-void BassEngine::setBpmOverride(double bpm) {
+void BassEngine::setBpmOverride(double bpm) noexcept {
     bpmOverride_ = bpm > 0 ? bpm : 0;
 }
 
-double BassEngine::effectiveBpm() const {
+double BassEngine::effectiveBpm() const noexcept {
     if (bpmOverride_ > 0) return bpmOverride_;
     double pbpm = std::fpclassify(p_[BL_SEQ_BPM]) != FP_ZERO ? (double)p_[BL_SEQ_BPM] : 138.0;
     return clampd(pbpm, 60.0, 200.0);
 }
 
 // js:176-184 (seq.ts getStep)
-BassStep BassEngine::readStep(const uint8_t* pats, int pat, int s) {
+BassStep BassEngine::readStep(const uint8_t* pats, int pat, int s) noexcept {
     const int o = (pat * BL_STEPS + s) * BL_STEP_STRIDE;
     const uint8_t flags = pats[o];
     BassStep st;
@@ -457,7 +535,7 @@ BassStep BassEngine::readStep(const uint8_t* pats, int pat, int s) {
 
 // Shared step-fire body (js:200-210): trigger the step and schedule the gate,
 // holding through when the NEXT step ties in with a slide.
-void BassEngine::setArp(const ArpPattern& a) {
+void BassEngine::setArp(const ArpPattern& a) noexcept {
     if (hostClipMode_) return;
     const bool changed = a.enabled != arp_.enabled;
     if (changed || (a.enabled && !arpHasNotes(a))) { release(); samplesToGateOff_ = -1; }
@@ -465,7 +543,7 @@ void BassEngine::setArp(const ArpPattern& a) {
     if (changed || a.rate != arp_.rate) hostSynced_ = false;
     arp_ = a;
 }
-void BassEngine::arpFire(const ArpPattern& a, int s, double interval) {
+void BassEngine::arpFire(const ArpPattern& a, int s, double interval) noexcept {
     const int len = std::max(1, a.length);
     s %= len;
     const int r = s % 16;
@@ -477,7 +555,7 @@ void BassEngine::arpFire(const ArpPattern& a, int s, double interval) {
         samplesToGateOff_ = a.hits[(size_t)rn] && a.notes[(size_t)next] >= 0 && a.slides[(size_t)rn] ? -1 : interval * a.gate;
     } else { release(); samplesToGateOff_ = -1; }
 }
-void BassEngine::fireStepAt(int s, int pat, int patNext, double dur) {
+void BassEngine::fireStepAt(int s, int pat, int patNext, double dur) noexcept {
     BassStep st = readStep(pats_.data(), pat, s);
     if (st.on && seqEnabled_) {
         st.semi = scaleNote(seqScale_, (long)chainPos_ * BL_STEPS + s, BL_ROOT_MIDI + st.semi) - BL_ROOT_MIDI;
@@ -497,7 +575,7 @@ void BassEngine::fireStepAt(int s, int pat, int patNext, double dur) {
 // and the tie lookahead wraps within the clip's own bar count rather than a
 // separate chain. Does not touch step_ (that's the internal/host-transport
 // sequencer's own position; clipHost_.clipStep() is the hosted position).
-void BassEngine::clipFireAt(int abs) {
+void BassEngine::clipFireAt(int abs) noexcept {
     if (clipHost_.arp().enabled) { arpFire(clipHost_.arp(), abs, clipHost_.stepInterval(abs)); return; }
     const uint8_t* clip = clipHost_.clipData();
     // Melodic POLY fires with the source step as `abs` (bar 0); its lookahead
@@ -520,7 +598,7 @@ void BassEngine::clipFireAt(int abs) {
 }
 
 // js:187-218
-void BassEngine::fireStep() {
+void BassEngine::fireStep() noexcept {
     const double bpm = effectiveBpm();
     if (arp_.enabled) {
         const int s = (step_ + 1) % arp_.length;
@@ -550,7 +628,7 @@ void BassEngine::fireStep() {
 
 // ---------- host transport lock (DrumEngine scheme) ----------
 
-void BassEngine::setHostTransport(double ppq, double bpm, bool playing) {
+void BassEngine::setHostTransport(double ppq, double bpm, bool playing) noexcept {
     if (!std::isfinite(ppq)) ppq = 0;
     if (!(std::isfinite(bpm) && bpm > 1.0)) bpm = 120;
     if (playing && !hostPlaying_) {
@@ -558,7 +636,8 @@ void BassEngine::setHostTransport(double ppq, double bpm, bool playing) {
         step_ = -1;
         samplesToGateOff_ = -1;
         hostSynced_ = false;
-        held_.clear();
+        heldCount_ = 0;
+        sustainHolding_ = false;
     }
     if (playing && hostSynced_ && std::fabs(ppq - hostEndPpq_) > 1e-4)
         hostSynced_ = false;           // loop / relocate -> resync from ppq
@@ -572,7 +651,7 @@ void BassEngine::setHostTransport(double ppq, double bpm, bool playing) {
     hostBpm_ = bpm;
 }
 
-double BassEngine::hostStepPpq(long k) const {
+double BassEngine::hostStepPpq(long k) const noexcept {
     double swing = clampd((double)p_[BL_MASTER_SWING], 0.0, 1.0);
     if (polyOn()) {                            // POLY on the host clock: same boundaries, in beats
         const double beats = seqRhythm_.fit ? (double)seqRhythm_.cycleBeats / seqRhythm_.steps : .25;
@@ -582,7 +661,7 @@ double BassEngine::hostStepPpq(long k) const {
     return (double)k * rate + ((k & 1) ? swing * BL_SWING_MAX * rate : 0.0);
 }
 
-void BassEngine::hostResync() {
+void BassEngine::hostResync() noexcept {
     const double unit = polyOn() ? (seqRhythm_.fit ? (double)seqRhythm_.cycleBeats / seqRhythm_.steps : .25)
                       : arp_.enabled ? arp_.rate : .25;
     long k = (long)std::floor(hostPpq_ / unit) - 1;
@@ -592,7 +671,7 @@ void BassEngine::hostResync() {
     hostSynced_ = true;
 }
 
-void BassEngine::fireHostStep(long k) {
+void BassEngine::fireHostStep(long k) noexcept {
     const int  s   = (int)(k % BL_STEPS);
     if (arp_.enabled) {
         const int as = (int)(k % arp_.length);
@@ -613,10 +692,10 @@ void BassEngine::fireHostStep(long k) {
 
 // ---------- osc setup / render (js:221-322, per 16-sample sub-block) ----------
 
-bool BassEngine::setupOsc(double noteAbs, int n) {
+bool BassEngine::setupOsc(double noteAbs, int n) noexcept {
     const int ti = (int)p_[BL_OSC_TABLE];
     const BassTable* table =
-        (ti >= 0 && ti < (int)curTables_->size() && (*curTables_)[(size_t)ti].data)
+        (curTables_ && ti >= 0 && ti < (int)curTables_->size() && (*curTables_)[(size_t)ti].data)
             ? &(*curTables_)[(size_t)ti] : nullptr;
     if (!table) return false;
     const double freq = 440.0 * std::pow(2.0, (noteAbs - 69.0) / 12.0);
@@ -627,7 +706,9 @@ bool BassEngine::setupOsc(double noteAbs, int n) {
     if (!(level >= 1e-5)) return false;
 
     const int uni = std::max(1, std::min(BL_MAXUNI, (int)p_[BL_OSC_UNISON]));
-    const double det = p_[BL_OSC_DETUNE];
+    double det = p_[BL_OSC_DETUNE];
+    if (!std::isfinite(det)) det = 0.0;
+    else det = clampd(det, 0.0, 1.0);
     const double spr = clampd(p_[BL_OSC_SPREAD], 0.0, 1.0);
 
     const double pos = clampd(p_[BL_OSC_POS], 0.0, 1.0);
@@ -639,9 +720,17 @@ bool BassEngine::setupOsc(double noteAbs, int n) {
     ft_ = posF - f0;
 
     const double cps = freq / sr_;
-    const double maxRatio = std::pow(2.0, (std::fabs(det) * 50.0) / 1200.0);
+    const double maxRatio = std::pow(2.0, (det * 50.0) / 1200.0);
+    // Cover the larger of inc0 (previous sub-block) and inc1 (this sub-block)
+    // across the 16-sample ramp so downward slides never alias.
+    double maxInc = cps * maxRatio * table->size;
+    if (havePrev_ && pUni_ == uni) {
+        for (int u = 0; u < uni; ++u)
+            if (pIncs_[u] > maxInc) maxInc = pIncs_[u];
+    }
+    const double mipCps = maxInc / table->size;
     const double W = 0.07;
-    const double mipF = std::log2((cps * maxRatio * 1024.0) / 0.475);
+    const double mipF = std::log2((mipCps * 1024.0) / 0.475);
     int mip = 0; double mipBlend = 0;
     if (mipF > 0) {
         mip = std::min(table->mips - 1, (int)std::ceil(mipF));
@@ -678,7 +767,7 @@ bool BassEngine::setupOsc(double noteAbs, int n) {
 // previous sub-block's targets across each sub-block (staircase-free slides
 // and pos sweeps), and table reads are cubic Hermite. Same scheme as
 // Engine::renderOsc — see there for the ramp-validity rules.
-void BassEngine::renderOsc(float* tmpL, float* tmpR, int off, int n) {
+void BassEngine::renderOsc(float* tmpL, float* tmpR, int off, int n) noexcept {
     const float* data = data_;
     const int mask = mask_, size = size_;
     const double invN = 1.0 / n;
@@ -739,7 +828,7 @@ void BassEngine::renderOsc(float* tmpL, float* tmpR, int off, int n) {
 }
 
 // js:324-354 — sine / band-limited-square (table) sub, -1/-2 oct below the (un-tuned) note
-void BassEngine::renderSub(float* tmpL, float* tmpR, int off, int n, double noteRootAbs) {
+void BassEngine::renderSub(float* tmpL, float* tmpR, int off, int n, double noteRootAbs) noexcept {
     double level = clampd(p_[BL_SUB_LEVEL], 0.0, 1.0);
     level *= level;
     const double gain = level * 0.35;
@@ -766,10 +855,40 @@ void BassEngine::renderSub(float* tmpL, float* tmpR, int off, int n, double note
             ph += inc; if (ph >= 1) ph -= 1;
         }
     } else {
-        for (int i = 0; i < n; i++) {
-            const float v = (float)(std::sin(ph * 2 * kPi) * gain * 1.2);
-            tmpL[off + i] += v; tmpR[off + i] += v;
-            ph += inc0 + dInc * i; if (ph >= 1) ph -= 1;
+        // Cheap complex phasor rotation across the <=16-sample sub-block
+        // (avoids per-sample std::sin while matching exact phase advance).
+        const double scale = gain * 1.2;
+        const double ang0 = ph * 2.0 * kPi;
+        double re = std::cos(ang0), im = std::sin(ang0);
+        if (std::fabs(dInc) < 1e-12) {
+            const double w = inc0 * 2.0 * kPi;
+            const double cw = std::cos(w), sw = std::sin(w);
+            for (int i = 0; i < n; i++) {
+                const float v = (float)(im * scale);
+                tmpL[off + i] += v; tmpR[off + i] += v;
+                const double nre = re * cw - im * sw;
+                im = re * sw + im * cw;
+                re = nre;
+            }
+            ph += inc0 * n;
+            ph -= std::floor(ph);
+        } else {
+            const double w0 = inc0 * 2.0 * kPi;
+            const double dw = dInc * 2.0 * kPi;
+            double cw = std::cos(w0), sw = std::sin(w0);
+            const double cdw = std::cos(dw), sdw = std::sin(dw);
+            for (int i = 0; i < n; i++) {
+                const float v = (float)(im * scale);
+                tmpL[off + i] += v; tmpR[off + i] += v;
+                const double nre = re * cw - im * sw;
+                im = re * sw + im * cw;
+                re = nre;
+                const double ncw = cw * cdw - sw * sdw;
+                sw = cw * sdw + sw * cdw;
+                cw = ncw;
+            }
+            ph += inc0 * n + dInc * (0.5 * (double)n * (double)(n - 1));
+            ph -= std::floor(ph);
         }
     }
     subPhase_ = ph;
@@ -778,7 +897,7 @@ void BassEngine::renderSub(float* tmpL, float* tmpR, int off, int n, double note
 
 // ---------- LFO (js:357-374, bar-locked while playing) ----------
 // beats = quarter notes since play (internal) or the host song position.
-double BassEngine::lfoValue(double beats) {
+double BassEngine::lfoValue(double beats) noexcept {
     const double cpb = lfoDivFactor((int)p_[BL_LFO_RATE]);
     const double cycles = lfoClock_.update(beats, cpb);
     const double phase = cycles - std::floor(cycles);
@@ -796,9 +915,16 @@ double BassEngine::lfoValue(double beats) {
 }
 
 // ---------- filter (js:377-413) ----------
-void BassEngine::setupFilter(double noteAbs, double beats, int n) {
+void BassEngine::setupFilter(double noteAbs, double beats, int n) noexcept {
     const double accAmt = clampd(p_[BL_ACC_AMT], 0.0, 1.0);
     const double accTarget = acc_ ? 1.0 : 0.0;
+
+    // Smooth MIDI expression controllers (~10 ms slew). At 0 they add 0.
+    const double ctrlK = smoothCoef(n, 0.010 * sr_);
+    modWheelSm_ += (modWheelTarget_ - modWheelSm_) * ctrlK;
+    if (std::fabs(modWheelTarget_ - modWheelSm_) < 1e-6) modWheelSm_ = modWheelTarget_;
+    aftertouchSm_ += (aftertouchTarget_ - aftertouchSm_) * ctrlK;
+    if (std::fabs(aftertouchTarget_ - aftertouchSm_) < 1e-6) aftertouchSm_ = aftertouchTarget_;
 
     // filter AD env — accent raises the peak and shortens the decay
     const double att = std::max(1.0, p_[BL_FENV_ATT] * sr_);
@@ -808,12 +934,12 @@ void BassEngine::setupFilter(double noteAbs, double beats, int n) {
     if (fenvT_ < att) env = fenvT_ / att;
     else              env = std::exp(-4.5 * (fenvT_ - att) / dec0);
     env *= 1 + accBoost0;
-    fenvVal_ = env;
+    fenvVal_ = blFlushDenormal(env);
 
     const double lfo = isPlaying() ? lfoValue(beats) * clampd(p_[BL_LFO_DEPTH], 0.0, 1.0) : 0.0;
     const double track = clampd(p_[BL_FLT_TRACK], 0.0, 1.0);
     const double key = ((noteAbs - BL_KEYTRACK_REF) / 12.0) * track;
-    const double oct = lfo * BL_LFO_OCT + key;
+    const double oct = lfo * BL_LFO_OCT + key + modWheelSm_ * 2.0 + aftertouchSm_ * 1.0;
 
     // Base cutoff + LFO + keytrack, then filter envelope, all smoothed in
     // log2(Hz) with a 2 ms one-pole slew (BL_CUT_LOG2_SLEW) so fast 1 ms
@@ -847,7 +973,8 @@ void BassEngine::setupFilter(double noteAbs, double beats, int n) {
     }
     cutPrev_ = cutSm_;
     curCut_ = nSub_ > 0 ? cutSub_[nSub_ - 1] : cutSm_;
-    const double res = clampd(p_[BL_FLT_RES], 0.0, 0.999);
+    const double res = clampd((double)p_[BL_FLT_RES] + aftertouchSm_ * 0.25, 0.0, 0.999);
+    fltSoftSat_ = res > 0.96;
 
     const int ftype = (int)p_[BL_FLT_TYPE];
     const bool twoPole = ftype == 1;
@@ -857,11 +984,12 @@ void BassEngine::setupFilter(double noteAbs, double beats, int n) {
     // energy. The FIRST stage keeps its state deliberately: it runs for every
     // type, so clearing it would ADD a discontinuity rather than remove one.
     if (twoPole && !twoPole_) { svf_[4] = svf_[5] = svf_[6] = svf_[7] = 0; }
+    if (twoPole != twoPole_) k1Prev_ = -1.0; // LP24 and 1-pole use different k1 scales
     ftype_ = ftype;
     twoPole_ = twoPole;
     // Finding B3: for LP24 the resonance now lives in stage 1 alone and stage
     // 2 stays critically damped, instead of two coincident resonant stages.
-    // SVF a1..a3 are recomputed per sub-block in runFilter.
+    // SVF a1..a3 (and ramped k1) are recomputed per sub-block in runFilter.
     resToK(res, twoPole, k1_, k2_);
 
     // Finding B8: the mono fast path is valid only when every unison voice
@@ -876,12 +1004,13 @@ void BassEngine::setupFilter(double noteAbs, double beats, int n) {
 }
 
 // Finding B8: the filter-type switch used to sit in the innermost sample loop.
-// The core is now templated on the type and selected once per <=32-sample
-// sub-block. FT: 0 LP (both LP12 and the LP24 stages), 2 BP, 3 notch, 4 HP.
-template <int FT>
+// The core is now templated on the type and selected once per <=16-sample
+// sub-block. FT matches BASS_FILTER_TYPES:
+//   0 = LP (both LP12 and the LP24 stages), 2 = BP12, 3 = HP12, 4 = NOTCH.
+template <int FT, bool SoftSat>
 static inline void svfRun(float* buf, int from, int to,
                           double a1, double a2, double a3, double k1,
-                          double& ic1r, double& ic2r) {
+                          double& ic1r, double& ic2r) noexcept {
     double ic1 = ic1r, ic2 = ic2r;
     for (int i = from; i < to; i++) {
         const double x = buf[i];
@@ -890,28 +1019,42 @@ static inline void svfRun(float* buf, int from, int to,
         const double v2 = ic2 + a2 * ic1 + a3 * v3;
         ic1 = 2 * v1 - ic1;
         ic2 = 2 * v2 - ic2;
-        if constexpr (FT == 0)      buf[i] = (float)v2;
-        else if constexpr (FT == 2) buf[i] = (float)(k1 * v1);
-        else if constexpr (FT == 3) buf[i] = (float)(x - k1 * v1 - v2);
-        else                        buf[i] = (float)(x - k1 * v1);
+        if constexpr (SoftSat) {
+            ic1 = softLimitSvf(ic1);
+            ic2 = softLimitSvf(ic2);
+        }
+        if constexpr (FT == 0)      buf[i] = (float)v2;                // LP
+        else if constexpr (FT == 2) buf[i] = (float)(k1 * v1);         // BP
+        else if constexpr (FT == 3) buf[i] = (float)(x - k1 * v1 - v2); // HP
+        else                        buf[i] = (float)(x - k1 * v1);      // NOTCH
     }
-    ic1r = ic1; ic2r = ic2;
+    ic1r = blFlushDenormal(ic1);
+    ic2r = blFlushDenormal(ic2);
 }
 
-static inline void svfRunType(int ftype, float* buf, int from, int to,
+static inline void svfRunType(int ftype, bool softSat, float* buf, int from, int to,
                               double a1, double a2, double a3, double k1,
-                              double& ic1, double& ic2) {
-    switch (ftype) {
-        case 0: case 1: svfRun<0>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
-        case 2:         svfRun<2>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
-        case 3:         svfRun<3>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
-        default:        svfRun<4>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
+                              double& ic1, double& ic2) noexcept {
+    if (softSat) {
+        switch (ftype) {
+            case 0: case 1: svfRun<0, true>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
+            case 2:         svfRun<2, true>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
+            case 3:         svfRun<3, true>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
+            default:        svfRun<4, true>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
+        }
+    } else {
+        switch (ftype) {
+            case 0: case 1: svfRun<0, false>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
+            case 2:         svfRun<2, false>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
+            case 3:         svfRun<3, false>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
+            default:        svfRun<4, false>(buf, from, to, a1, a2, a3, k1, ic1, ic2); break;
+        }
     }
 }
 
 // js:415-479 — ADAA lcosh drive, Cytomic SVF, LP24 second pass
 void BassEngine::runFilter(const float* inL, const float* inR,
-                           float* outL, float* outR, double drive, int n) {
+                           float* outL, float* outR, double drive, int n) noexcept {
     // Finding B8: with uni = 1 or spread = 0 the two channels are sample-for-
     // sample identical, so run one and mirror it — that halves the ADAA
     // exp/log1p and SVF cost, which dominate this engine.
@@ -934,15 +1077,15 @@ void BassEngine::runFilter(const float* inL, const float* inR,
         if (!mono) FpR = lcosh(dg * osR_.xp);
     }
     const double tiny = 1.0e-5 / dg;
-    auto sat = [&](double& Fp, double a, double xpv) {
+    auto sat = [&](double& Fp, double a, double xpv) noexcept {
         const double dx = a - xpv, Fa = lcosh(dg * a);
         const double r = std::abs(dx) <= tiny ? dcomp * std::tanh(dg * 0.5 * (a + xpv))
                                               : kF * (Fa - Fp) / dx;
         Fp = Fa;
         return r;
     };
-    auto satL = [&](double a, double xpv) { return sat(FpL, a, xpv); };
-    auto satR = [&](double a, double xpv) { return sat(FpR, a, xpv); };
+    auto satL = [&](double a, double xpv) noexcept { return sat(FpL, a, xpv); };
+    auto satR = [&](double a, double xpv) noexcept { return sat(FpR, a, xpv); };
     const double wStep = 1.0 / (kDriveOsRampSec * sr_);
     for (int i = 0; i < n; i++) {
         const double m = mix0 + (mix1 - mix0) * ((double)(i + 1) / n);
@@ -954,8 +1097,8 @@ void BassEngine::runFilter(const float* inL, const float* inR,
     driveMix_ = mix1;
 
 
-    // Finding 7: coefficients recomputed per <=32-sample sub-block from the
-    // per-sub-block cutoffs setupFilter prepared.
+    // Finding 7: coefficients recomputed per <=16-sample sub-block from the
+    // per-sub-block cutoffs setupFilter prepared and ramped resonance k1.
     // Finding J2: while a filter-type switch is fading, the OLD type keeps
     // running on the copy of the SVF state taken at the switch, over the same
     // post-drive signal, and the two are equal-power mixed. Both see the same
@@ -966,12 +1109,15 @@ void BassEngine::runFilter(const float* inL, const float* inR,
         if (!mono) std::copy(outR, outR + n, fxR_);
     }
 
-    svfChain(outL, outR, n, ftype_, twoPole_, k1_, k2_, svf_, mono);
+    const double k1Start = k1Prev_ > 0.0 ? k1Prev_ : k1_;
+    svfChain(outL, outR, n, ftype_, twoPole_, k1Start, k1_, k2_, svf_, mono, fltSoftSat_);
+    k1Prev_ = k1_;
 
     if (fade) {
         double ok1 = 0, ok2 = 0;
-        resToK(clampd(p_[BL_FLT_RES], 0.0, 0.999), twoPoleOld_, ok1, ok2);
-        svfChain(fxL_, fxR_, n, ftypeOld_, twoPoleOld_, ok1, ok2, svfOld_, mono);
+        const double res = clampd((double)p_[BL_FLT_RES] + aftertouchSm_ * 0.25, 0.0, 0.999);
+        resToK(res, twoPoleOld_, ok1, ok2);
+        svfChain(fxL_, fxR_, n, ftypeOld_, twoPoleOld_, ok1, ok1, ok2, svfOld_, mono, fltSoftSat_);
         for (int i = 0; i < n; i++) {
             const double w = std::min(1.0, (double)(fltXfPos_ + i) / xfLen_);
             const double gOld = std::cos(w * kPi * 0.5), gNew = std::sin(w * kPi * 0.5);
@@ -984,10 +1130,13 @@ void BassEngine::runFilter(const float* inL, const float* inR,
 
 // One filter pass over `n` samples with its own state block F[8].
 void BassEngine::svfChain(float* bufL, float* bufR, int n,
-                          int ftype, bool twoPole, double k1, double k2,
-                          double* F, bool mono) const {
+                          int ftype, bool twoPole, double k1Start, double k1End, double k2,
+                          double* F, bool mono, bool softSat) const noexcept {
+    const double invN = n > 0 ? 1.0 / (double)n : 0.0;
     for (int at = 0; at < n; at += BL_FLT_SUB) {
         const int m = std::min(BL_FLT_SUB, n - at);
+        const int e = at + m;
+        const double k1 = k1Start + (k1End - k1Start) * ((double)e * invN);
         const double cut = cutSub_[std::min(at / BL_FLT_SUB, nSub_ - 1)];
         const double gC = std::tan((kPi * cut) / sr_);
         const double a1 = 1 / (1 + gC * (gC + k1));
@@ -996,7 +1145,7 @@ void BassEngine::svfChain(float* bufL, float* bufR, int n,
         for (int ch = 0; ch < chans; ch++) {
             float* buf = ch == 0 ? bufL : bufR;
             const int o1 = ch * 2;
-            svfRunType(ftype, buf, at, at + m, a1, a2, a3, k1, F[o1], F[o1 + 1]);
+            svfRunType(ftype, softSat, buf, at, e, a1, a2, a3, k1, F[o1], F[o1 + 1]);
         }
         if (twoPole) {
             // Finding B3: the LP24 second stage is critically damped, not a
@@ -1006,7 +1155,7 @@ void BassEngine::svfChain(float* bufL, float* bufR, int n,
             for (int ch = 0; ch < chans; ch++) {
                 float* buf = ch == 0 ? bufL : bufR;
                 const int o1 = 4 + ch * 2;
-                svfRun<0>(buf, at, at + m, b1, b2, b3, k2, F[o1], F[o1 + 1]);
+                svfRun<0, false>(buf, at, e, b1, b2, b3, k2, F[o1], F[o1 + 1]);
             }
         }
     }
@@ -1021,12 +1170,13 @@ void BassEngine::svfChain(float* bufL, float* bufR, int n,
 // Finding J2: the oscillator + sub pass over one chunk, factored out so the
 // old table / sub shape can be rendered a second time from its own state
 // while a switch crossfades.
-void BassEngine::oscPass(float* dstL, float* dstR, int n) {
+void BassEngine::oscPass(float* dstL, float* dstR, int n) noexcept {
     std::fill(dstL, dstL + n, 0.0f);
     std::fill(dstR, dstR + n, 0.0f);
 
     // glide: legato slide uses slide.time; non-legato retrigger uses BL_PITCH_SLEW (1.5 ms)
     const double tau = (sliding_ ? std::max(0.005, (double)p_[BL_SLIDE_TIME]) : BL_PITCH_SLEW) * sr_;
+    const double pbTau = 0.005 * sr_; // 5 ms pitch-bend smoother
     for (int at = 0; at < n; at += 16) {
         const int count = std::min(16, n - at);
         if (exactlyDifferent(semi_, semiTarget_)) {
@@ -1034,7 +1184,11 @@ void BassEngine::oscPass(float* dstL, float* dstR, int n) {
             semi_ += (semiTarget_ - semi_) * glide;
             if (std::fabs(semiTarget_ - semi_) < 0.001) semi_ = semiTarget_;
         }
-        const double noteRootAbs = BL_ROOT_MIDI + semi_;
+        if (exactlyDifferent(pitchBendSm_, pitchBendTarget_)) {
+            pitchBendSm_ += (pitchBendTarget_ - pitchBendSm_) * smoothCoef(count, pbTau);
+            if (std::fabs(pitchBendTarget_ - pitchBendSm_) < 1e-5) pitchBendSm_ = pitchBendTarget_;
+        }
+        const double noteRootAbs = BL_ROOT_MIDI + semi_ + pitchBendSm_;
         const double noteAbs = noteRootAbs + p_[BL_OSC_TUNE] + p_[BL_OSC_FINE] / 100.0;
         if (setupOsc(noteAbs, count)) renderOsc(dstL, dstR, at, count);
         else havePrev_ = false;
@@ -1042,28 +1196,28 @@ void BassEngine::oscPass(float* dstL, float* dstR, int n) {
     }
 }
 
-void BassEngine::saveOsc(OscSnap& s) const {
+void BassEngine::saveOsc(OscSnap& s) const noexcept {
     std::copy(std::begin(phases_), std::end(phases_), std::begin(s.phases));
     std::copy(std::begin(pIncs_), std::end(pIncs_), std::begin(s.pIncs));
     std::copy(std::begin(pGl_), std::end(pGl_), std::begin(s.pGl));
     std::copy(std::begin(pGr_), std::end(pGr_), std::begin(s.pGr));
     s.pFt = pFt_; s.posSm = posSm_; s.subPhase = subPhase_;
-    s.subIncPrev = subIncPrev_; s.semi = semi_;
+    s.subIncPrev = subIncPrev_; s.semi = semi_; s.pitchBendSm = pitchBendSm_;
     s.pOff0 = pOff0_; s.pUni = pUni_; s.havePrev = havePrev_;
 }
 
-void BassEngine::restoreOsc(const OscSnap& s) {
+void BassEngine::restoreOsc(const OscSnap& s) noexcept {
     std::copy(std::begin(s.phases), std::end(s.phases), std::begin(phases_));
     std::copy(std::begin(s.pIncs), std::end(s.pIncs), std::begin(pIncs_));
     std::copy(std::begin(s.pGl), std::end(s.pGl), std::begin(pGl_));
     std::copy(std::begin(s.pGr), std::end(s.pGr), std::begin(pGr_));
     pFt_ = s.pFt; posSm_ = s.posSm; subPhase_ = s.subPhase;
-    subIncPrev_ = s.subIncPrev; semi_ = s.semi;
+    subIncPrev_ = s.subIncPrev; semi_ = s.semi; pitchBendSm_ = s.pitchBendSm;
     pOff0_ = s.pOff0; pUni_ = s.pUni; havePrev_ = s.havePrev;
 }
 
 // ---------- render voice (js:482-543) ----------
-void BassEngine::renderVoice(float* L, float* R, int off, int n, double beats) {
+void BassEngine::renderVoice(float* L, float* R, int off, int n, double beats) noexcept {
     // The voice sounds until the slewed amp level is silent too: a release
     // shorter than BL_AMP_SLEW reaches ampStage_ 0 while ampSm_ still lags.
     if (ampStage_ == 0 && !gate_ && ampSm_ < 1e-4) { dcTail(L, R, off, n); return; } // LFO clock advances outside
@@ -1095,7 +1249,7 @@ void BassEngine::renderVoice(float* L, float* R, int off, int n, double beats) {
         oscXfPos_ += n;
     }
 
-    setupFilter(BL_ROOT_MIDI + semi_ + p_[BL_OSC_TUNE], beats, n);
+    setupFilter(BL_ROOT_MIDI + semi_ + pitchBendSm_ + p_[BL_OSC_TUNE], beats, n);
     runFilter(tmpL, tmpR, fL_, fR_, p_[BL_FLT_DRIVE], n);
     fenvT_ += n;
 
@@ -1140,11 +1294,17 @@ void BassEngine::renderVoice(float* L, float* R, int off, int n, double beats) {
         L[off + i] += (float)yL;
         R[off + i] += (float)yR;
     }
+    ampLevel_ = blFlushDenormal(ampLevel_);
+    ampSm_ = blFlushDenormal(ampSm_);
+    dcxL_ = blFlushDenormal(dcxL_);
+    dcxR_ = blFlushDenormal(dcxR_);
+    dcyL_ = blFlushDenormal(dcyL_);
+    dcyR_ = blFlushDenormal(dcyR_);
 }
 
 // After the amp closes, the DC blocker still holds the negated DC offset of the
 // last note. Let it ring out on silent input; cutting it at voice end clicked.
-void BassEngine::dcTail(float* L, float* R, int off, int n) {
+void BassEngine::dcTail(float* L, float* R, int off, int n) noexcept {
     ampSm_ = 0;
     if (std::abs(dcyL_) + std::abs(dcyR_) + std::abs(dcxL_) + std::abs(dcxR_) < 1e-9) {
         dcxL_ = dcxR_ = dcyL_ = dcyR_ = 0;
@@ -1156,13 +1316,16 @@ void BassEngine::dcTail(float* L, float* R, int off, int n) {
         L[off + i] += (float)dcyL_;
         R[off + i] += (float)dcyR_;
     }
+    dcyL_ = blFlushDenormal(dcyL_);
+    dcyR_ = blFlushDenormal(dcyR_);
 }
 
 // ---------- process (js:545-590). Chunks to <=128 samples so the filter/env
 // update cadence matches the worklet's 128-sample process quantum, and splits
 // at step + gate-off boundaries so both land sample-accurately regardless of
 // the host buffer size. ----------
-void BassEngine::render(float* L, float* R, int n) {
+void BassEngine::render(float* L, float* R, int n) noexcept {
+    if (n <= 0 || !L || !R) return;
     std::fill(L, L + n, 0.0f);
     std::fill(R, R + n, 0.0f);
     applyDiscreteParams();       // Finding J1/J2: block-rate discrete update

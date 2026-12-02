@@ -434,7 +434,7 @@ inline ArpSettings bassArpDefaults() {
 class ArpInput {
 public:
     ArpSettings settings;
-    void set(const ArpSettings& a) {
+    void set(const ArpSettings& a) noexcept {
         if (a.enabled != settings.enabled) clear();
         else if (a.keys != settings.keys || (settings.latch && !a.latch)) {
             int retained = 0;
@@ -443,8 +443,8 @@ public:
         }
         settings = a;
     }
-    void clear() { held.fill(false); count = 0; }
-    bool key(int n, bool on) {
+    void clear() noexcept { held.fill(false); count = 0; }
+    bool key(int n, bool on) noexcept {
         if (!settings.enabled || n < 0 || n > 127) return false;
         if (on) {
             if (settings.keys && settings.latch && std::none_of(held.begin(), held.end(), [](bool b) { return b; })) count = 0;
@@ -459,21 +459,29 @@ public:
         }
         return settings.keys;
     }
-    ArpPattern pattern(int bars = 1) const {
+    ArpPattern pattern(int bars = 1) const noexcept {
         return compileArp(snapshot(), bars);
     }
-    ArpSettings snapshot() const { auto a = settings; if (a.keys) { a.notes = notes; a.count = count; } return a; }
+    ArpSettings snapshot() const noexcept { auto a = settings; if (a.keys) { a.notes = notes; a.count = count; } return a; }
 private:
     std::array<bool, 128> held {};
     std::array<int, 128> notes {};
     int count = 0;
 };
 // Single message-thread writer, bounded audio reader. Every payload word is
-// atomic, so a concurrent edit is skipped safely until the following block.
+// atomic (relaxed) guarded by an odd/even release/acquire sequence counter,
+// so a concurrent edit is skipped safely until the following block.
 class ArpMailbox {
 public:
-    void publish(const ArpSettings& a) {
-        version.fetch_add(1, std::memory_order_seq_cst);
+    static_assert(std::atomic<double>::is_always_lock_free,
+                  "ArpMailbox requires lock-free double atomics");
+    static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                  "ArpMailbox requires lock-free uint32_t atomics");
+
+    void publish(const ArpSettings& a) noexcept {
+        const uint32_t v = version.load(std::memory_order_relaxed);
+        version.store(v + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         int i = 0;
         put(i, a.enabled); put(i, a.keys); put(i, a.latch); put(i, a.order);
         put(i, a.octaves); put(i, a.count); put(i, a.seed);
@@ -487,11 +495,13 @@ public:
         put(i, a.comp);
         for (int s = 0; s < 16; ++s) put(i, (uint32_t)a.compMask[(size_t)s] | (uint32_t)a.ties[(size_t)s] << 4);
         put(i, (uint32_t)a.strum | (uint32_t)a.strumDir << 8 | (uint32_t)a.voicing << 10);
-        rate.store(a.rate); gate.store(a.gate);
-        version.fetch_add(1, std::memory_order_seq_cst);
+        rate.store(a.rate, std::memory_order_relaxed);
+        gate.store(a.gate, std::memory_order_relaxed);
+        version.store(v + 2u, std::memory_order_release);
     }
-    bool consume(ArpSettings& a, uint32_t& seen) const {
-        const auto v = version.load(); if ((v & 1) || v == seen) return false;
+    bool consume(ArpSettings& a, uint32_t& seen) const noexcept {
+        const auto v = version.load(std::memory_order_acquire);
+        if ((v & 1u) || v == seen) return false;
         ArpSettings next; int i = 0;
         next.enabled = get(i); next.keys = get(i); next.latch = get(i); next.order = (int)get(i);
         next.octaves = (int)get(i); next.count = (int)get(i); next.seed = get(i);
@@ -507,13 +517,15 @@ public:
         next.comp = get(i);
         for (int s = 0; s < 16; ++s) { const uint32_t w = get(i); next.compMask[(size_t)s] = (uint8_t)(w & 15); next.ties[(size_t)s] = (w >> 4) & 1; }
         { const uint32_t w = get(i); next.strum = (int)(w & 255); next.strumDir = (int)(w >> 8 & 3); next.voicing = (int)(w >> 10 & 3); }
-        next.rate = rate.load(); next.gate = gate.load();
-        if (version.load() != v) return false;
+        next.rate = rate.load(std::memory_order_relaxed);
+        next.gate = gate.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (version.load(std::memory_order_relaxed) != v) return false;
         a = next; seen = v; return true;
     }
 private:
-    void put(int& i, uint32_t n) { words[(size_t)i++].store(n); }
-    uint32_t get(int& i) const { return words[(size_t)i++].load(); }
+    void put(int& i, uint32_t n) noexcept { words[(size_t)i++].store(n, std::memory_order_relaxed); }
+    uint32_t get(int& i) const noexcept { return words[(size_t)i++].load(std::memory_order_relaxed); }
     std::array<std::atomic<uint32_t>, 183 + 4 + kMaxArpChords + 18> words {};
     std::atomic<double> rate {.25}, gate {.65};
     std::atomic<uint32_t> version {0};

@@ -138,7 +138,7 @@ private:
     }
 
     void paintMessages(juce::Graphics& g) {
-        g.fillAll(juce::Colour(0xff10151c));
+        g.fillAll(juce::Colour(0xff0a0a0b));
         for (const auto& message : messages) {
             const auto r = message.bounds;
             const auto colour = fill(message.role);
@@ -378,8 +378,8 @@ void AgentPanel::timerCallback() {
 }
 
 void AgentPanel::paint(juce::Graphics& g) {
-    g.fillAll(juce::Colour(0xff1b232d));
-    g.setColour(juce::Colour(0xff586f7b));
+    g.fillAll(juce::Colour(0xff111113));
+    g.setColour(juce::Colours::white.withAlpha(0.12f));
     g.drawRect(getLocalBounds(), 1);
 }
 void AgentPanel::resized() {

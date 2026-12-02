@@ -70,9 +70,9 @@ void WavetableView::paint(juce::Graphics& g) {
     const float w = bounds.getWidth(), h = bounds.getHeight();
 
     // panel backdrop
-    g.setColour(juce::Colour(0xff0d1016));
+    g.setColour(fui::col::display);
     g.fillRoundedRectangle(bounds, 6.0f);
-    g.setColour(juce::Colour(0xff1c222c));
+    g.setColour(fui::col::line);
     g.drawRoundedRectangle(bounds.reduced(0.5f), 6.0f, 1.0f);
 
     const int idx = tableIndex();
@@ -120,7 +120,7 @@ void WavetableView::paint(juce::Graphics& g) {
             cg.addTransform(juce::AffineTransform::scale(2.0f));
             for (int f = frames - 1; f >= 0; --f) {
                 const float d = frames > 1 ? static_cast<float>(f) / static_cast<float>(frames - 1) : 0.0f;
-                cg.setColour(juce::Colour(0xff8893a8).withAlpha(0.16f + d * 0.10f));
+                cg.setColour(fui::col::textHint.withAlpha(0.16f + d * 0.10f));
                 cg.strokePath(buildPath(f), juce::PathStrokeType(1.0f));
             }
         }

@@ -2,8 +2,8 @@
 // EQ, OTT and compressor implementations on globalThis. Keeping every stage in
 // this worklet gives web and native the same ordering:
 //
-//   EQ -> OTT -> compressor -> user ceiling -> master gain
-//      -> legacy output compressor -> final sample-peak safety limiter
+//   EQ -> OTT -> compressor -> master gain
+//      -> legacy output compressor -> final lookahead ceiling limiter
 //
 // It also removes browser-dependent BiquadFilterNode and
 // DynamicsCompressorNode behaviour from recalled sessions.
@@ -73,14 +73,39 @@ class MasterProcessor extends AudioWorkletProcessor {
     this.safety = new LookaheadLimiter(sampleRate);
     this.master = new Smooth(sampleRate, .015, 1);
     this.ceiling = new Smooth(sampleRate, .015, SAFETY_CEILING);
-    this.ceilingMix = new Smooth(sampleRate, .015, 1);
     this.updateParams();
+    this.ceiling.cur = this.ceiling.target;
+    this.recording = false;
+    this.recCap = 4096;
+    this.recL = new Float32Array(this.recCap);
+    this.recR = new Float32Array(this.recCap);
+    this.recPos = 0;
     this.port.onmessage = (event) => {
       const data = event.data;
       if (data?.t === 'params') { Object.assign(this.p, data.params); this.updateParams(); }
       else if (data?.t === 'gain' && Number.isFinite(data.value)) this.master.target = Math.max(0, data.value);
+      else if (data?.t === 'record') {
+        if (data.on) {
+          this.recPos = 0;
+          this.recording = true;
+        } else if (this.recording) {
+          this.recording = false;
+          this.flushRecording();
+          this.port.postMessage({ t: 'recStop' });
+        } else {
+          this.port.postMessage({ t: 'recStop' });
+        }
+      }
     };
     this.port.postMessage({ t: 'latency', n: this.safety.la });
+  }
+
+  flushRecording() {
+    if (this.recPos <= 0) return;
+    const l = this.recL.slice(0, this.recPos);
+    const r = this.recR.slice(0, this.recPos);
+    this.recPos = 0;
+    this.port.postMessage({ t: 'recChunk', l, r }, [l.buffer, r.buffer]);
   }
 
   updateParams() {
@@ -94,8 +119,8 @@ class MasterProcessor extends AudioWorkletProcessor {
     const sc = Math.round(p['master.fx.comp.sc'] || 0);
     this.keyChannel = sc === 1 ? 4 : sc >= 2 ? sc - 2 : -1;
     this.comp.setKey(this.keyChannel >= 0, p['master.fx.comp.schp']);
-    this.ceiling.target = Math.pow(10, Math.max(-24, Math.min(0, p['master.fx.limiter.ceiling'])) / 20);
-    this.ceilingMix.target = p['master.fx.limiter.on'] > .5 ? 1 : 0;
+    const userCeiling = Math.pow(10, Math.max(-24, Math.min(0, p['master.fx.limiter.ceiling'])) / 20);
+    this.ceiling.target = p['master.fx.limiter.on'] > .5 ? userCeiling : SAFETY_CEILING;
   }
 
   process(inputs, outputs) {
@@ -111,27 +136,31 @@ class MasterProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < n; i++) {
       this.ott.processSample(left[i], right[i]);
       this.comp.processSample(this.ott.l, this.ott.r, key ? key[i] : 0);
-      let l = this.comp.l, r = this.comp.r;
-
-      const ceiling = this.ceiling.next();
-      const peak = Math.max(Math.abs(l), Math.abs(r));
-      const limitedGain = peak > ceiling ? ceiling / peak : 1;
-      const mix = this.ceilingMix.next();
-      const gain = 1 + mix * (limitedGain - 1);
-      l *= gain; r *= gain;
+      const l = this.comp.l, r = this.comp.r;
 
       const master = this.master.next();
       this.legacy.process(l * master, r * master);
-      // The upstream gain follows a smoothed ceiling to avoid zippering, but
-      // the final safety stage must enforce the selected ceiling immediately.
-      // Otherwise a newly recalled lower ceiling can still overshoot while the
-      // control smoother catches up.
-      const finalCeiling = this.ceilingMix.target > 0.5
-        ? this.ceiling.target : SAFETY_CEILING;
-      this.safety.process(this.legacy.l, this.legacy.r,
-        Number.isFinite(finalCeiling) && finalCeiling > 0 ? finalCeiling : SAFETY_CEILING);
+      // Smooth upward ceiling changes over 15 ms to avoid zippering; clamp
+      // downward drops immediately so audio already in the lookahead queue
+      // never exceeds a lowered or newly enabled ceiling.
+      if (this.ceiling.cur > this.ceiling.target) this.ceiling.cur = this.ceiling.target;
+      const rawCeiling = this.ceiling.next();
+      const finalCeiling = Number.isFinite(rawCeiling) && rawCeiling > 1e-6
+        ? rawCeiling : SAFETY_CEILING;
+      this.safety.process(this.legacy.l, this.legacy.r, finalCeiling);
       left[i] = Number.isFinite(this.safety.outL) ? this.safety.outL : 0;
       right[i] = Number.isFinite(this.safety.outR) ? this.safety.outR : 0;
+    }
+    if (this.recording) {
+      let off = 0;
+      while (off < n) {
+        const take = Math.min(n - off, this.recCap - this.recPos);
+        this.recL.set(left.subarray(off, off + take), this.recPos);
+        this.recR.set(right.subarray(off, off + take), this.recPos);
+        this.recPos += take;
+        off += take;
+        if (this.recPos >= this.recCap) this.flushRecording();
+      }
     }
     return true;
   }

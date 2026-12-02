@@ -59,7 +59,7 @@ DrumFxRack::DrumFxRack(DrumUiModel& p, bool routingOnly) : proc(p), routingOnly_
     proc.selectionChanges().addChangeListener(this);
     if (!routingOnly_) {
         auto styleScope = [this](juce::TextButton& button) {
-            button.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+            button.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
             button.setColour(juce::TextButton::buttonOnColourId, col::acA.withAlpha(0.22f));
             button.setColour(juce::TextButton::textColourOffId, col::textDim);
             button.setColour(juce::TextButton::textColourOnId, col::acA);

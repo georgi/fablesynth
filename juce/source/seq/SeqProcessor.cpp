@@ -287,105 +287,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout SeqAudioProcessor::createLay
             [descriptor](float, float, float n) { return normToValue(descriptor, n); },
             [descriptor](float, float, float v) { return valueToNorm(descriptor, v); });
         if (d.curve == Curve::Int) range.interval = 1.0f;
+        const int versionHint = (d.id >= 33) ? 2 : 1; // fx.comp.sc & fx.comp.schp appended in v2
         masterFx->addChild(std::make_unique<juce::AudioParameterFloat>(
-            juce::ParameterID("master." + juce::String(d.pid), 1),
+            juce::ParameterID("master." + juce::String(d.pid), versionHint),
             "MASTER " + juce::String(d.pid).toUpperCase(), range, d.def));
     }
     layout.add(std::move(masterFx));
     return layout;
-}
-
-// ---- legacy master compressor ---------------------------------------------
-// The WT/DR/BL web DynamicsCompressorNode port: threshold -6 dB, knee 4 dB,
-// ratio 12, attack 2 ms, release 250 ms, spec-defined implicit makeup gain.
-namespace {
-constexpr double kSqThrDb = -6.0, kSqKnee = 4.0, kSqRatio = 12.0;
-
-// Static curve, in dB of gain reduction (<= 0). Below threshold: 0; within the
-// soft knee: quadratic; above: slope 1/ratio - 1 (WebAudio DynamicsCompressor).
-double sqCompDb(double xDb) {
-    const double over = xDb - kSqThrDb;
-    if (over <= 0) return 0.0;
-    if (over < kSqKnee) return (1.0 / kSqRatio - 1.0) * over * over / (2.0 * kSqKnee);
-    return (1.0 / kSqRatio - 1.0) * (over - kSqKnee * 0.5);
-}
-} // namespace
-
-void SeqAudioProcessor::Limiter::prepare(double sampleRate) {
-    sr = sampleRate;
-    atk = 1.0 - std::exp(-1.0 / (0.002 * sr));
-    rel = 1.0 - std::exp(-1.0 / (0.25 * sr));
-    env = 0;
-    // WebAudio spec makeup: (1 / c(0 dBFS))^0.6.
-    const double g0 = std::pow(10.0, sqCompDb(0.0) / 20.0);
-    makeup = std::pow(1.0 / g0, 0.6);
-}
-
-void SeqAudioProcessor::Limiter::process(float& l, float& r) {
-    const double peak = std::max(std::abs((double)l), std::abs((double)r));
-    const double coef = peak > env ? atk : rel;
-    env += (peak - env) * coef;
-    const double xDb = 20.0 * std::log10(std::max(env, 1.0e-9));
-    const double g = std::pow(10.0, sqCompDb(xDb) / 20.0) * makeup;
-    l = (float)(l * g);
-    r = (float)(r * g);
-}
-
-void SeqAudioProcessor::MasterFx::setParams(const std::array<float, fable::MASTER_FX_PARAMS>& p) {
-    eq.setParams(p.data());
-    ott.setParams(p[21] > .5f, p[22], p[23], p[24], p[25]);
-    comp.setParams(p[26] > .5f, p[27], p[28], p[29], p[30]);
-    keyChannel = fable::scKeyChannel((int)std::lround(p[33]));
-    comp.setKey(keyChannel >= 0, p[34]);
-    limiterOn = p[31] > .5f;
-    ceiling = std::pow(10.0f, p[32] / 20.0f);
-}
-
-void SeqAudioProcessor::MasterFx::process(float* l, float* r, int n, const float* key) {
-    eq.process(l, r, n);
-    for (int i = 0; i < n; ++i) {
-        meter.level(fable::FxTelemetry::ottIn, l[i], r[i]);
-        double ottL, ottR;
-        ott.processSample(l[i], r[i], ottL, ottR);
-        meter.level(fable::FxTelemetry::ottOut, ottL, ottR);
-
-        double compL, compR;
-        meter.level(fable::FxTelemetry::compIn, ottL, ottR);
-        const double k = key ? key[i] : 0.0;
-        comp.processSample(ottL, ottR, compL, compR, k, k);
-        meter.level(fable::FxTelemetry::compOut, compL, compR);
-
-        const float inPeak = juce::jmax(std::abs((float)compL), std::abs((float)compR));
-        float outL = (float)compL, outR = (float)compR;
-        if (limiterOn && inPeak > ceiling) {
-            const float gain = ceiling / inPeak;
-            outL *= gain;
-            outR *= gain;
-        }
-        l[i] = outL;
-        r[i] = outR;
-        meter.finish(ott, comp, 0.0);
-    }
-}
-
-void SeqAudioProcessor::processMaster(float* l, float* r, int n, const float* key) {
-    masterFx_.process(l, r, n, key);
-    float inputPeak = 0, outputPeak = 0;
-    double minimumGain = 1.0;
-    const double ceiling = masterFx_.limiterOn ? masterFx_.ceiling : fable::LookaheadLimiter::kCeiling;
-    for (int i = 0; i < n; ++i) {
-        const float gain = masterGain_.getNextValue();
-        l[i] *= gain; r[i] *= gain;
-        limiter_.process(l[i], r[i]);
-        inputPeak = std::max(inputPeak, std::max(std::abs(l[i]), std::abs(r[i])));
-        minimumGain = std::min(minimumGain, outputLimiter_.process(l[i], r[i], ceiling));
-        outputPeak = std::max(outputPeak, std::max(std::abs(l[i]), std::abs(r[i])));
-    }
-    // The limiter meters now describe the final safety stage, including the
-    // legacy compressor's makeup. Configurable FX bypass retains output safety.
-    masterFx_.limiterInDb.store(fable::FxMeter::db(inputPeak), std::memory_order_relaxed);
-    masterFx_.limiterOutDb.store(fable::FxMeter::db(outputPeak), std::memory_order_relaxed);
-    masterFx_.limiterReductionDb.store((float)(-20.0 * std::log10(minimumGain)), std::memory_order_relaxed);
 }
 
 void SeqAudioProcessor::alignTrack(int track, float* l, float* r, int n) {
@@ -426,9 +334,9 @@ SeqAudioProcessor::SeqAudioProcessor()
     rawBpm_    = apvts.getRawParameterValue("bpm");
     for (int t = 0; t < kTracks; ++t) {
         rawVol_[t] = apvts.getRawParameterValue("vol" + juce::String(t));
-        trackStep[t].store(-1);
-        trackBar[t].store(0);
-        trackRms[t].store(0.0f);
+        trackStep[t].store(-1, std::memory_order_relaxed);
+        trackBar[t].store(0, std::memory_order_relaxed);
+        trackRms[t].store(0.0f, std::memory_order_relaxed);
     }
 
     // Build each engine's table set (same order the standalone processors use).
@@ -455,7 +363,15 @@ SeqAudioProcessor::SeqAudioProcessor()
             && initialSession_.tracks[3].machine == Machine::WT1);
 }
 
-SeqAudioProcessor::~SeqAudioProcessor() { stopTimer(); }
+SeqAudioProcessor::~SeqAudioProcessor() {
+    stopTimer();
+    if (recorder_ && recorder_->isRecording()) {
+        const bool isTemp = recordingIsTemp_;
+        auto res = stopRecording();
+        if (isTemp && res.file.existsAsFile())
+            res.file.deleteFile();
+    }
+}
 
 int SeqAudioProcessor::getNumPrograms() {
     return (int)factorySessionLibrary().size();
@@ -727,14 +643,14 @@ void SeqAudioProcessor::auditionWtOff(int track, int note) {
 }
 
 float SeqAudioProcessor::drumVizPosition(int oscillator) const {
-    return oscillator == 0 ? drumVizA_.load() : drumVizB_.load();
+    return oscillator == 0 ? drumVizA_.load(std::memory_order_relaxed) : drumVizB_.load(std::memory_order_relaxed);
 }
 float SeqAudioProcessor::wtVizPosition(int track, int oscillator) const {
     const int i = juce::jlimit(0, 1, track - 2);
-    return oscillator == 0 ? wtVizA_[i].load() : wtVizB_[i].load();
+    return oscillator == 0 ? wtVizA_[i].load(std::memory_order_relaxed) : wtVizB_[i].load(std::memory_order_relaxed);
 }
 int SeqAudioProcessor::wtVoiceCount(int track) const {
-    return wtVoices_[juce::jlimit(0, 1, track - 2)].load();
+    return wtVoices_[juce::jlimit(0, 1, track - 2)].load(std::memory_order_relaxed);
 }
 float SeqAudioProcessor::liveAutomation(int track,const juce::String& id) const {
     const auto key=id.toStdString();
@@ -768,28 +684,28 @@ std::vector<float> SeqAudioProcessor::debugTrackParams(int t) {
 // ---- prepare ---------------------------------------------------------------
 
 void SeqAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
-    agentOutputMeter_.prepare(sampleRate, getMainBusNumOutputChannels());
-    preparedSampleRate_ = sampleRate;
-    drum_.prepare(sampleRate); drum_.enablePadFx(true);
-    bass_.prepare(sampleRate); bassFx_.prepare(sampleRate);
-    for (int i = 0; i < 2; ++i) { wt_[i].prepare(sampleRate); wtFx_[i].prepare(sampleRate); }
+    const double sr = (std::isfinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
+    if (recorder_ && recorder_->isRecording() && preparedSampleRate_ > 0.0
+        && std::abs(sr - preparedSampleRate_) > 1.0) {
+        const bool isTemp = recordingIsTemp_;
+        auto res = stopRecording();
+        if (isTemp && res.file.existsAsFile())
+            res.file.deleteFile();
+    }
+    agentOutputMeter_.prepare(sr, getMainBusNumOutputChannels());
+    preparedSampleRate_ = sr;
+    drum_.prepare(sr); drum_.enablePadFx(true);
+    bass_.prepare(sr); bassFx_.prepare(sr);
+    for (int i = 0; i < 2; ++i) { wt_[i].prepare(sr); wtFx_[i].prepare(sr); }
 
     drum_.setTables(drumTables_);
     bass_.setTables(bassTables_);
     for (int i = 0; i < 2; ++i) wt_[i].setTables(wtTables_);
 
-    // prepareToPlay can run again later (e.g. a host sample-rate change)
-    // after the conductor has already diverged from initialSession_ (patch
-    // swaps land in SessionData.tracks[t].patch, so they live in the
-    // conductor's session, not initialSession_) — seed this pass from the
-    // conductor's live session when one already exists, so a re-prepare
-    // can't quietly revert a patch swap. Mute/solo/vol do NOT survive a
-    // re-prepare either way: they're Conductor-owned vectors outside
-    // SessionData, reset when the fresh Conductor below is constructed.
-    // Copied by value:
-    // the old conductor_ (and the session it owns) is destroyed below when
-    // conductor_ is reassigned, so a reference here would dangle.
-    const SessionData liveSession = conductor_ ? conductor_->session() : initialSession_;
+    // Non-destructive re-prepare: preserve live Conductor playback, mute, solo,
+    // trackVol, and scene state when prepareToPlay() is re-called (e.g. host
+    // sample-rate or block-size change) instead of destroying conductor_.
+    const SessionData& liveSession = conductor_ ? conductor_->session() : initialSession_;
 
     // Apply each track's patch directly (audio is not running yet).
     for (int t = 0; t < kTracks; ++t)
@@ -799,13 +715,11 @@ void SeqAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     trackBuf_.setSize(2, capacity);
     masterBuf_.setSize(2, capacity);
     drumAux_.setSize(2 * (DR_NBUSES - 1), capacity);
-    limiter_.prepare(sampleRate);
-    masterFx_.prepare(sampleRate);
+    masterBus_.prepare(sr, rawMaster_ ? rawMaster_->load(std::memory_order_relaxed) : 0.75f);
     for (auto& channel : keyRing_) channel.fill(0.0f);
     keyFrame_ = 0;
     keyBus_.setSize(fable::KEY_CHANNELS, capacity);
     keyBus_.clear();
-    outputLimiter_.prepare(sampleRate, 1.0);
 
     const std::array<int, kTracks> latencies {{ drum_.latencySamples(), bassFx_.latencySamples(),
                                               wtFx_[0].latencySamples(), wtFx_[1].latencySamples() }};
@@ -815,20 +729,33 @@ void SeqAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
         for (auto& channel : trackDelay_[(size_t)t])
             channel.prepare(trackDelaySamples_[(size_t)t] + 1);
     }
-    setLatencySamples(longest + outputLimiter_.latencySamples());
+    // Delay the dry pre-pad-FX kick key to match the aligned drum audio exactly.
+    kickKeyDelaySamples_ = drum_.latencySamples() + trackDelaySamples_[0];
+    kickKeyDelay_.prepare(kickKeyDelaySamples_ + 1);
+
+    const int totalLatency = longest + masterBus_.latencySamples();
+    setLatencySamples(totalLatency);
+    for (auto& ch : bypassDelay_) ch.prepare(std::max(1, totalLatency + 1));
+    bypassWet_.setTime(0.008, sr);
+    bypassWet_.snap(1.0f);
+    lastOutL_ = lastOutR_ = 0.0f;
 
     for (int t = 0; t < kTracks; ++t) {
-        trackGain_[t].reset(sampleRate, 0.015);
+        trackGain_[t].reset(sr, 0.015);
         trackGain_[t].setCurrentAndTargetValue(0.0f);
     }
-    masterGain_.reset(sampleRate, 0.015);
-    masterGain_.setCurrentAndTargetValue(rawMaster_ ? rawMaster_->load() : 0.75f);
 
     frame_ = 0;
-    currentFrame.store(0.0);
+    currentFrame.store(0.0, std::memory_order_relaxed);
+    cmdFifo_.reset();
+    ackFifo_.reset();
+    audioGen_ = cmdGen_.load(std::memory_order_relaxed);
     drumAutoTelemetry_.clear(); bassAutoTelemetry_.clear();
     for (auto& telemetry : wtAutoTelemetry_) telemetry.clear();
-    for (int t = 0; t < kTracks; ++t) { trackStep[t].store(-1); trackBar[t].store(0); }
+    for (int t = 0; t < kTracks; ++t) {
+        trackStep[t].store(-1, std::memory_order_relaxed);
+        trackBar[t].store(0, std::memory_order_relaxed);
+    }
 
     // Hosted mode on before any tempo/clip reaches the engines. Pass the
     // prepared block size so each ClipHost reserves event headroom for the
@@ -839,29 +766,55 @@ void SeqAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     bass_.setHostClipMode(true, samplesPerBlock);
     for (int i = 0; i < 2; ++i) wt_[i].setHostClipMode(true, samplesPerBlock);
 
-    conductor_ = std::make_unique<Conductor>(liveSession, io_, sampleRate);
-    bumpSessionEpoch();
-    conductor_->powerOn(); // anchor = 256; enqueues tempo + gain commands
+    if (!conductor_) {
+        conductor_ = std::make_unique<Conductor>(initialSession_, io_, sr);
+        bumpSessionEpoch();
+        conductor_->powerOn(); // anchor = 256; enqueues tempo + gain commands
+    } else {
+        conductor_->reprepare(sr); // preserves live playback/mute/solo/scene state
+        bumpSessionEpoch();
+    }
 
-    // Also stamp the initial stopped-transport tempo directly (safe here —
-    // audio is not running). startTransport() later re-anchors all devices
-    // together through the command FIFO.
-    const double a = conductor_->anchor(), sw = conductor_->swing();
-    drum_.hostTempo(liveSession.bpm, sw, a);
-    bass_.hostTempo(liveSession.bpm, sw, a);
-    for (int i = 0; i < 2; ++i) wt_[i].hostTempo(liveSession.bpm, sw, a);
+    // Also stamp the initial tempo directly (safe here — audio is not running).
+    // startTransport() later re-anchors all devices together through the FIFO.
+    const double a = conductor_->anchor(), sw = conductor_->swing(), bpm = conductor_->session().bpm;
+    drum_.hostTempo(bpm, sw, a);
+    bass_.hostTempo(bpm, sw, a);
+    for (int i = 0; i < 2; ++i) wt_[i].hostTempo(bpm, sw, a);
     audioTempoReady_ = true;
-    audioBpm_ = liveSession.bpm; audioSwing_ = sw; audioTempoAnchor_ = a;
+    audioBpm_ = bpm; audioSwing_ = sw; audioTempoAnchor_ = a;
     trackOpen_.fill(false);
 
-    lastSwing_ = rawSwing_->load();
-    lastBpm_   = rawBpm_->load();
-    for (int t = 0; t < kTracks; ++t) lastVol_[t] = rawVol_[t]->load();
+    lastSwing_ = rawSwing_->load(std::memory_order_relaxed);
+    lastBpm_   = rawBpm_->load(std::memory_order_relaxed);
+    for (int t = 0; t < kTracks; ++t) lastVol_[t] = rawVol_[t]->load(std::memory_order_relaxed);
 
     // Own the ack-drain/param-poll pump so it runs headless too (offline
     // bounce, no editor open) — see the class-doc threading note. Restarting
     // an already-running juce::Timer just reschedules it.
     startTimerHz(30);
+}
+
+void SeqAudioProcessor::reset() {
+    drum_.panic();
+    bass_.panic();
+    for (auto& w : wt_) w.panic();
+    bassFx_.reset();
+    for (auto& fx : wtFx_) fx.reset();
+    masterBus_.reset();
+    for (auto& track : trackDelay_)
+        for (auto& ch : track) ch.reset();
+    kickKeyDelay_.reset();
+    for (auto& ch : bypassDelay_) ch.reset();
+    bypassWet_.snap(1.0f);
+    lastOutL_ = lastOutR_ = 0.0f;
+    for (auto& ch : keyRing_) ch.fill(0.0f);
+    keyFrame_ = 0;
+    if (keyBus_.getNumSamples() > 0) keyBus_.clear();
+    for (auto& s : scopeRing_) s.store(0.0f, std::memory_order_relaxed);
+    scopeWrite_.store(0, std::memory_order_release);
+    for (int t = 0; t < kTracks; ++t) trackRms[t].store(0.0f, std::memory_order_relaxed);
+    agentOutputMeter_.reset();
 }
 
 // ---- command FIFO ----------------------------------------------------------
@@ -993,6 +946,14 @@ void SeqAudioProcessor::IO::ioSendTempo(double bpm, double swing, double anchor)
 // ---- acks ------------------------------------------------------------------
 
 void SeqAudioProcessor::pushAck(int t, const HostEvent& ev, uint32_t gen) {
+    // During offline renders running on the message thread, the 30 Hz timer
+    // cannot fire; drain synchronously if the FIFO fills so acks are never lost.
+    if (ackFifo_.getFreeSpace() == 0 && isNonRealtime()) {
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+            mm != nullptr && mm->isThisTheMessageThread()) {
+            drainAcks();
+        }
+    }
     int s1, sz1, s2, sz2;
     ackFifo_.prepareToWrite(1, s1, sz1, s2, sz2);
     if (sz1 > 0)      ackSlots_[(size_t)s1] = { t, ev, gen };
@@ -1001,27 +962,29 @@ void SeqAudioProcessor::pushAck(int t, const HostEvent& ev, uint32_t gen) {
 }
 
 void SeqAudioProcessor::drainAcks() {
-    int s1, sz1, s2, sz2;
-    ackFifo_.prepareToRead(ackFifo_.getNumReady(), s1, sz1, s2, sz2);
     const uint32_t cur = cmdGen_.load(std::memory_order_relaxed);
-    auto run = [&](int start, int count) {
-        for (int i = 0; i < count; ++i) {
-            const Ack& a = ackSlots_[(size_t)(start + i)];
-            if (!conductor_) continue;
-            // Drop acks stamped before the conductor was last replaced — they
-            // target a session that no longer exists (see cmdGen_).
-            if (a.gen != cur) continue;
-            if (a.ev.t == HostEvent::T::Start) {
-                conductor_->onClipStart(a.t, a.ev.tag);
-            } else if (a.ev.t == HostEvent::T::Stop) {
-                conductor_->onClipStop(a.t);
-                trackStep[a.t].store(-1);
-                trackBar[a.t].store(0);
+    while (ackFifo_.getNumReady() > 0) {
+        int s1, sz1, s2, sz2;
+        ackFifo_.prepareToRead(ackFifo_.getNumReady(), s1, sz1, s2, sz2);
+        auto run = [&](int start, int count) {
+            for (int i = 0; i < count; ++i) {
+                const Ack& a = ackSlots_[(size_t)(start + i)];
+                if (!conductor_) continue;
+                // Drop acks stamped before the conductor was last replaced — they
+                // target a session that no longer exists (see cmdGen_).
+                if (a.gen != cur) continue;
+                if (a.ev.t == HostEvent::T::Start) {
+                    conductor_->onClipStart(a.t, a.ev.tag);
+                } else if (a.ev.t == HostEvent::T::Stop) {
+                    conductor_->onClipStop(a.t);
+                    trackStep[a.t].store(-1, std::memory_order_relaxed);
+                    trackBar[a.t].store(0, std::memory_order_relaxed);
+                }
             }
-        }
-    };
-    run(s1, sz1); run(s2, sz2);
-    ackFifo_.finishedRead(sz1 + sz2);
+        };
+        run(s1, sz1); run(s2, sz2);
+        ackFifo_.finishedRead(sz1 + sz2);
+    }
 
     pollSessionParams();
 }
@@ -1030,9 +993,35 @@ void SeqAudioProcessor::drainAcks() {
 // place). Change-detected so we never fight the conductor's own updates.
 void SeqAudioProcessor::pollSessionParams() {
     if (!conductor_) return;
-    float sw = rawSwing_->load();
+    if (hostSynced_.load(std::memory_order_relaxed)) {
+        const bool hostPlay = hostPlaying_.load(std::memory_order_relaxed);
+        const double hostBpm = hostBpm_.load(std::memory_order_relaxed);
+        if (hostBpm >= 20.0 && hostBpm <= 300.0) {
+            const double clamped = std::clamp(hostBpm, 60.0, 200.0);
+            if (std::abs(clamped - conductor_->session().bpm) > 1.0e-4) {
+                const double now = currentFrame.load(std::memory_order_relaxed);
+                double anchor = now + 256.0;
+                if (hostPlay && hostHasPpq_.load(std::memory_order_relaxed) && preparedSampleRate_ > 0.0) {
+                    const double ppq = hostPpq_.load(std::memory_order_relaxed);
+                    anchor = now - ppq * (60.0 / clamped) * preparedSampleRate_;
+                }
+                conductor_->syncHostTempo(clamped, anchor);
+                lastBpm_ = (float)clamped;
+            }
+        }
+        if (hostPlay && !lastHostPlaying_) {
+            if (!conductor_->playing()) conductor_->startTransport();
+        } else if (!hostPlay && lastHostPlaying_) {
+            if (conductor_->playing()) conductor_->stopTransport();
+        }
+        lastHostPlaying_ = hostPlay;
+    } else {
+        lastHostPlaying_ = false;
+    }
+
+    float sw = rawSwing_->load(std::memory_order_relaxed);
     if (std::isunordered(sw, lastSwing_) || std::islessgreater(sw, lastSwing_)) { lastSwing_ = sw; conductor_->setSwing(sw); }
-    float bpm = rawBpm_->load();
+    float bpm = rawBpm_->load(std::memory_order_relaxed);
     if (std::isunordered(bpm, lastBpm_) || std::islessgreater(bpm, lastBpm_)) {
         // The conductor is the sole owner of launch timing. While a clip is
         // live or queued it rejects tempo changes; leave lastBpm_ unchanged so
@@ -1041,7 +1030,7 @@ void SeqAudioProcessor::pollSessionParams() {
         if (conductor_->setBpm(bpm)) lastBpm_ = bpm;
     }
     for (int t = 0; t < kTracks; ++t) {
-        float v = rawVol_[t]->load();
+        float v = rawVol_[t]->load(std::memory_order_relaxed);
         if (std::isunordered(v, lastVol_[t]) || std::islessgreater(v, lastVol_[t])) {
             lastVol_[t] = v; conductor_->setTrackVol(t, v);
         }
@@ -1183,9 +1172,62 @@ int SeqAudioProcessor::takeEvents(int t, HostEvent* out, int max) {
 void SeqAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples();
+    const int numCh = buffer.getNumChannels();
+    if (n <= 0 || numCh <= 0) return;
+
+    for (int ch = 2; ch < numCh; ++ch)
+        buffer.clear(ch, 0, n);
+
+    if (trackBuf_.getNumSamples() <= 0 || masterBuf_.getNumSamples() <= 0) {
+        buffer.clear();
+        return;
+    }
+
+    // Optional DAW AudioPlayHead sync (no-op in standalone / tests where playhead is null).
+    bool hostSynced = false;
+    bool hostPlaying = false;
+    double hostBpm = 0.0;
+    double hostPpq = 0.0;
+    bool hostHasPpq = false;
+    if (auto* ph = getPlayHead()) {
+        if (auto pos = ph->getPosition()) {
+            if (auto b = pos->getBpm(); b && std::isfinite(*b) && *b >= 20.0 && *b <= 300.0) {
+                hostBpm = *b;
+                hostSynced = true;
+            }
+            hostPlaying = pos->getIsPlaying();
+            if (auto q = pos->getPpqPosition(); q && std::isfinite(*q)) {
+                hostPpq = *q;
+                hostHasPpq = true;
+            }
+        }
+    }
+    hostSynced_.store(hostSynced, std::memory_order_relaxed);
+    hostPlaying_.store(hostPlaying, std::memory_order_relaxed);
+    hostBpm_.store(hostBpm, std::memory_order_relaxed);
+    hostPpq_.store(hostPpq, std::memory_order_relaxed);
+    hostHasPpq_.store(hostHasPpq, std::memory_order_relaxed);
 
     drainCmds();
     applyMusicalParams(snapshotMusicalParams());
+
+    if (hostSynced && preparedSampleRate_ > 0.0) {
+        const double clampedBpm = std::clamp(hostBpm, 60.0, 200.0);
+        double anchor = audioTempoAnchor_;
+        if (hostPlaying && hostHasPpq)
+            anchor = frame_ - hostPpq * (60.0 / clampedBpm) * preparedSampleRate_;
+        if (!audioTempoReady_ || std::abs(clampedBpm - audioBpm_) > 1.0e-4
+            || (hostPlaying && hostHasPpq && std::abs(anchor - audioTempoAnchor_) > 2.0)) {
+            audioTempoReady_ = true;
+            audioBpm_ = clampedBpm;
+            audioTempoAnchor_ = anchor;
+            drum_.hostTempo(audioBpm_, audioSwing_, audioTempoAnchor_);
+            bass_.hostTempo(audioBpm_, audioSwing_, audioTempoAnchor_);
+            for (int wtIndex = 0; wtIndex < 2; ++wtIndex)
+                wt_[wtIndex].hostTempo(audioBpm_, audioSwing_, audioTempoAnchor_);
+        }
+    }
+
     std::array<float, fable::MASTER_FX_PARAMS> masterFxValues {};
     for (size_t i = 0; i < masterFxValues.size(); ++i)
         masterFxValues[i] = rawMasterFx_[i] ? rawMasterFx_[i]->load(std::memory_order_relaxed)
@@ -1193,7 +1235,7 @@ void SeqAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     masterFx_.setParams(masterFxValues);
 
     float* outL = buffer.getWritePointer(0);
-    const bool stereo = buffer.getNumChannels() > 1;
+    const bool stereo = numCh > 1;
     float* outR = stereo ? buffer.getWritePointer(1) : outL;
     for (int i = 0; i < n; ++i) { outL[i] = 0.0f; if (stereo) outR[i] = 0.0f; }
 
@@ -1217,6 +1259,8 @@ void SeqAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     // events with the new generation (see cmdGen_/audioGen_ in the header).
     const uint32_t gen = audioGen_;
     const int scopeW = scopeWrite_.load(std::memory_order_relaxed);
+    const int bypassLat = getLatencySamples();
+    bypassWet_.target = 1.0f;
 
     float* tl = trackBuf_.getWritePointer(0);
     float* tr = trackBuf_.getWritePointer(1);
@@ -1239,6 +1283,14 @@ void SeqAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
                 default: renderWt(t - 2, tl, tr, c); break;
             }
             alignTrack(t, tl, tr, c);
+            // Delay the pre-pad-FX dry kick key to phase-align with the aligned drum track.
+            if (t == 0 && kickKeyDelaySamples_ > 0) {
+                for (int i = 0; i < c; ++i) {
+                    const float dk = kickKeyDelay_.read(kickKeyDelaySamples_);
+                    kickKeyDelay_.write(kick[i]);
+                    kick[i] = dk;
+                }
+            }
             double sumSq = 0.0;
             float* key = keyBus_.getWritePointer(t);
             for (int i = 0; i < c; ++i) {
@@ -1268,11 +1320,28 @@ void SeqAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         processMaster(oL, oR, c, masterFx_.keyChannel >= 0 ? keyBus_.getReadPointer(masterFx_.keyChannel) : nullptr);
         taps_->masterOut.write(oL, oR, c);
         for (int i = 0; i < c; ++i) {
-            const float l = oL[i], r = oR[i];
+            float l = oL[i], r = oR[i];
+            if (bypassWet_.cur < 1.0f - 1.0e-6f) {
+                const float dryL = bypassLat > 0 ? bypassDelay_[0].read(bypassLat) : 0.0f;
+                const float dryR = bypassLat > 0 ? bypassDelay_[1].read(bypassLat) : 0.0f;
+                if (bypassLat > 0) {
+                    bypassDelay_[0].write(0.0f);
+                    bypassDelay_[1].write(0.0f);
+                }
+                const float w = bypassWet_.next();
+                l = dryL + w * (l - dryL);
+                r = dryR + w * (r - dryR);
+                if (w >= 1.0f - 1.0e-6f) bypassWet_.snap(1.0f);
+            }
+            oL[i] = l;
+            oR[i] = r;
+            lastOutL_ = l;
+            lastOutR_ = r;
             outL[off + i] = stereo ? l : 0.5f * (l + r);
             if (stereo) outR[off + i] = r;
-            scopeRing_[(size_t)((scopeW + off + i) & (kScopeSize - 1))] = 0.5f * (l + r);
+            scopeRing_[(size_t)((scopeW + off + i) & (kScopeSize - 1))].store(0.5f * (l + r), std::memory_order_relaxed);
         }
+        if (recorder_) recorder_->push(oL, oR, c);
 
         // Drain each engine's host events for this chunk: Pos updates the
         // step/bar readouts; Start/Stop become acks the conductor consumes via
@@ -1302,25 +1371,119 @@ void SeqAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     for (int i=0;i<2;++i) wtAutoTelemetry_[(size_t)i].publish(wt_[i]);
 
     for (int t = 0; t < kTracks; ++t)
-        trackRms[t].store((float)std::sqrt(trackSumSq[t] / (2.0 * (double)n)));
-    scopeWrite_.store(scopeW + n, std::memory_order_relaxed);
+        trackRms[t].store((float)std::sqrt(trackSumSq[t] / (2.0 * (double)n)), std::memory_order_relaxed);
+    scopeWrite_.store(scopeW + n, std::memory_order_release);
 
     // Advance the shared timebase. currentFrame is published as elapsed frames
     // (= the next block's start frame) so a launch issued between blocks and the
     // block that consumes it agree on the reference frame.
     frame_ = base + n;
-    currentFrame.store(frame_);
+    currentFrame.store(frame_, std::memory_order_relaxed);
     // Fixed-window measurement of the actual final output. No allocation or locking.
-    const float* meterChannels[2] { buffer.getNumChannels() > 0 ? buffer.getReadPointer(0) : nullptr,
-        buffer.getNumChannels() > 1 ? buffer.getReadPointer(1) : nullptr };
-    agentOutputMeter_.process(meterChannels, buffer.getNumChannels(), buffer.getNumSamples());
+    const float* meterChannels[2] { outL, stereo ? outR : nullptr };
+    agentOutputMeter_.process(meterChannels, stereo ? 2 : 1, n);
 
+    if (isNonRealtime() && ackFifo_.getNumReady() > 0) {
+        if (auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+            mm != nullptr && mm->isThisTheMessageThread()) {
+            drainAcks();
+        }
+    }
+}
+
+void SeqAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
+    juce::ScopedNoDenormals noDenormals;
+    const int n = buffer.getNumSamples();
+    const int numCh = buffer.getNumChannels();
+    if (n <= 0 || numCh <= 0) return;
+
+    for (int ch = 2; ch < numCh; ++ch)
+        buffer.clear(ch, 0, n);
+
+    const bool stereo = numCh > 1;
+    float* outL = buffer.getWritePointer(0);
+    float* outR = stereo ? buffer.getWritePointer(1) : outL;
+    const int lat = getLatencySamples();
+    const bool hasDelay = lat > 0 && trackBuf_.getNumSamples() > 0;
+    bypassWet_.target = 0.0f;
+
+    for (int i = 0; i < n; ++i) {
+        const float inL = outL[i];
+        const float inR = stereo ? outR[i] : inL;
+        float dryL = inL, dryR = inR;
+        if (hasDelay) {
+            dryL = bypassDelay_[0].read(lat);
+            dryR = bypassDelay_[1].read(lat);
+            bypassDelay_[0].write(inL);
+            bypassDelay_[1].write(inR);
+        }
+        if (bypassWet_.cur > 1.0e-6f) {
+            const float w = bypassWet_.next();
+            const float l = dryL + w * (lastOutL_ - dryL);
+            const float r = dryR + w * (lastOutR_ - dryR);
+            outL[i] = stereo ? l : 0.5f * (l + r);
+            if (stereo) outR[i] = r;
+            if (w <= 1.0e-6f) {
+                bypassWet_.snap(0.0f);
+                lastOutL_ = lastOutR_ = 0.0f;
+            }
+        } else {
+            outL[i] = stereo ? dryL : 0.5f * (dryL + dryR);
+            if (stereo) outR[i] = dryR;
+        }
+    }
+    if (recorder_) recorder_->push(outL, stereo ? outR : outL, n);
+}
+
+bool SeqAudioProcessor::startRecording(const juce::File& targetFile) {
+    if (!recorder_) return false;
+    const double sr = preparedSampleRate_ > 0.0
+        ? preparedSampleRate_
+        : (getSampleRate() > 0.0 ? getSampleRate() : 48000.0);
+    recordingIsTemp_ = false;
+    return recorder_->start(targetFile, sr);
+}
+
+bool SeqAudioProcessor::startTempRecording() {
+    if (!recorder_) return false;
+    const auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory);
+    const auto stamp = juce::String(juce::Time::currentTimeMillis());
+    const auto tempFile = tempDir.getChildFile("fableseq-rec-" + stamp + ".wav");
+    if (!startRecording(tempFile)) return false;
+    recordingIsTemp_ = true;
+    return true;
+}
+
+fable::seq::AudioRecorder::Result SeqAudioProcessor::stopRecording() {
+    recordingIsTemp_ = false;
+    if (!recorder_) return {};
+    return recorder_->stop();
+}
+
+juce::String SeqAudioProcessor::suggestedRecordingFilename() const {
+    const auto& sess = conductor_ ? conductor_->session() : initialSession_;
+    juce::String raw = juce::String(sess.name).trim();
+    juce::String clean;
+    for (int i = 0; i < raw.length(); ++i) {
+        const auto ch = raw[i];
+        if (juce::CharacterFunctions::isLetterOrDigit(ch))
+            clean += ch;
+        else if (ch == ' ' || ch == '-' || ch == '_') {
+            if (clean.isNotEmpty() && clean.getLastCharacter() != '_')
+                clean += '_';
+        }
+    }
+    clean = clean.trimCharactersAtEnd("_");
+    if (clean.isEmpty()) clean = "SQ-4_Jam";
+    const auto now = juce::Time::getCurrentTime();
+    return clean + "_" + now.formatted("%Y-%m-%d_%H-%M-%S") + ".wav";
 }
 
 float SeqAudioProcessor::readScope(float* dest, int n) const {
-    int w = scopeWrite_.load(std::memory_order_relaxed);
+    if (!dest || n <= 0) return 0.0f;
+    const int w = scopeWrite_.load(std::memory_order_acquire);
     for (int i = 0; i < n; ++i)
-        dest[i] = scopeRing_[(size_t)((w - n + i) & (kScopeSize - 1))];
+        dest[i] = scopeRing_[(size_t)((w - n + i) & (kScopeSize - 1))].load(std::memory_order_relaxed);
     return 0.0f;
 }
 
@@ -1331,6 +1494,7 @@ void SeqAudioProcessor::getStateInformation(juce::MemoryBlock& destData) {
     if (!state.isValid()) return;
     // SQ4STATE wraps the parameter tree + the session (web SessionDoc v:1 JSON).
     juce::ValueTree root("SQ4STATE");
+    root.setProperty("schemaVersion", 1, nullptr);
     root.appendChild(state, nullptr);
     juce::ValueTree sess("SESSION");
     sess.setProperty("doc", currentSessionJson(), nullptr);
@@ -1346,20 +1510,47 @@ void SeqAudioProcessor::setStateInformation(const void* data, int sizeInBytes) {
     juce::ValueTree params, sess;
     if (xml->hasTagName("SQ4STATE")) {
         auto root = juce::ValueTree::fromXml(*xml);
+        const int schemaVersion = (int)root.getProperty("schemaVersion", 0);
+        (void)schemaVersion;
         params = root.getChildWithName(apvts.state.getType());
         sess   = root.getChildWithName("SESSION");
     } else if (xml->hasTagName(apvts.state.getType())) {
         params = juce::ValueTree::fromXml(*xml); // legacy: bare parameter tree
     }
 
-    // Restore the session first (tolerant: a bad doc keeps the current one).
-    // applySessionJson() owns the rebuild-the-conductor sequencing (stop every
-    // track before re-anchoring — see its comment for why).
-    if (sess.isValid())
-        applySessionJson(sess.getProperty("doc", "").toString());
-
-    if (params.isValid())
+    // Restore and sanitize APVTS parameters BEFORE restoring SESSION so master
+    // and FX params load cleanly while SESSION remains authoritative for the
+    // musical document and Conductor baselines (lastBpm_/lastSwing_/lastVol_).
+    if (params.isValid()) {
+        for (int i = 0; i < params.getNumChildren(); ++i) {
+            auto child = params.getChild(i);
+            const auto id = child.getProperty("id").toString();
+            if (id.isEmpty()) continue;
+            auto* rp = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(id));
+            if (!rp) continue;
+            const auto rawVar = child.getProperty("value");
+            if (rawVar.isVoid()) continue;
+            const double v = (double)rawVar;
+            const auto range = rp->getNormalisableRange();
+            float clamped = std::isfinite(v)
+                ? juce::jlimit(range.start, range.end, (float)v)
+                : rp->convertFrom0to1(rp->getDefaultValue());
+            if (range.interval > 0.0f) clamped = range.snapToLegalValue(clamped);
+            child.setProperty("value", clamped, nullptr);
+        }
         apvts.replaceState(params);
+    }
+
+    // Restore the session (tolerant: a bad doc keeps the current one).
+    // Pass withMaster=false when APVTS state was restored above so master
+    // volume/FX from PARAMS survive round-tripping while SESSION restores the
+    // musical document and Conductor baselines (lastBpm_/lastSwing_/lastVol_).
+    if (sess.isValid()) {
+        if (restoreSessionJson(sess.getProperty("doc", "").toString(), !params.isValid()))
+            history_.clear();
+    } else if (params.isValid() && conductor_) {
+        pollSessionParams();
+    }
 }
 
 // ---- editor ----------------------------------------------------------------
@@ -1446,7 +1637,7 @@ bool SeqAudioProcessor::restoreSessionJson(const juce::String& json, bool withMa
         // comment there): stop every track first, ordered ahead of the new
         // conductor's first tempo command, so no clip is mid-flight across the
         // swap.
-        const double now = currentFrame.load();
+        const double now = currentFrame.load(std::memory_order_relaxed);
         for (int t = 0; t < kTracks; ++t) {
             Cmd c; c.k = Cmd::K::Stop; c.t = t; c.at = now;
             pushCmd(std::move(c));
@@ -1460,9 +1651,9 @@ bool SeqAudioProcessor::restoreSessionJson(const juce::String& json, bool withMa
             for (int t = 0; t < kTracks; ++t)
                 if (relaunch[t] >= 0) conductor_->launch(t, relaunch[t]);
         }
-        lastSwing_ = rawSwing_->load();
-        lastBpm_   = rawBpm_->load();
-        for (int t = 0; t < kTracks; ++t) lastVol_[t] = rawVol_[t]->load();
+        lastSwing_ = rawSwing_->load(std::memory_order_relaxed);
+        lastBpm_   = rawBpm_->load(std::memory_order_relaxed);
+        for (int t = 0; t < kTracks; ++t) lastVol_[t] = rawVol_[t]->load(std::memory_order_relaxed);
     }
     // After the session/conductor swap, so a reader cannot cache the old
     // session's preset under the new epoch.

@@ -62,7 +62,7 @@ export const Part1: React.FC = () => {
           <div style={{ position: 'absolute', top: 210, left: 260, opacity: 0.6 }}>
             <Terrain width={1400} height={520} draw={Math.min(1, lf / 20)} />
           </div>
-          <Headline text="FABLESYNTH" size={140} highlight={{ from: 5, color: C.cyan }} align="center" stagger={0.7} />
+          <Headline text="FABLESYNTH" size={140} highlight={{ from: 5, color: C.dim }} align="center" stagger={0.7} />
           <div style={{ marginTop: 26 }}>
             <Sub text="NEON CHASE · PLAYED LIVE" color={C.ice} size={30} delay={8} />
           </div>

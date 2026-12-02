@@ -1060,7 +1060,7 @@ static void drawSeqBtn(juce::Graphics& g, juce::Rectangle<int> b, const juce::St
     const auto bf = b.toFloat();
     const juce::Colour cyan = accentA();
     g.setColour(current ? cyan.withAlpha(0.20f)
-                        : active ? juce::Colour(0xff0c2a33) : juce::Colour(0xff11141c));
+                        : active ? juce::Colour(0xff0c2a33) : juce::Colour(0xff111113));
     g.fillRoundedRectangle(bf, 5.0f);
     g.setColour(current ? cyan.withAlpha(0.9f) : active ? cyan.withAlpha(0.55f) : col::line);
     g.drawRoundedRectangle(bf.reduced(0.5f), 5.0f, 1.0f);
@@ -1212,9 +1212,9 @@ void NoteSeqView::paint(juce::Graphics& g) {
                     g.setGradientFill(juce::ColourGradient(juce::Colour(0xff3fd0e8), b.getX(), b.getY(),
                                                            juce::Colour(0xff1a7c94), b.getX(), b.getBottom(), false));
             } else if (rootLane) {
-                g.setColour(juce::Colour(0xff0c0f16).interpolatedWith(cyan, 0.09f));
+                g.setColour(juce::Colour(0xff0d0d0f).interpolatedWith(cyan, 0.09f));
             } else {
-                g.setColour(kSharpLane[note % 12] ? juce::Colour(0xff080a0f) : juce::Colour(0xff0c0f16));
+                g.setColour(kSharpLane[note % 12] ? juce::Colour(0xff080a0f) : juce::Colour(0xff0d0d0f));
             }
             g.fillRoundedRectangle(b, 2.0f);
             g.setColour(active ? cyan.withAlpha(0.5f)
@@ -1237,7 +1237,7 @@ void NoteSeqView::paint(juce::Graphics& g) {
         // octave button (.ns-oct-btn)
         {
             const auto b = octBounds(s).toFloat();
-            g.setColour(juce::Colour(0xff0c0f16));
+            g.setColour(juce::Colour(0xff0d0d0f));
             g.fillRoundedRectangle(b, 4.0f);
             g.setColour(col::line);
             g.drawRoundedRectangle(b.reduced(0.5f), 4.0f, 1.0f);
@@ -1255,7 +1255,7 @@ void NoteSeqView::paint(juce::Graphics& g) {
                                                        bot, b.getX(), b.getBottom(), false));
                 g.fillRoundedRectangle(b, 3.0f);
             } else {
-                g.setColour(juce::Colour(0xff0a0d13));
+                g.setColour(juce::Colour(0xff0a0a0b));
                 g.fillRoundedRectangle(b, 3.0f);
             }
             g.setColour(on ? top.withAlpha(0.6f) : col::line);

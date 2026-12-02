@@ -93,6 +93,26 @@ void collectParameterState(const juce::ValueTree& tree,
     for (int i = 0; i < tree.getNumChildren(); ++i)
         collectParameterState(tree.getChild(i), values);
 }
+
+void sanitizeParameterState(juce::ValueTree& tree,
+                            const std::vector<ParamInfo>& info) {
+    const auto idStr = tree.getProperty("id").toString().toStdString();
+    if (!idStr.empty() && tree.hasProperty("value")) {
+        const int pid = drumIdFromString(idStr);
+        if (pid >= 0 && pid < (int)info.size()) {
+            const auto& d = info[(size_t)pid];
+            const float raw = (float)tree.getProperty("value");
+            const float clean = std::isfinite(raw)
+                ? juce::jlimit(d.min, d.max, raw) : d.def;
+            if (!std::isfinite(raw) || raw < d.min || raw > d.max)
+                tree.setProperty("value", clean, nullptr);
+        }
+    }
+    for (int i = 0; i < tree.getNumChildren(); ++i) {
+        auto child = tree.getChild(i);
+        sanitizeParameterState(child, info);
+    }
+}
 }
 
 // ---- construction --------------------------------------------------------
@@ -128,6 +148,19 @@ DrumAudioProcessor::DrumAudioProcessor()
     chain_.assign(starter.chain.begin(), starter.chain.begin() + starterBars);
     setCurrentProgram(0);
     shareSeqState();
+}
+
+DrumAudioProcessor::~DrumAudioProcessor() {
+    stopTimer();
+}
+
+void DrumAudioProcessor::ensureRetireTimer() {
+    if (!isTimerRunning() && juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        startTimer(500);
+}
+
+void DrumAudioProcessor::timerCallback() {
+    engine.drainRetiredTables();
 }
 
 // Build the APVTS layout from the canonical descriptor table, using the exact
@@ -207,15 +240,40 @@ void DrumAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     agentOutputMeter_.prepare(sampleRate, getMainBusNumOutputChannels());
     engine.prepare(sampleRate);
     engine.enablePadFx(true);
+    // Snap current APVTS parameter values into the engine so block 0 does not
+    // ramp from defaultDrumParams() to the active kit.
+    DrumParamArray initP = defaultDrumParams();
+    for (int i = 0; i < DR_NUM_PARAMS; ++i)
+        if (rawParams_[(size_t)i])
+            initP[(size_t)i] = rawParams_[(size_t)i]->load(std::memory_order_relaxed);
+    engine.setParams(initP);
     rebuildEngineTables();
-    setLatencySamples(engine.latencySamples());
+    const int latency = engine.latencySamples();
+    setLatencySamples(latency);
     // Backing storage for disabled AUX buses so the engine's 5x2 output API
     // always gets valid pointers; sized generously here so processBlock never
     // allocates — oversized host blocks are rendered in chunks instead.
-    scratch_.setSize(2 * DR_NBUSES, std::max(samplesPerBlock, 8192));
-    currentSr_.store(sampleRate);
+    const int cap = std::max(samplesPerBlock, 8192);
+    scratch_.setSize(2 * DR_NBUSES, cap);
+    bypassDry_.setSize(2, cap);
+    bypassDelayL_.prepare(std::max(1, latency + 4));
+    bypassDelayR_.prepare(std::max(1, latency + 4));
+    bypassStep_ = 1.0f / (float)std::max(1, (int)std::lround(0.008 * std::max(1.0, sampleRate)));
+    bypassMix_ = 0.0f;
+    hasRenderedActive_ = false;
+    currentSr_.store(sampleRate, std::memory_order_relaxed);
     // Re-sync sequencer content into the (possibly reset) engine.
     shareSeqState();
+    ensureRetireTimer();
+}
+
+void DrumAudioProcessor::reset() {
+    engine.reset();
+    bypassDelayL_.reset();
+    bypassDelayR_.reset();
+    bypassMix_ = 0.0f;
+    hasRenderedActive_ = false;
+    agentOutputMeter_.reset();
 }
 
 bool DrumAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
@@ -257,6 +315,7 @@ void DrumAudioProcessor::rebuildEngineTables() {
     for (const auto& t : tables_) all.push_back(t);
     for (const auto& u : userTables_) all.push_back(u.table);
     engine.setTables(std::move(all)); // thread-safe swap; shares data, copies nothing
+    ensureRetireTimer();
 }
 
 int DrumAudioProcessor::addUserTableForPad(int pad, fable::UserTable t) {
@@ -506,13 +565,102 @@ const juce::String DrumAudioProcessor::getProgramName(int index) {
 
 // ---- audio ------------------------------------------------------------------
 
+void DrumAudioProcessor::renderEngineSegments(juce::AudioBuffer<float>& buffer, juce::MidiBuffer* midi) {
+    const int n = buffer.getNumSamples();
+    float* base[DR_NBUSES][2];
+    bool busReal[DR_NBUSES];
+    for (int b = 0; b < DR_NBUSES; ++b) {
+        auto bb = getBusBuffer(buffer, false, b);
+        busReal[b] = bb.getNumChannels() >= 2;
+        if (busReal[b]) {
+            base[b][0] = bb.getWritePointer(0);
+            base[b][1] = bb.getWritePointer(1);
+        } else {
+            base[b][0] = scratch_.getWritePointer(2 * b);
+            base[b][1] = scratch_.getWritePointer(2 * b + 1);
+        }
+    }
+    auto mainBus = getBusBuffer(buffer, false, 0);
+    float* monoMain = mainBus.getNumChannels() == 1 ? mainBus.getWritePointer(0) : nullptr;
+    const int cap = scratch_.getNumSamples();
+    int pos = 0;
+    auto renderTo = [&](int end) {
+        while (pos < end) {
+            const int len = std::min(end - pos, cap);
+            float* outs[DR_NBUSES][2];
+            for (int b = 0; b < DR_NBUSES; ++b) {
+                const int off = busReal[b] ? pos : 0; // scratch reused per chunk
+                outs[b][0] = base[b][0] + off;
+                outs[b][1] = base[b][1] + off;
+            }
+            engine.render(outs, len);                // zero-fills all 10, then pads accumulate
+            if (monoMain)
+                for (int i = 0; i < len; ++i)
+                    monoMain[pos + i] = 0.5f * (outs[0][0][i] + outs[0][1][i]);
+            pos += len;
+        }
+    };
+    if (midi) {
+        // MIDI: notes 36-51 trigger pads 0-15 through the same path as the
+        // sequencer (choke groups, v2l/v2m, hit flags). CC 123 (All Notes Off)
+        // fades sounding pads smoothly; CC 120 (All Sound Off) kills immediately.
+        for (const auto meta : *midi) {
+            renderTo(juce::jlimit(0, n, meta.samplePosition));
+            const auto m = meta.getMessage();
+            if (m.isNoteOn()) {
+                const int note = m.getNoteNumber();
+                if (note >= DR_MIDI_BASE && note < DR_MIDI_BASE + DR_NPADS)
+                    engine.trigger(note - DR_MIDI_BASE, m.getFloatVelocity());
+                midiGlow_.store(20, std::memory_order_relaxed);
+            } else if (m.isAllNotesOff()) {
+                engine.releaseAll();
+            } else if (m.isAllSoundOff()) {
+                engine.panic();
+            }
+        }
+    }
+    renderTo(n);
+}
+
 void DrumAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples();
+    if (n <= 0) return;
+    auto mainBus = getBusBuffer(buffer, false, 0);
+    const int cap = scratch_.getNumSamples();
+    if (mainBus.getNumChannels() == 0 || cap <= 0) {
+        buffer.clear();
+        return;
+    }
+    for (int b = 0; b < DR_NBUSES; ++b) {
+        auto bb = getBusBuffer(buffer, false, b);
+        for (int ch = 2; ch < bb.getNumChannels(); ++ch)
+            bb.clear(ch, 0, n);
+    }
+
+    // Keep the bypass dry delay primed with incoming MAIN audio; if returning
+    // from bypass (bypassMix_ > 0), capture the delayed dry signal for the
+    // click-free crossfade below.
+    const int lat = getLatencySamples();
+    const bool fadingFromBypass = bypassMix_ > 0.0f && bypassDry_.getNumSamples() > 0;
+    const int fadeCount = fadingFromBypass ? std::min(n, bypassDry_.getNumSamples()) : 0;
+    {
+        const float* inL = mainBus.getReadPointer(0);
+        const float* inR = mainBus.getNumChannels() > 1 ? mainBus.getReadPointer(1) : inL;
+        float* dryL = fadingFromBypass ? bypassDry_.getWritePointer(0) : nullptr;
+        float* dryR = fadingFromBypass ? bypassDry_.getWritePointer(1) : nullptr;
+        for (int i = 0; i < n; ++i) {
+            bypassDelayL_.write(inL[i]);
+            bypassDelayR_.write(inR[i]);
+            if (i < fadeCount) {
+                dryL[i] = lat > 0 ? bypassDelayL_.read((double)(lat + 1)) : inL[i];
+                dryR[i] = lat > 0 ? bypassDelayR_.read((double)(lat + 1)) : inR[i];
+            }
+        }
+    }
+    hasRenderedActive_ = true;
 
     // Pull current parameter values into the engine's flat array.
-    // Finding D9: 1075 relaxed loads instead of 1075 seq_cst loads. Nothing
-    // else is published through these atomics, so the ordering buys nothing.
     auto& p = engine.params();
     for (int i = 0; i < DR_NUM_PARAMS; ++i)
         if (rawParams_[(size_t)i]) {
@@ -569,61 +717,36 @@ void DrumAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         engine.setSequenceAutomation(&snapshot.automation);
     }
 
-    // 5-bus render, sample-accurate MIDI: render engine+FX up to each event's
-    // offset, apply the event, continue (FX state is continuous across
-    // segments). Disabled buses get scratch backing so the engine always sees
-    // 10 valid pointers; MAIN is stereo by layout contract. Segments are
-    // capped at the scratch capacity so oversized host blocks never allocate.
-    float* base[DR_NBUSES][2];
-    bool busReal[DR_NBUSES];
-    for (int b = 0; b < DR_NBUSES; ++b) {
-        auto bb = getBusBuffer(buffer, false, b);
-        busReal[b] = bb.getNumChannels() >= 2;
-        if (busReal[b]) {
-            base[b][0] = bb.getWritePointer(0);
-            base[b][1] = bb.getWritePointer(1);
-        } else {
-            base[b][0] = scratch_.getWritePointer(2 * b);
-            base[b][1] = scratch_.getWritePointer(2 * b + 1);
-        }
-    }
-    // If the host gave MAIN a single channel despite the layout contract, the
-    // scratch-rendered stereo MAIN gets downmixed into it per segment.
-    auto mainBus = getBusBuffer(buffer, false, 0);
-    float* monoMain = mainBus.getNumChannels() == 1 ? mainBus.getWritePointer(0) : nullptr;
-    const int cap = scratch_.getNumSamples();
-    int pos = 0;
-    auto renderTo = [&](int end) {
-        while (pos < end) {
-            const int len = std::min(end - pos, cap);
-            float* outs[DR_NBUSES][2];
-            for (int b = 0; b < DR_NBUSES; ++b) {
-                const int off = busReal[b] ? pos : 0; // scratch reused per chunk
-                outs[b][0] = base[b][0] + off;
-                outs[b][1] = base[b][1] + off;
+    renderEngineSegments(buffer, &midi);
+
+    // Click-free ramp back from bypass (bypassMix_ 1 -> 0 over ~8 ms).
+    if (bypassMix_ > 0.0f) {
+        const float* dryL = bypassDry_.getReadPointer(0);
+        const float* dryR = bypassDry_.getReadPointer(1);
+        float* outL = mainBus.getWritePointer(0);
+        float* outR = mainBus.getNumChannels() > 1 ? mainBus.getWritePointer(1) : nullptr;
+        float m = bypassMix_;
+        for (int i = 0; i < n; ++i) {
+            m = std::max(0.0f, m - bypassStep_);
+            const float wet = 1.0f - m;
+            const float dL = i < fadeCount ? dryL[i] : 0.0f;
+            const float dR = i < fadeCount ? dryR[i] : 0.0f;
+            if (outR) {
+                outL[i] = outL[i] * wet + dL * m;
+                outR[i] = outR[i] * wet + dR * m;
+            } else {
+                outL[i] = outL[i] * wet + 0.5f * (dL + dR) * m;
             }
-            engine.render(outs, len);                // zero-fills all 10, then pads accumulate
-            if (monoMain)
-                for (int i = 0; i < len; ++i)
-                    monoMain[pos + i] = 0.5f * (outs[0][0][i] + outs[0][1][i]);
-            pos += len;
+            for (int b = 1; b < DR_NBUSES; ++b) {
+                auto bb = getBusBuffer(buffer, false, b);
+                if (bb.getNumChannels() >= 2) {
+                    bb.getWritePointer(0)[i] *= wet;
+                    bb.getWritePointer(1)[i] *= wet;
+                }
+            }
         }
-    };
-    // MIDI: notes 36-51 trigger pads 0-15 through the same path as the
-    // sequencer (choke groups, v2l/v2m, hit flags).
-    for (const auto meta : midi) {
-        renderTo(juce::jlimit(0, n, meta.samplePosition));
-        const auto m = meta.getMessage();
-        if (m.isNoteOn()) {
-            const int note = m.getNoteNumber();
-            if (note >= DR_MIDI_BASE && note < DR_MIDI_BASE + DR_NPADS)
-                engine.trigger(note - DR_MIDI_BASE, m.getFloatVelocity());
-            midiGlow_.store(20);
-        } else if (m.isAllNotesOff() || m.isAllSoundOff()) {
-            engine.panic();
-        }
+        bypassMix_ = m;
     }
-    renderTo(n);
 
     // Publish transport/viz feedback for the editor.
     for (int i = 0; i < 16; ++i) lanePositions_[(size_t)i].store(engine.lanePosition(i) + 1, std::memory_order_relaxed);
@@ -634,34 +757,117 @@ void DrumAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
     hitFlags_.fetch_or(engine.consumeHits(), std::memory_order_relaxed);
     vizA_.store(engine.vizA, std::memory_order_relaxed);
     vizB_.store(engine.vizB, std::memory_order_relaxed);
-    for (int p=0;p<fable::DR_NPADS;++p) {
-        liveDrumFilter_[(size_t)p][0].store(engine.vizCut[(size_t)p],std::memory_order_relaxed);
-        liveDrumFilter_[(size_t)p][1].store(engine.vizRes[(size_t)p],std::memory_order_relaxed);
+    for (int pad = 0; pad < fable::DR_NPADS; ++pad) {
+        liveDrumFilter_[(size_t)pad][0].store(engine.vizCut[(size_t)pad], std::memory_order_relaxed);
+        liveDrumFilter_[(size_t)pad][1].store(engine.vizRes[(size_t)pad], std::memory_order_relaxed);
     }
     vizEnv_.store(engine.vizEnv, std::memory_order_relaxed);
-    if (int g = midiGlow_.load(); g > 0) midiGlow_.store(g - 1);
+    if (int g = midiGlow_.load(std::memory_order_relaxed); g > 0)
+        midiGlow_.store(g - 1, std::memory_order_relaxed);
 
-    // Post-FX scope ring buffer (MAIN mono mix).
+    // Post-FX scope ring buffer (MAIN mono mix, atomic publish).
     {
         const float* l0 = mainBus.getReadPointer(0);
         const float* r0 = mainBus.getNumChannels() > 1 ? mainBus.getReadPointer(1) : l0;
         int w = scopeW_.load(std::memory_order_relaxed);
         for (int i = 0; i < n; ++i)
-            scopeBuf_[(size_t)((w + i) & (kScopeSize - 1))] = 0.5f * (l0[i] + r0[i]);
-        scopeW_.store(w + n, std::memory_order_relaxed);
+            scopeBuf_[(size_t)((w + i) & (kScopeSize - 1))].store(0.5f * (l0[i] + r0[i]), std::memory_order_relaxed);
+        scopeW_.store(w + n, std::memory_order_release);
         outputTap_->write(l0, r0, n);
     }
     // Fixed-window measurement of the actual final MAIN bus only (AUX excluded). No allocation or locking.
     const float* meterChannels[2] { mainBus.getNumChannels() > 0 ? mainBus.getReadPointer(0) : nullptr,
         mainBus.getNumChannels() > 1 ? mainBus.getReadPointer(1) : nullptr };
     agentOutputMeter_.process(meterChannels, mainBus.getNumChannels(), mainBus.getNumSamples());
+}
 
+void DrumAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
+    juce::ScopedNoDenormals noDenormals;
+    const int n = buffer.getNumSamples();
+    if (n <= 0) return;
+    auto mainBus = getBusBuffer(buffer, false, 0);
+    const int cap = scratch_.getNumSamples();
+    if (mainBus.getNumChannels() == 0 || cap <= 0) {
+        buffer.clear();
+        return;
+    }
+    for (int b = 0; b < DR_NBUSES; ++b) {
+        auto bb = getBusBuffer(buffer, false, b);
+        for (int ch = 2; ch < bb.getNumChannels(); ++ch)
+            bb.clear(ch, 0, n);
+    }
+
+    const int lat = getLatencySamples();
+    // If bypassed from initial state (never rendered active), snap straight to
+    // unity dry delay so bypass latency tests see exact latency on sample 0.
+    if (!hasRenderedActive_) bypassMix_ = 1.0f;
+
+    float* outL = mainBus.getWritePointer(0);
+    float* outR = mainBus.getNumChannels() > 1 ? mainBus.getWritePointer(1) : nullptr;
+
+    if (bypassMix_ >= 1.0f || bypassDry_.getNumSamples() <= 0) {
+        // Pure latency-preserving dry bypass on MAIN; clear AUX buses.
+        for (int i = 0; i < n; ++i) {
+            const float inL = outL[i];
+            const float inR = outR ? outR[i] : inL;
+            bypassDelayL_.write(inL);
+            bypassDelayR_.write(inR);
+            const float dL = lat > 0 ? bypassDelayL_.read((double)(lat + 1)) : inL;
+            const float dR = lat > 0 ? bypassDelayR_.read((double)(lat + 1)) : inR;
+            if (outR) { outL[i] = dL; outR[i] = dR; }
+            else      { outL[i] = 0.5f * (dL + dR); }
+        }
+        for (int b = 1; b < DR_NBUSES; ++b) {
+            auto bb = getBusBuffer(buffer, false, b);
+            bb.clear();
+        }
+        return;
+    }
+
+    // Transitioning active -> bypassed: capture delayed dry, render active tail
+    // without new MIDI triggers, and crossfade smoothly over ~8 ms.
+    const int fadeCount = std::min(n, bypassDry_.getNumSamples());
+    float* dryL = bypassDry_.getWritePointer(0);
+    float* dryR = bypassDry_.getWritePointer(1);
+    for (int i = 0; i < n; ++i) {
+        const float inL = outL[i];
+        const float inR = outR ? outR[i] : inL;
+        bypassDelayL_.write(inL);
+        bypassDelayR_.write(inR);
+        if (i < fadeCount) {
+            dryL[i] = lat > 0 ? bypassDelayL_.read((double)(lat + 1)) : inL;
+            dryR[i] = lat > 0 ? bypassDelayR_.read((double)(lat + 1)) : inR;
+        }
+    }
+    renderEngineSegments(buffer, nullptr);
+    float m = bypassMix_;
+    for (int i = 0; i < n; ++i) {
+        m = std::min(1.0f, m + bypassStep_);
+        const float wet = 1.0f - m;
+        const float dL = i < fadeCount ? dryL[i] : 0.0f;
+        const float dR = i < fadeCount ? dryR[i] : 0.0f;
+        if (outR) {
+            outL[i] = outL[i] * wet + dL * m;
+            outR[i] = outR[i] * wet + dR * m;
+        } else {
+            outL[i] = outL[i] * wet + 0.5f * (dL + dR) * m;
+        }
+        for (int b = 1; b < DR_NBUSES; ++b) {
+            auto bb = getBusBuffer(buffer, false, b);
+            if (bb.getNumChannels() >= 2) {
+                bb.getWritePointer(0)[i] *= wet;
+                bb.getWritePointer(1)[i] *= wet;
+            }
+        }
+    }
+    bypassMix_ = m;
 }
 
 void DrumAudioProcessor::readScope(float* dst, int n) const {
-    int w = scopeW_.load(std::memory_order_relaxed);
+    if (!dst || n <= 0) return;
+    int w = scopeW_.load(std::memory_order_acquire);
     for (int i = 0; i < n; ++i)
-        dst[i] = scopeBuf_[(size_t)((w - n + i) & (kScopeSize - 1))];
+        dst[i] = scopeBuf_[(size_t)((w - n + i) & (kScopeSize - 1))].load(std::memory_order_relaxed);
 }
 
 // ---- state ------------------------------------------------------------------
@@ -672,6 +878,7 @@ void DrumAudioProcessor::getStateInformation(juce::MemoryBlock& destData) {
     // WT-1 scheme extended: parameter tree + user-table pool + a DRUM child
     // carrying the non-param session (patterns/chain/names/selection).
     juce::ValueTree root("DR1STATE");
+    root.setProperty("schemaVersion", 1, nullptr);
     root.appendChild(state, nullptr);
 
     juce::ValueTree pool("USERTABLES");
@@ -802,21 +1009,24 @@ void DrumAudioProcessor::setStateInformation(const void* data, int sizeInBytes) 
 
     // 3. Parameters last (their table indices now resolve).
     if (params.isValid()) {
+        const auto& info = drumParamInfo();
+        sanitizeParameterState(params, info);
         std::unordered_map<std::string, float> saved;
         collectParameterState(params, saved);
         apvts.replaceState(params);
         // Pre-per-pad DR-1 states stored one top-level fx.* chain. Preserve
         // their sound by broadcasting each legacy value to pads that do not
         // already carry an explicit pad<i>.fx.* value (mixed/new states win).
-        const auto& info = drumParamInfo();
         for (const auto& [legacyId, value] : saved) {
             const int field = legacyDrumFxField(legacyId);
             if (field < 0) continue;
             for (int pad = 0; pad < DR_NPADS; ++pad) {
                 const auto& d = info[(size_t)dpid(pad, field)];
                 if (saved.find(d.pid) != saved.end()) continue;
+                const float clean = std::isfinite(value)
+                    ? juce::jlimit(d.min, d.max, value) : d.def;
                 if (auto* parameter = apvts.getParameter(d.pid))
-                    parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
+                    parameter->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, parameter->convertTo0to1(clean)));
             }
         }
     }

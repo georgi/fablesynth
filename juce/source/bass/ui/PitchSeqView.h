@@ -113,8 +113,8 @@ private:
     juce::ScrollBar hScroll_{false};
     int scrollX_ = 0, lastTimelineSteps_ = -1;
     SequencePolyStrip poly_;
-    ScalePanel scale_ { juce::Colour(0xff4dff9e) };   // scale mode (ScaleStrip.tsx) under the POLY strip
-    ProgressionBrowserView progressions_ { juce::Colour(0xff4dff9e) };
+    ScalePanel scale_ { juce::Colour(0xff8edcae) };   // scale mode (ScaleStrip.tsx) under the POLY strip
+    ProgressionBrowserView progressions_ { juce::Colour(0xff8edcae) };
     void setScaleBars(int bars);
     int scaleBars() const;                  // chord-track bars: the clip's, or the chain length
     int scaleY() const;

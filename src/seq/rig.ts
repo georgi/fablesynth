@@ -10,6 +10,7 @@ import masterWorkletUrl from './master-worklet.js?url';
 import sharedFxWorkletUrl from '../engine/ott-worklet.js?url';
 import { KEY_CHANNELS, KICK_CHANNEL } from '../engine/sidechain';
 import { DrumEngine, KICK_KEY_OUTPUT } from '../drum/engine/drum-synth';
+import { encodeStereoWav24 } from './wavEncode';
 
 export interface SeqRig {
   sampleRate: number;
@@ -22,6 +23,9 @@ export interface SeqRig {
   setMasterFx?(params: MasterFxParams): void;
   sendTempo(bpm: number, swing: number, anchor: number): void;
   panic(): void;
+  /** Live stereo WAV recording of the master bus output. */
+  startRecording?(): boolean;
+  stopRecording?(): Promise<Blob | null>;
   /** Per-track post-fader analysers (scope traces + VU), null in fakes. */
   trackAnalysers: AnalyserNode[] | null;
   /** Pre-FX master sum and final output analysers for the mix assistant. */
@@ -41,6 +45,10 @@ export class WebAudioRig implements SeqRig {
   keyBus: ChannelMergerNode | null = null;
   kickKeyTrack = -1;
   sampleRate = 48000;
+  private recL: Float32Array[] = [];
+  private recR: Float32Array[] = [];
+  private recording = false;
+  private stopResolve: ((blob: Blob | null) => void) | null = null;
 
   async init(session: SessionDoc): Promise<void> {
     const Ctor = window.AudioContext
@@ -58,6 +66,26 @@ export class WebAudioRig implements SeqRig {
       channelCount: KEY_CHANNELS, channelCountMode: 'explicit', channelInterpretation: 'discrete',
     });
     this.masterBus.connect(ctx.destination);
+    this.masterBus.port.onmessage = (event) => {
+      const data = event.data;
+      if (data?.t === 'recChunk' && data.l && data.r) {
+        this.recL.push(data.l);
+        this.recR.push(data.r);
+      } else if (data?.t === 'recStop' && this.stopResolve) {
+        const resolve = this.stopResolve;
+        this.stopResolve = null;
+        const l = this.recL;
+        const r = this.recR;
+        this.recL = [];
+        this.recR = [];
+        if (l.length === 0) {
+          resolve(null);
+        } else {
+          const bytes = encodeStereoWav24(l, r, this.sampleRate);
+          resolve(new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' }));
+        }
+      }
+    };
     const tap = () => Object.assign(ctx.createAnalyser(), { fftSize: 8192, smoothingTimeConstant: 0 });
     this.masterTaps = { input: tap(), output: tap() };
     this.masterBus.connect(this.masterTaps.output);
@@ -158,5 +186,23 @@ export class WebAudioRig implements SeqRig {
 
   panic(): void {
     for (const d of this.devices) d.panic();
+  }
+
+  startRecording(): boolean {
+    if (!this.masterBus || this.recording) return false;
+    this.recL = [];
+    this.recR = [];
+    this.recording = true;
+    this.masterBus.port.postMessage({ t: 'record', on: true });
+    return true;
+  }
+
+  stopRecording(): Promise<Blob | null> {
+    if (!this.masterBus || !this.recording) return Promise.resolve(null);
+    this.recording = false;
+    return new Promise((resolve) => {
+      this.stopResolve = resolve;
+      this.masterBus.port.postMessage({ t: 'record', on: false });
+    });
   }
 }

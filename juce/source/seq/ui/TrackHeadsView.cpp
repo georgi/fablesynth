@@ -287,40 +287,40 @@ void TrackHeadsView::paintTrack(juce::Graphics& g, int t) {
     const auto& tracks = proc.conductor().session().tracks;
     if (t >= (int)tracks.size()) return;
     const auto& tr = tracks[(size_t)t];
-    const juce::Colour tc { tr.color };
+    const juce::Colour tc = minimalTrackColour(tr.color);
+
+    const bool active = focusTrack_ == t;
+    const bool audible = proc.conductor().ownerOf(t) != -2;
 
     auto rf = trackHead[t].toFloat();
-    g.setGradientFill(juce::ColourGradient(col::panelHi, rf.getX(), rf.getY(),
-                                           col::panelLo, rf.getX(), rf.getBottom(), false));
+    g.setColour(active ? col::panelHi : col::bg);
     g.fillRoundedRectangle(rf, 10.0f);
-    // The open device carries a track-tinted ring so the row reads as an
-    // instrument switcher in focus mode (web: .sq-track-head.active).
-    const bool active = focusTrack_ == t;
     g.setColour(active ? tc : col::line);
-    g.drawRoundedRectangle(rf.reduced(0.5f), 10.0f, active ? 1.6f : 1.0f);
-    if (active) {
-        g.setColour(tc.withAlpha(0.22f));
-        g.drawRoundedRectangle(rf.reduced(1.8f), 9.0f, 1.4f);
+    g.drawRoundedRectangle(rf.reduced(0.5f), 10.0f, 1.0f);
+    // Minimal 1px inset top accent line on audible track headers.
+    if (audible && !active) {
+        g.setColour(tc);
+        g.fillRect(rf.getX() + 8.0f, rf.getY() + 0.5f, rf.getWidth() - 16.0f, 1.0f);
     }
 
-    // LED
-    const bool audible = proc.conductor().ownerOf(t) != -2;
-    g.setColour(audible ? tc : juce::Colour(0xff232936));
-    g.fillEllipse(led[t].toFloat());
-    if (audible) { g.setColour(tc.withAlpha(0.5f)); g.fillEllipse(led[t].toFloat().expanded(2.5f)); }
+    // Minimal 6px status dot: filled track color when audible, hairline ring when idle.
+    auto dot = led[t].toFloat().withSizeKeepingCentre(6.0f, 6.0f);
+    if (audible) {
+        g.setColour(tc);
+        g.fillEllipse(dot);
+    } else {
+        g.setColour(col::controlLine);
+        g.drawEllipse(dot, 1.0f);
+    }
 
-    // name row: name + (hover) edit glyph + machine chip
+    // name row: name + (hover) edit glyph + machine tag
     auto nr = nameRow[t];
-    // A hovered head lights a faint track-tinted background and an edit (✎)
-    // glyph so it's clear the whole head opens the device editor.
     const bool hovered = hoverTrack_ == t;
     if (hovered) {
-        g.setColour(tc.withAlpha(0.10f));
+        g.setColour(col::hover);
         g.fillRoundedRectangle(idCol[t].toFloat().expanded(3.0f, 2.0f), 6.0f);
     }
-    // Name and chip are text-sized and flow left-to-right (web flex row):
-    // name, machine chip 6px after it, then the hover edit glyph.
-    const auto nameFont = dispFont(10.0f);
+    const auto nameFont = dispFont(11.0f);
     auto spacedW = [](const juce::Font& f, const juce::String& s, float tracking) {
         float total = 0;
         for (int i = 0; i < s.length(); ++i)
@@ -329,48 +329,45 @@ void TrackHeadsView::paintTrack(juce::Graphics& g, int t) {
     };
     const juce::String name(tr.name);
     const int nameW = juce::jmin(nr.getWidth() - 40,
-                                 (int)std::ceil(spacedW(nameFont, name, 1.6f)) + 2);
+                                 (int)std::ceil(spacedW(nameFont, name, 2.0f)) + 2);
     g.setColour(col::text);
     g.setFont(nameFont);
-    drawSpaced(g, name, nr.removeFromLeft(nameW), 1.6f);
+    drawSpaced(g, name, nr.removeFromLeft(nameW), 2.0f);
     nr.removeFromLeft(6);
 
     const juce::String chipTxt(machineChip(tr.machine));
-    const auto chipFont = monoFont(7.0f);
-    const int chipW = (int)std::ceil(juce::GlyphArrangement::getStringWidth(chipFont, chipTxt)) + 10;
+    const auto chipFont = monoFont(8.0f);
+    const int chipW = (int)std::ceil(juce::GlyphArrangement::getStringWidth(chipFont, chipTxt)) + 8;
     if (nr.getWidth() >= chipW) {
         auto chip = nr.removeFromLeft(chipW).withSizeKeepingCentre(chipW, 12);
-        g.setColour(tc.withAlpha(0.33f));
-        g.drawRoundedRectangle(chip.toFloat().reduced(0.5f), 3.0f, 1.0f);
-        g.setColour(tc);
+        g.setColour(col::textDim);
         g.setFont(chipFont);
-        g.drawText(chipTxt, chip, juce::Justification::centred);
-        nr.removeFromLeft(6);
+        g.drawText(chipTxt, chip, juce::Justification::centredLeft);
+        nr.removeFromLeft(4);
     }
     if (hovered && nr.getWidth() >= 12) {
-        g.setColour(tc);
+        g.setColour(col::textHint);
         g.fillPath(iconPencil(nr.removeFromLeft(12).toFloat().withSizeKeepingCentre(9.0f, 9.0f)));
     }
 
-    // patch label — a plain subtitle under the name now that the per-head
-    // stepper is gone (web: .sq-track-patch).
-    g.setColour(col::textDim);
+    // patch label
+    g.setColour(col::textHint);
     g.setFont(monoFont(7.5f));
     g.drawText(patchName(tr.machine, tr.patch), patchRow[t], juce::Justification::centredLeft);
 
-    // M / S
-    auto drawToggle = [&](juce::Rectangle<int> r, const char* txt, bool on, juce::Colour onColour) {
+    // Minimal M / S toggles: inverted ink when on, hairline outline when off.
+    auto drawToggle = [&](juce::Rectangle<int> r, const char* txt, bool on) {
         auto rf2 = r.toFloat();
-        g.setColour(on ? onColour : juce::Colour(0xff11141c));
-        g.fillRoundedRectangle(rf2, 5.0f);
-        g.setColour(on ? onColour : col::line);
-        g.drawRoundedRectangle(rf2.reduced(0.5f), 5.0f, 1.0f);
+        g.setColour(on ? col::text : col::bg);
+        g.fillRoundedRectangle(rf2, 6.0f);
+        g.setColour(on ? col::text : col::controlLine);
+        g.drawRoundedRectangle(rf2.reduced(0.5f), 6.0f, 1.0f);
         g.setColour(on ? col::bg : col::textDim);
-        g.setFont(monoFont(9.0f, true));
+        g.setFont(monoFont(9.0f));
         g.drawText(txt, r, juce::Justification::centred);
     };
-    drawToggle(muteBtn[t], "M", proc.conductor().trackMuted(t), col::acB);
-    drawToggle(soloBtn[t], "S", proc.conductor().soloed(t), col::acA);
+    drawToggle(muteBtn[t], "M", proc.conductor().trackMuted(t));
+    drawToggle(soloBtn[t], "S", proc.conductor().soloed(t));
 
     paintKnob(g, volKnob[t], volValue(t));
 }
@@ -385,19 +382,18 @@ void TrackHeadsView::paintKnob(juce::Graphics& g, juce::Rectangle<int> r, float 
 
     g.setColour(col::knobBody);
     g.fillEllipse(circle);
-    g.setColour(juce::Colours::white.withAlpha(0.1f));
-    g.drawEllipse(circle, 1.2f);
+    g.setColour(col::controlLine);
+    g.drawEllipse(circle, 1.0f);
 
     const float rr = d * 0.5f - 2.0f;
     const juce::Point<float> c = circle.getCentre();
     juce::Path track, arc;
     track.addCentredArc(c.x, c.y, rr, rr, 0.0f, toRad(a0), toRad(a1), true);
     arc.addCentredArc(c.x, c.y, rr, rr, 0.0f, toRad(a0), toRad(deg), true);
-    // Neutral accent + the SVG's scaled stroke width — see SeqHeader::paintKnob.
-    g.setColour(juce::Colours::white.withAlpha(0.09f));
-    g.strokePath(track, juce::PathStrokeType(1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    g.setColour(col::acN);
-    g.strokePath(arc, juce::PathStrokeType(1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour(juce::Colours::white.withAlpha(0.10f));
+    g.strokePath(track, juce::PathStrokeType(1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour(col::text);
+    g.strokePath(arc, juce::PathStrokeType(1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
     juce::Point<float> tip = c.getPointOnCircumference(rr, toRad(deg));
     g.setColour(col::ptr);

@@ -6,7 +6,7 @@
 .eq-bands button, .eq-band-tools button, .eq-band-tools select {
   border: 1px solid var(--line);
   border-radius: 4px;
-  background: var(--control-fill, #11141c);
+  background: var(--control-fill, #111113);
   color: var(--ac-n);
   font: 500 8px var(--font-mono);
   cursor: pointer;
@@ -15,12 +15,12 @@
 .eq-bands button[aria-pressed='true'] {
   color: var(--text);
   border-color: color-mix(in srgb, var(--ac-n) 55%, transparent);
-  background: color-mix(in srgb, var(--ac-n) 18%, #11141c);
+  background: color-mix(in srgb, var(--ac-n) 18%, #111113);
 }
 .eq-bands .band-off { text-decoration: line-through; }
 .eq-curve {
   display: block; width: 100%; height: auto;
-  background: #07090e; border: 1px solid var(--line); border-radius: 9px;
+  background: #070708; border: 1px solid var(--line); border-radius: 9px;
   touch-action: none; user-select: none;
 }
 .eq-grid line { stroke: var(--ac-n); stroke-opacity: 0.08; stroke-width: 0.7; }
@@ -31,11 +31,11 @@
 .eq-sum { fill: none; stroke: var(--text); stroke-width: 1.6; filter: drop-shadow(0 0 3px var(--ac-n)); }
 .eq-node { cursor: move; outline: none; }
 .eq-node-hit { fill: transparent; }
-.eq-node-dot { fill: #11141c; stroke: var(--ac-n); stroke-width: 1.2; }
+.eq-node-dot { fill: #111113; stroke: var(--ac-n); stroke-width: 1.2; }
 .eq-node text { fill: var(--text); font: 600 8px var(--font-mono); pointer-events: none; }
 .eq-node.selected .eq-node-dot { fill: var(--ac-n); stroke: var(--text); }
-.eq-node.selected text { fill: #07090e; }
-.eq-node.disabled .eq-node-dot { stroke-dasharray: 2 2; fill: #11141c; }
+.eq-node.selected text { fill: #070708; }
+.eq-node.disabled .eq-node-dot { stroke-dasharray: 2 2; fill: #111113; }
 .eq-node.disabled text { fill: var(--ac-n); }
 .eq-node:focus-visible .eq-node-hit { stroke: var(--ac-n); stroke-width: 1; }
 .eq-node:hover .eq-node-dot { stroke: var(--text); stroke-width: 2; }
@@ -55,17 +55,17 @@
 .eq-control output { font: 9px var(--font-mono); color: var(--ac-n); white-space: nowrap; margin-top: 3px; }
 
 /* Auto-EQ */
-.eq-auto-toggle { margin-left: auto; min-height: 22px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; background: #0a0d14; color: var(--text-dim); font: 8px var(--font-mono); letter-spacing: .1em; cursor: pointer; }
-.eq-auto-toggle.on { border-color: var(--ac-n); color: var(--text); background: color-mix(in srgb, var(--ac-n) 18%, #0a0d14); }
+.eq-auto-toggle { margin-left: auto; min-height: 22px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; background: #0a0a0b; color: var(--text-dim); font: 8px var(--font-mono); letter-spacing: .1em; cursor: pointer; }
+.eq-auto-toggle.on { border-color: var(--ac-n); color: var(--text); background: color-mix(in srgb, var(--ac-n) 18%, #0a0a0b); }
 .eq-auto-toggle + .eq-bands { margin-left: 0; }
 .eq-auto-match { fill: none; stroke: var(--ac-n); stroke-width: 1.2; stroke-dasharray: 3 3; opacity: .8; }
 .eq-auto { display: grid; gap: 6px; margin: 8px 0 5px; }
 .eq-auto-row { display: flex; align-items: center; gap: 6px; }
-.eq-auto select, .eq-auto button { min-height: 24px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; background: #0a0d14; color: var(--text); font: 8px var(--font-mono); letter-spacing: .08em; }
+.eq-auto select, .eq-auto button { min-height: 24px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; background: #0a0a0b; color: var(--text); font: 8px var(--font-mono); letter-spacing: .08em; }
 .eq-auto select { flex: 1; min-width: 0; }
 .eq-auto button { flex: 1; cursor: pointer; }
 .eq-auto button:disabled { opacity: .35; cursor: default; }
-.eq-auto-learn { background: linear-gradient(90deg, color-mix(in srgb, var(--ac-n) 30%, #0a0d14) calc(var(--p, 0) * 100%), #0a0d14 0) !important; }
+.eq-auto-learn { background: linear-gradient(90deg, color-mix(in srgb, var(--ac-n) 30%, #0a0a0b) calc(var(--p, 0) * 100%), #0a0a0b 0) !important; }
 .eq-auto-learn.on { border-color: var(--ac-n) !important; }
 .eq-auto-amount { display: flex; align-items: center; gap: 4px; width: 42%; }
 .eq-auto-amount input { flex: 1; min-width: 0; accent-color: var(--ac-n); }

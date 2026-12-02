@@ -38,8 +38,8 @@ export const Focus: React.FC<{ rows: RectRow[]; keys: FocusKey[]; t: number; col
   return (
     <div
       style={{
-        position: 'absolute', left: x, top: y, width: w, height: h, borderRadius: 14, pointerEvents: 'none',
-        boxShadow: `0 0 0 4000px rgba(6,7,11,${strength * dim}), 0 0 0 1.5px ${color}${Math.round(dim * 140).toString(16).padStart(2, '0')}, 0 0 40px ${color}${Math.round(dim * 50).toString(16).padStart(2, '0')}`,
+        position: 'absolute', left: x, top: y, width: w, height: h, borderRadius: 10, pointerEvents: 'none',
+        boxShadow: `0 0 0 4000px rgba(10,10,11,${strength * dim}), 0 0 0 1px ${color}${Math.round(dim * 165).toString(16).padStart(2, '0')}`,
       }}
     />
   );

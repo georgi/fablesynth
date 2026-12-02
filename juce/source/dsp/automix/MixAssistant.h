@@ -1,5 +1,6 @@
 #pragma once
 #include "AutoEq.h"
+#include <cmath>
 #include <map>
 #include <optional>
 #include <string>
@@ -13,6 +14,51 @@ namespace fable::automix {
 /** Approximate BS.1770 K-weighting magnitude (power). */
 double kWeightPower(double f);
 
+/**
+ * True time-domain ITU-R BS.1770-4 stereo loudness meter:
+ *  - Stage 1 pre-filter high-shelf (acoustic head effect)
+ *  - Stage 2 RLB high-pass filter
+ *  - Sample-rate-derived bilinear transform biquad coefficients
+ *  - 400 ms gating blocks with 75% overlap (100 ms hop)
+ *  - Two-stage absolute (-70 LUFS) and relative (-10 LU) gating
+ */
+class Bs1770Meter {
+public:
+    explicit Bs1770Meter(double sampleRate = 48000.0);
+    void prepare(double sampleRate);
+    void reset();
+    /** Feed contiguous stereo samples (if R is null, L is duplicated to both channels). */
+    void process(const float* L, const float* R, int n);
+    size_t blockCount() const { return blockPowers_.size(); }
+    /** Integrated gated loudness in LUFS, or -infinity if no blocks pass gating. */
+    double integratedLufs() const;
+
+private:
+    struct Biquad {
+        double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+        double z1 = 0, z2 = 0;
+        void reset() { z1 = z2 = 0; }
+        double process(double x) {
+            const double y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            if (std::abs(z1) < 1.0e-30) z1 = 0.0;
+            if (std::abs(z2) < 1.0e-30) z2 = 0.0;
+            return y;
+        }
+    };
+
+    double sampleRate_ = 48000.0;
+    Biquad stage1L_, stage1R_, stage2L_, stage2R_;
+    int hopSamples_ = 4800; // 100 ms at 48 kHz
+    int hopCount_ = 0;
+    double hopSumSq_ = 0.0;
+    std::array<double, 4> subBlocks_{}; // 4 x 100 ms = 400 ms sliding window
+    int subWrite_ = 0;
+    int subFilled_ = 0;
+    std::vector<double> blockPowers_; // 400 ms stereo channel-summed mean-square power
+};
+
 enum class Machine { DR1, BL1, WT1 };
 struct TrackInfo { Machine machine = Machine::WT1; std::string name; };
 
@@ -25,7 +71,7 @@ struct TrackFrame { Samples time; Samples spectrum; };
 /** Accumulates analyser frames while the assistant listens. */
 class MixListener {
 public:
-    MixListener(double sampleRate, int fftSize, int tracks);
+    MixListener(double sampleRate, int fftSize, int tracks, int hopSize = 0);
     /**
      * `spectrum` is analyser dB data (fftSize / 2 bins) of the pre-FX sum,
      * `input` its time frame, `output` the post-FX time frame (optional).
@@ -34,8 +80,15 @@ public:
      */
     bool add(Samples spectrum, Samples input, Samples output = {}, const std::vector<TrackFrame>* tracks = nullptr);
 
+    /** Feed contiguous stereo pre-FX and post-FX streams into the BS.1770-4 loudness meters. */
+    void feedLoudnessIn(const float* L, const float* R, int n);
+    void feedLoudnessOut(const float* L, const float* R, int n);
+    bool hasBs1770() const { return useBs1770_; }
+    double seconds() const { return frames * (double)hopSize / sampleRate; }
+
     double sampleRate;
     int fftSize;
+    int hopSize;
     Bands bandPower{};
     std::vector<double> inBlocks, outBlocks;
     std::vector<std::vector<double>> trackBlocks;
@@ -44,6 +97,8 @@ public:
     std::vector<double> trackPower;
     int frames = 0;
     double peak = 0;
+    Bs1770Meter inMeter, outMeter;
+    bool useBs1770_ = false;
 };
 
 /** BS.1770 style gating over block powers (mono downmix, +3 dB for two channels). */

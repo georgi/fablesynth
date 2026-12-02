@@ -4,8 +4,10 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include "AudioRecorder.h"
 #include "dsp/Conductor.h"
 #include "dsp/ClipLibrary.h"
+#include "dsp/MasterBus.h"
 #include "dsp/SeqModel.h"
 #include "dsp/SnapshotHistory.h"
 #include "../dsp/Engine.h"
@@ -33,9 +35,6 @@ const std::vector<ParamInfo>& seqParamInfo();
 // Session-bus-only controls. Their UI-facing ids deliberately omit the
 // `master.` storage prefix so the shared FX modules can address `fx.*`.
 const std::vector<ParamInfo>& masterFxParamInfo();
-// masterFxParamInfo().size(): EQ 0-20, OTT 21-25, COMP 26-30, limiter 31-32,
-// COMP side-chain 33 (SC_SOURCES) and 34 (KEY HP), appended.
-constexpr int MASTER_FX_PARAMS = 35;
 } // namespace fable
 // FableSynth SQ-4 (session launcher) processor. Hosts all four FableSynth
 // engines — DR-1 (DrumEngine), BL-1 (BassEngine), and two WT-1 (Engine) — in a
@@ -75,8 +74,10 @@ public:
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override { stopTimer(); agentOutputMeter_.reset(); }
+    void reset() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -202,8 +203,8 @@ public:
     void auditionWtOn(int track, int note, float velocity);
     void auditionWtOff(int track, int note);
 
-    uint32_t consumeDrumHitFlags() { return drumHitFlags_.exchange(0); }
-    int drumLanePosition(int pad) const { return pad >= 0 && pad < 16 ? drumLanePositions_[(size_t)pad].load() - 1 : -1; }
+    uint32_t consumeDrumHitFlags() { return drumHitFlags_.exchange(0, std::memory_order_relaxed); }
+    int drumLanePosition(int pad) const { return pad >= 0 && pad < 16 ? drumLanePositions_[(size_t)pad].load(std::memory_order_relaxed) - 1 : -1; }
     float drumVizPosition(int oscillator) const;
     float liveDrumFilter(const juce::String& id) const {
         const int pid=fable::drumIdFromString(id.toStdString());
@@ -214,10 +215,10 @@ public:
         return field==fable::DP_FLT_CUT ? cut : field==fable::DP_FLT_RES
             ? liveDrumFilter_[(size_t)pad][1].load(std::memory_order_relaxed) : std::numeric_limits<float>::quiet_NaN();
     }
-    float drumVizEnvelope() const { return drumVizEnv_.load(); }
-    float bassVizPosition() const { return bassVizPos_.load(); }
-    float bassVizCutoff() const { return bassVizCut_.load(); }
-    int bassCurrentSemitone() const { return bassVizSemi_.load(); }
+    float drumVizEnvelope() const { return drumVizEnv_.load(std::memory_order_relaxed); }
+    float bassVizPosition() const { return bassVizPos_.load(std::memory_order_relaxed); }
+    float bassVizCutoff() const { return bassVizCut_.load(std::memory_order_relaxed); }
+    int bassCurrentSemitone() const { return bassVizSemi_.load(std::memory_order_relaxed); }
     float wtVizPosition(int track, int oscillator) const;
     int wtVoiceCount(int track) const;
     // Live route sum for a WT track's MOD_DESTS index; NaN while idle so the
@@ -237,6 +238,11 @@ public:
     // ConductorIO::now(): frames elapsed = the frame index the *next* block will
     // render from, so a launch issued between blocks and the block that consumes
     // it agree on the frame (see processBlock).
+    static_assert(std::atomic<float>::is_always_lock_free, "audio-thread atomic<float> must be lock-free");
+    static_assert(std::atomic<double>::is_always_lock_free, "audio-thread atomic<double> must be lock-free");
+    static_assert(std::atomic<int>::is_always_lock_free, "audio-thread atomic<int> must be lock-free");
+    static_assert(std::atomic<uint32_t>::is_always_lock_free, "audio-thread atomic<uint32_t> must be lock-free");
+    static_assert(std::atomic<bool>::is_always_lock_free, "audio-thread atomic<bool> must be lock-free");
     std::atomic<double> currentFrame { 0 };
     std::atomic<int>    trackStep[4];   // -1 = no position (stopped)
     std::atomic<int>    trackBar[4];
@@ -244,6 +250,15 @@ public:
 
     // Copy the most recent n post-limiter mono samples (oldest -> newest).
     float readScope(float* dest, int n) const;
+
+    // ---- live master audio recording (24-bit stereo WAV, RT-safe) -----------
+    bool startRecording(const juce::File& targetFile);
+    bool startTempRecording();
+    fable::seq::AudioRecorder::Result stopRecording();
+    bool isRecording() const noexcept { return recorder_ && recorder_->isRecording(); }
+    double recordedSeconds() const noexcept { return recorder_ ? recorder_->recordedSeconds() : 0.0; }
+    std::uint64_t recordedFrames() const noexcept { return recorder_ ? recorder_->recordedFrames() : 0; }
+    juce::String suggestedRecordingFilename() const;
 
     fable::FableAgent& getAgent();
     std::uint64_t getAgentEditRevision() const { return agentEditRevision_; }
@@ -299,7 +314,7 @@ private:
     // ConductorIO: every method builds a Cmd on the message thread and pushes it.
     struct IO : fable::ConductorIO {
         explicit IO(SeqAudioProcessor& o) : p(o) {}
-        double now() override { return p.currentFrame.load(); }
+        double now() override { return p.currentFrame.load(std::memory_order_relaxed); }
         void ioScheduleClip(int t, const std::vector<uint8_t>& bytes, int bars, double at, int tag) override;
         void ioScheduleStop(int t, double at) override;
         void ioUpdateClip(int t, const std::vector<uint8_t>& bytes, int bars) override;
@@ -411,38 +426,28 @@ private:
     // stack instances in tests and tool code.
     std::unique_ptr<std::array<Cmd, 256>> cmdSlotStore_ = std::make_unique<std::array<Cmd, 256>>();
     std::array<Cmd, 256>& cmdSlots_ = *cmdSlotStore_;
-    juce::AbstractFifo ackFifo_ { 512 };
-    std::array<Ack, 512> ackSlots_;
+    static constexpr int kAckFifoSize = 4096;
+    juce::AbstractFifo ackFifo_ { kAckFifoSize };
+    std::unique_ptr<std::array<Ack, kAckFifoSize>> ackSlotStore_ = std::make_unique<std::array<Ack, kAckFifoSize>>();
+    std::array<Ack, kAckFifoSize>& ackSlots_ = *ackSlotStore_;
 
     double frame_ = 0;
-    juce::SmoothedValue<float> trackGain_[4], masterGain_; // ~15 ms ramps
+    juce::SmoothedValue<float> trackGain_[4]; // ~15 ms ramps
     std::atomic<float>* rawMaster_ = nullptr;
     std::array<std::atomic<float>*, fable::MASTER_FX_PARAMS> rawMasterFx_ {};
 
-    struct MasterFx {
-        fable::ParametricEq eq;
-        fable::OttCompressor ott;
-        fable::WebCompressor comp;
-        fable::FxMeter meter;
-        bool limiterOn = true;
-        float ceiling = 0.89125094f;
-        std::atomic<float> limiterInDb { -90.0f }, limiterOutDb { -90.0f }, limiterReductionDb { 0.0f };
-        void prepare(double sampleRate) {
-            eq.prepare(sampleRate); ott.prepare(sampleRate); comp.prepare(sampleRate); meter.prepare(sampleRate);
-        }
-        void reset() { eq.reset(); ott.reset(); comp.reset(); meter.reset(); }
-        int keyChannel = -1; // COMP side-chain key-bus channel, -1 = off
-        void setParams(const std::array<float, fable::MASTER_FX_PARAMS>& p);
-        // key: the aligned mono key for these n samples, or null for silence.
-        void process(float* l, float* r, int n, const float* key = nullptr);
-        fable::FxTelemetry telemetry() const { return meter.read(); }
-        std::array<float, 3> limiterTelemetry() const {
-            return { limiterInDb.load(std::memory_order_relaxed), limiterOutDb.load(std::memory_order_relaxed),
-                     limiterReductionDb.load(std::memory_order_relaxed) };
-        }
-    } masterFx_;
+    // Pure Zone 1 master bus (dsp/MasterBus.h); thin aliases preserve friend
+    // test access (SeqOutputTestAccess) without duplicating DSP state.
+    using Limiter = fable::seq::MasterBus::LegacyLimiter;
+    fable::seq::MasterBus masterBus_;
+    fable::seq::MasterBus::MasterFx& masterFx_ = masterBus_.fx;
+    fable::seq::MasterBus::LegacyLimiter& limiter_ = masterBus_.limiter;
+    fable::LookaheadLimiter& outputLimiter_ = masterBus_.outputLimiter;
+    fable::seq::MasterBus::GainSmoother& masterGain_ = masterBus_.masterGain;
 
-    void processMaster(float* l, float* r, int n, const float* key = nullptr);
+    void processMaster(float* l, float* r, int n, const float* key = nullptr) noexcept {
+        masterBus_.process(l, r, n, key);
+    }
 
     // COMP side-chain key bus (src/seq/rig.ts wireKeyBus): channels 0-3 are
     // the post-fader tracks, 4 the DR-1 kick (pad 01 dry, after the drum
@@ -468,23 +473,20 @@ private:
         fable::ProgramTap masterIn, masterOut;
     };
     std::unique_ptr<Taps> taps_ = std::make_unique<Taps>();
-    fable::LookaheadLimiter outputLimiter_; // unity makeup, after every master gain stage
-
-    // Legacy master compressor — retained for existing session sound. The
-    // actual sample-peak safety limiter follows it (outputLimiter_).
-    // WT/DR/BL web DynamicsCompressorNode port,
-    // configured threshold -6 dB, knee 4 dB, ratio 12, attack 2 ms, release
-    // 250 ms (declared/defined in SeqProcessor.cpp).
-    struct Limiter {
-        double sr = 48000, env = 0, atk = 0, rel = 0, makeup = 1;
-        void prepare(double sampleRate);
-        void reset() { env = 0; }
-        void process(float& l, float& r);
-    } limiter_;
+    std::unique_ptr<fable::seq::AudioRecorder> recorder_ = std::make_unique<fable::seq::AudioRecorder>();
+    bool recordingIsTemp_ = false;
 
     void alignTrack(int track, float* l, float* r, int n);
     std::array<std::array<fable::DelayLine, 2>, kTracks> trackDelay_;
     std::array<int, kTracks> trackDelaySamples_ {};
+    // Aligns pre-pad-FX dry kick key to the latency-compensated drum mix.
+    fable::DelayLine kickKeyDelay_;
+    int kickKeyDelaySamples_ = 0;
+
+    // Click-free, latency-preserving bypass delay + crossfade (~8 ms).
+    std::array<fable::DelayLine, 2> bypassDelay_;
+    fable::Smooth bypassWet_;
+    float lastOutL_ = 0.0f, lastOutR_ = 0.0f;
 
     // Stereo summing precedes master processing even for a mono host layout.
     // All scratch/delay storage is sized only in prepareToPlay.
@@ -493,7 +495,7 @@ private:
     juce::AudioBuffer<float> drumAux_;  // 8 ch (AUX 1..4)
 
     static constexpr int kScopeSize = 2048;
-    std::array<float, kScopeSize> scopeRing_ {};
+    std::array<std::atomic<float>, kScopeSize> scopeRing_ {};
     std::atomic<int> scopeWrite_ { 0 };
 
     // Audio-thread visual state published atomically for hosted device views.
@@ -520,6 +522,14 @@ private:
     std::array<bool, kTracks> trackOpen_ {{ false, false, false, false }};
     bool audioTempoReady_ = false;
     double audioBpm_ = 122.0, audioSwing_ = 0.0, audioTempoAnchor_ = 0.0;
+
+    // Optional DAW host AudioPlayHead sync (inactive in standalone / tests).
+    std::atomic<bool> hostSynced_ { false };
+    std::atomic<bool> hostPlaying_ { false };
+    std::atomic<double> hostBpm_ { 0.0 };
+    std::atomic<double> hostPpq_ { 0.0 };
+    std::atomic<bool> hostHasPpq_ { false };
+    bool lastHostPlaying_ = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SeqAudioProcessor)
 };

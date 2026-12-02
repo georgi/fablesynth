@@ -32,6 +32,7 @@ public:
 
     // Test handles (also the real click targets, wired from mouseDown).
     void playClick();
+    void recordClick();
     void quantStep(int d);
 
     // Session import/export — web-compatible SessionDoc v:1 JSON (no web
@@ -74,9 +75,13 @@ private:
     juce::Image headerLayer_, headerForegroundLayer_, clockLayer_, composedHeaderLayer_, scopeLabelLayer_;
     float headerScale_ = 0, clockScale_ = 0, scopeLabelScale_ = 0;
     juce::Colour headerAccent_;
-    std::tuple<bool, int, float, float> cachedState_;
+    std::tuple<bool, bool, int, float, float> cachedState_;
     std::tuple<bool, int, int, int> lastClockState_, cachedClockState_;
     bool lastScopeLive_ = false;
+    int lastRecSec_ = -1;
+    double savedBannerUntilMs_ = 0.0;
+    bool lastSavedBanner_ = false;
+    bool lastRecError_ = false;
     juce::Rectangle<int> lastClockDamage_, clockPixelBounds_;
     int cacheBuildCount_ = 0, clockBuildCount_ = 0, scopeLabelBuildCount_ = 0;
 
@@ -88,7 +93,7 @@ private:
 
     SeqAudioProcessor& proc;
 
-    juce::Rectangle<int> logoArea, playBtn, quantTagArea, quantPrevBtn, quantValArea,
+    juce::Rectangle<int> logoArea, playBtn, recBtn, quantTagArea, quantPrevBtn, quantValArea,
         quantNextBtn, beatsArea, clockLineArea, libraryLabelArea, loadBtn, saveBtn,
         scopeArea, swingKnob, volKnob, masterFxBtn;
 
@@ -97,6 +102,7 @@ private:
     int libraryPollTick_ = 0;
 
     std::unique_ptr<juce::FileChooser> chooser_;
+    juce::File lastRecordDir_;
 
     enum class Drag { None, Swing, Vol };
     Drag dragging_ = Drag::None;

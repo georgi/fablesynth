@@ -671,21 +671,21 @@ void SceneGridView::paintSceneCardBody(juce::Graphics& g, int s) {
     const bool hot = liveAny && !muted;
 
     auto rf = sceneCardR[s].toFloat();
-    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff151924), rf.getX(), rf.getY(),
-                                           juce::Colour(0xff0c0f16), rf.getX(), rf.getBottom(), false));
+    g.setColour(hot ? col::panelHi : col::bg);
     g.fillRoundedRectangle(rf, 10.0f);
-    g.setColour(hot ? juce::Colour(0xff4dff9e).withAlpha(0.35f) : col::line);
+    g.setColour(col::line);
     g.drawRoundedRectangle(rf.reduced(0.5f), 10.0f, 1.0f);
 
-    // launch button
+    // Circular launch button: inverted ink when live, hairline outline when idle.
     const bool anyOwner = owned > 0;
     auto lb = launchBtn[s].toFloat();
-    g.setColour(anyOwner ? juce::Colour(0xff0e3120) : juce::Colour(0xff11141c));
-    g.fillRoundedRectangle(lb, 8.0f);
-    g.setColour(anyOwner ? juce::Colour(0xff4dff9e).withAlpha(0.6f) : juce::Colours::white.withAlpha(0.1f));
-    g.drawRoundedRectangle(lb.reduced(0.5f), 8.0f, 1.0f);
-    g.setColour(queued ? col::text.withAlpha(qpulse()) : anyOwner ? juce::Colour(0xff4dff9e) : col::acN);
-    if (!queued) g.fillPath(iconPlay(launchBtn[s].toFloat().withSizeKeepingCentre(8.0f, 10.0f)));
+    const float rad = juce::jmin(lb.getWidth(), lb.getHeight()) * 0.5f;
+    g.setColour(hot ? col::text : col::bg);
+    g.fillRoundedRectangle(lb, rad);
+    g.setColour(hot ? col::text : col::controlLine);
+    g.drawRoundedRectangle(lb.reduced(0.5f), rad, 1.0f);
+    g.setColour(queued ? col::text.withAlpha(qpulse()) : hot ? col::bg : col::textHint);
+    if (!queued) g.fillPath(iconPlay(launchBtn[s].toFloat().withSizeKeepingCentre(7.5f, 9.0f).translated(1.0f, 0.0f)));
 
     // num + name / status
     auto id = idArea[s];
@@ -694,74 +694,72 @@ void SceneGridView::paintSceneCardBody(juce::Graphics& g, int s) {
     g.setFont(monoFont(8.0f));
     g.drawText(juce::String(s + 1).paddedLeft('0', 2), nameRow.removeFromLeft(18), juce::Justification::centredLeft);
     g.setColour(col::text);
-    g.setFont(dispFont(10.0f));
-    drawSpaced(g, juce::String(sc.name), nameRow, 1.4f);
+    g.setFont(dispFont(10.5f));
+    drawSpaced(g, juce::String(sc.name), nameRow, 1.8f);
 
     juce::String status;
     juce::Colour statusColour = col::textDim;
-    if (muted && liveAny)      { status = juce::String::fromUTF8("LIVE \xc2\xb7 MUTED"); statusColour = col::acB; }
-    else if (muted)            { status = "MUTED"; statusColour = col::acB; }
+    if (muted && liveAny)      { status = juce::String::fromUTF8("LIVE \xc2\xb7 MUTED"); statusColour = col::textHint; }
+    else if (muted)            { status = "MUTED"; statusColour = col::textHint; }
     else if (queued)           { status = "QUEUED"; statusColour = col::text; }
-    else if (full)             { status = "LIVE"; statusColour = juce::Colour(0xff4dff9e); }
-    else if (liveAny)          { status = "LIVE " + juce::String(owned) + "/" + juce::String(clipTracks); statusColour = juce::Colour(0xff4dff9e); }
+    else if (full)             { status = "LIVE"; statusColour = col::text; }
+    else if (liveAny)          { status = "LIVE " + juce::String(owned) + "/" + juce::String(clipTracks); statusColour = col::text; }
     else                       { status = "READY"; statusColour = col::textDim; }
     g.setColour(statusColour);
     g.setFont(monoFont(7.0f));
-    drawSpaced(g, status, id, 1.2f);
+    drawSpaced(g, status, id, 1.4f);
 
-    // M / S
-    auto drawToggle = [&](juce::Rectangle<int> r, const char* txt, bool on, juce::Colour onColour) {
+    // Minimal M / ■ buttons
+    auto drawToggle = [&](juce::Rectangle<int> r, const char* txt, bool on) {
         auto rf2 = r.toFloat();
-        g.setColour(on ? onColour : juce::Colour(0xff11141c));
-        g.fillRoundedRectangle(rf2, 5.0f);
-        g.setColour(on ? onColour : col::line);
-        g.drawRoundedRectangle(rf2.reduced(0.5f), 5.0f, 1.0f);
+        g.setColour(on ? col::text : col::bg);
+        g.fillRoundedRectangle(rf2, 6.0f);
+        g.setColour(on ? col::text : col::controlLine);
+        g.drawRoundedRectangle(rf2.reduced(0.5f), 6.0f, 1.0f);
         g.setColour(on ? col::bg : col::textDim);
-        g.setFont(monoFont(9.0f, true));
+        g.setFont(monoFont(9.0f));
         g.drawText(txt, r, juce::Justification::centred);
     };
-    drawToggle(muteBtnR[s], "M", muted, col::acB);
-    { // stop button: same chrome as drawToggle, square icon instead of a letter
+    drawToggle(muteBtnR[s], "M", muted);
+    {
         auto rf2 = stopBtnR[s].toFloat();
-        g.setColour(juce::Colour(0xff11141c));
-        g.fillRoundedRectangle(rf2, 5.0f);
-        g.setColour(col::line);
-        g.drawRoundedRectangle(rf2.reduced(0.5f), 5.0f, 1.0f);
+        g.setColour(col::bg);
+        g.fillRoundedRectangle(rf2, 6.0f);
+        g.setColour(col::controlLine);
+        g.drawRoundedRectangle(rf2.reduced(0.5f), 6.0f, 1.0f);
         g.setColour(col::textDim);
         g.fillPath(iconStop(stopBtnR[s].toFloat().withSizeKeepingCentre(7.0f, 7.0f)));
     }
 
-    // dots + clip count
+    // Minimal track status bars (8x2px) + scene chords chip / clip count
     auto dr = dotsArea[s];
     for (int t = 0; t < kTracks; ++t) {
-        auto d = dr.removeFromLeft(9).withSizeKeepingCentre(7, 7);
-        dr.removeFromLeft(6);
+        auto d = dr.removeFromLeft(9).withSizeKeepingCentre(8, 2);
+        dr.removeFromLeft(5);
         const bool has = t < (int)tracks.size() && sc.hasClip[(size_t)t];
-        const juce::Colour tc { has ? tracks[(size_t)t].color : 0xff1a1f2au };
+        const juce::Colour tc = has ? minimalTrackColour(tracks[(size_t)t].color) : col::textDim;
         const bool lit = has && cellAudible(s, t);
-        g.setColour(lit ? tc : has ? tc.withAlpha(0.27f) : juce::Colour(0xff1a1f2a));
-        g.fillEllipse(d.toFloat());
+        g.setColour(!has ? juce::Colours::white.withAlpha(0.06f)
+                         : lit ? tc : juce::Colours::white.withAlpha(0.22f));
+        g.fillRect(d.toFloat());
     }
-    // Scene chords chip (web SceneChordChip): it takes the clip count's place
-    // in the dots row, the only free line on a 73 px card. Key in the accent,
-    // then the library progression name or the chord names.
     const auto chip = sceneChordsR(s);
     if (!chip.isEmpty()) {
         const auto chords = cond.sceneChordTracks(s);
         const auto& a = sc.clips[(size_t)chords[0]].arp;
         const auto cf = chip.toFloat();
-        g.setColour(juce::Colour(0xff0c121c)); g.fillRoundedRectangle(cf, 4.0f);
-        g.setColour(juce::Colours::white.withAlpha(0.08f)); g.drawRoundedRectangle(cf.reduced(0.5f), 4.0f, 1.0f);
+        g.setColour(col::bg); g.fillRoundedRectangle(cf, 4.0f);
+        g.setColour(col::line); g.drawRoundedRectangle(cf.reduced(0.5f), 4.0f, 1.0f);
         auto inner = chip.reduced(6, 0);
         const auto keyText = ProgressionBrowserView::pitchName(a.chordKey);
-        g.setFont(monoFont(8.0f, true)); g.setColour(col::acA);
+        g.setFont(monoFont(8.0f, true)); g.setColour(col::text);
         const int keyW = (int)std::ceil(juce::GlyphArrangement::getStringWidth(g.getCurrentFont(), keyText)) + 6;
         g.drawText(keyText, inner.removeFromLeft(keyW), juce::Justification::centredLeft);
         const int preset = fable::progressionIndex(a.chordList, a.chordCount, a.chordKey);
         juce::String name;
         if (preset >= 0) name = juce::String::fromUTF8(fable::progressions()[(size_t)preset].name);
         else for (int i = 0; i < a.chordCount; ++i) name << (i ? " " : "") << ProgressionBrowserView::chordName(a.chordList[(size_t)i]);
-        g.setFont(monoFont(8.0f)); g.setColour(col::textDim);
+        g.setFont(monoFont(8.0f)); g.setColour(col::textHint);
         g.drawText(name, inner, juce::Justification::centredLeft, true);
         return;
     }
@@ -807,45 +805,26 @@ void SceneGridView::paintCell(juce::Graphics& g, int s, int t) {
 
 void SceneGridView::paintEmptyCell(juce::Graphics& g, int s, int t) {
     const auto& tracks = proc.conductor().session().tracks;
-    const juce::Colour tc { tracks[(size_t)t].color };
+    const juce::Colour tc = minimalTrackColour(tracks[(size_t)t].color);
     const bool pass = isPassThrough(s, t);
 
     auto rf = cellR[s][t].toFloat().reduced(0.5f);
-    // A stop cell (the default) reads as a small solid square on a slightly
-    // denser well; pass-through reads as hollow with a dotted track-tinted
-    // border and a soft dot, so the two states are legible without the tooltip
-    // (web parity: .sq-cell-empty vs .sq-cell-empty.pass).
-    g.setColour(juce::Colours::black.withAlpha(pass ? 0.10f : 0.28f));
-    g.fillRoundedRectangle(rf, 10.0f);
-    if (!pass) {
-        g.setColour(juce::Colours::white.withAlpha(0.02f));
-        g.drawRoundedRectangle(rf.reduced(0.5f), 9.5f, 1.0f); // inset hairline
-    }
-
-    juce::Path outline;
-    outline.addRoundedRectangle(rf, 10.0f);
-    juce::PathStrokeType stroke(1.0f);
-    float dashLengths[] = { pass ? 1.0f : 3.0f, pass ? 2.0f : 3.0f };
-    juce::Path dashed;
-    stroke.createDashedStroke(dashed, outline, dashLengths, 2);
-    g.setColour(pass ? tc.withAlpha(0.28f) : juce::Colours::white.withAlpha(0.14f));
-    g.fillPath(dashed);
+    g.setColour(col::bg);
+    g.fillRoundedRectangle(rf, 8.0f);
+    g.setColour(pass ? tc.withAlpha(0.24f) : col::line);
+    g.drawRoundedRectangle(rf, 8.0f, 1.0f);
 
     const auto centre = cellR[s][t].toFloat().getCentre();
     if (pass) {
-        // hollow dot (◦) — a passed-through track rides its previous clip.
-        g.setColour(tc.interpolatedWith(juce::Colour(0xff333a48), 0.40f));
-        g.drawEllipse(juce::Rectangle<float>(7.0f, 7.0f).withCentre(centre), 1.2f);
+        g.setColour(tc.withAlpha(0.65f));
+        g.drawEllipse(juce::Rectangle<float>(6.0f, 6.0f).withCentre(centre), 1.0f);
     } else {
-        // solid square (■) — an empty cell stops its track on scene launch.
-        g.setColour(juce::Colour(0xff4a5266));
-        g.fillRect(juce::Rectangle<float>(7.0f, 7.0f).withCentre(centre));
+        g.setColour(juce::Colours::white.withAlpha(0.14f));
+        g.fillRect(juce::Rectangle<float>(10.0f, 1.0f).withCentre(centre));
     }
 
     if (hoverCellS_ == s && hoverCellT_ == t) {
-        // + add chip (web .sq-cell-add): opens the device focused on this cell
-        // so CREATE CLIP lands exactly here.
-        g.setColour(tc.withAlpha(0.75f));
+        g.setColour(col::textHint);
         g.fillPath(iconPlus(juce::Rectangle<float>(9.0f, 9.0f)
             .withCentre({ rf.getRight() - 12.0f, rf.getY() + 12.0f })));
     }
@@ -856,92 +835,63 @@ void SceneGridView::paintFilledCell(juce::Graphics& g, int s, int t) {
     const auto& tracks = cond.session().tracks;
     const auto& sc = cond.session().scenes[(size_t)s];
     const auto& clip = sc.clips[(size_t)t];
-    const juce::Colour tc { tracks[(size_t)t].color };
+    const juce::Colour tc = minimalTrackColour(tracks[(size_t)t].color);
 
     const bool live = cond.ownerOf(t) == s;
     const bool queued = cond.queueOf(t) == s;
     const bool stopping = cellStopping(s, t);
-    // Port of ClipCell's `muted` (SceneRow.tsx): a live cell dims/shows MUTED
-    // whenever the track isn't fully audible -- its own mute, another
-    // track's solo, or its owning scene's mute -- not just a scene mute.
     const bool muted = live && !cellAudible(s, t);
 
     auto full = cellR[s][t];
     auto rf = full.toFloat().reduced(0.5f);
     if (!animationOnly_) {
+        g.setColour(live && !stopping ? col::panelHi : col::bg);
+        g.fillRoundedRectangle(rf, 8.0f);
+        g.setColour(col::line);
+        g.drawRoundedRectangle(rf, 8.0f, 1.0f);
         if (live && !stopping) {
-            g.setGradientFill(juce::ColourGradient(tc.withAlpha(0.09f), rf.getX(), rf.getY(),
-                                                   juce::Colours::transparentBlack, rf.getX(), rf.getY() + rf.getHeight() * 0.46f, false));
-            g.fillRoundedRectangle(rf, 10.0f);
-        }
-        g.setGradientFill(juce::ColourGradient(col::panelHi, rf.getX(), rf.getY(),
-                                               col::panelLo, rf.getX(), rf.getBottom(), false));
-        g.fillRoundedRectangle(rf, 10.0f);
-    }
-    // A playing clip should be unmistakable at a glance: a brighter track-color
-    // border plus a soft, gently-breathing outer glow (web parity: .sq-cell.live
-    // border 85% + sq-live-pulse). Stopping cells keep the plain border so the
-    // amber stop ring reads instead.
-    if (!cachePainting_ && live && !stopping) {
-        const float pulse = 0.5f + 0.5f * qpulse(); // 0.6..1.0-ish, slow breathe
-        for (int ring = 2; ring >= 1; --ring) {
-            g.setColour(tc.withAlpha(0.10f * pulse / (float)ring));
-            g.drawRoundedRectangle(rf.expanded((float)ring * 1.5f), 11.0f, 1.5f);
+            g.setColour(tc);
+            g.fillRect(rf.getX() + 7.0f, rf.getY() + 0.5f, rf.getWidth() - 14.0f, 1.2f);
         }
     }
-    if ((!animationOnly_ && (!live || stopping)) || (!cachePainting_ && live && !stopping)) {
-        g.setColour(live ? tc.withAlpha(0.85f) : juce::Colours::white.withAlpha(0.08f));
-        g.drawRoundedRectangle(rf, 10.0f, live ? 1.5f : 1.0f);
-    }
-    const float bodyAlpha = muted ? 0.32f : live ? 1.0f : 0.72f;
+    const float bodyAlpha = muted ? 0.35f : 1.0f;
 
-    // Cell internals (web ClipCell, cell-relative): head row y 9..24, steps
-    // preview at (10, 31, w-20, 20), progress bar at (10, 57, w-20, 4).
-    auto head = juce::Rectangle<int>(full.getX() + 9, full.getY() + 9, full.getWidth() - 18, 15);
+    auto head = juce::Rectangle<int>(full.getX() + 10, full.getY() + 9, full.getWidth() - 20, 15);
 
-    // eq / idle icon
-    auto iconArea = head.removeFromLeft(16);
-    if (!cachePainting_ && live && !stopping) {
-        const int step = proc.trackStep[t].load();
-        const int phase = step >= 0 ? step % 4 : 0;
-        static const int heights[4][3] = { {6, 10, 8}, {4, 7, 5}, {6, 4, 10}, {8, 10, 6} };
-        const auto& h = heights[(size_t)phase];
-        int x = iconArea.getX();
-        for (int i = 0; i < 3; ++i) {
-            g.setColour(tc.withAlpha(bodyAlpha));
-            g.fillRect(juce::Rectangle<int>(x, iconArea.getBottom() - h[(size_t)i], 3, h[(size_t)i]));
-            x += 4;
-        }
-    } else if (!cachePainting_ && stopping) {
+    auto iconArea = head.removeFromLeft(11);
+    if (!cachePainting_ && stopping) {
         g.setColour(col::acB.withAlpha(0.65f + stopPulse() * 0.35f));
-        g.fillPath(iconStop(iconArea.toFloat().withSizeKeepingCentre(8.0f, 8.0f)));
-    } else if (!animationOnly_ && !live && !stopping) {
-        g.setColour(juce::Colour(0xff4a5266).withAlpha(bodyAlpha));
-        g.fillPath(iconPlay(iconArea.toFloat().withSizeKeepingCentre(7.0f, 9.0f)));
+        g.fillPath(iconStop(iconArea.toFloat().withSizeKeepingCentre(7.0f, 7.0f)));
+    } else if (!animationOnly_) {
+        auto dot = iconArea.toFloat().withSizeKeepingCentre(5.0f, 5.0f);
+        if (live) {
+            g.setColour(tc.withAlpha(bodyAlpha));
+            g.fillEllipse(dot);
+        } else {
+            g.setColour(col::controlLine);
+            g.drawEllipse(dot, 1.0f);
+        }
     }
-    head.removeFromLeft(6);
+    head.removeFromLeft(5);
 
     if (!animationOnly_) {
         // "{bars}B" chip on the right — a bordered pill like the web .sq-cell-len,
         // not bare text.
         {
-            const juce::String chipTxt = clip.hasArp && clip.arp.enabled ? "ARP" : juce::String(clip.bars) + "B";
-            const auto chipFont = monoFont(7.0f);
-            const int w = (int)std::ceil(juce::GlyphArrangement::getStringWidth(chipFont, chipTxt)) + 9;
+            const juce::String chipTxt = clip.hasArp && clip.arp.enabled ? "ARP" : juce::String(clip.bars) + " BAR";
+            const auto chipFont = monoFont(7.5f);
+            const int w = (int)std::ceil(juce::GlyphArrangement::getStringWidth(chipFont, chipTxt)) + 4;
             auto chip = head.removeFromRight(w).withSizeKeepingCentre(w, 13);
-            g.setColour(juce::Colours::white.withAlpha(0.08f * bodyAlpha));
-            g.drawRoundedRectangle(chip.toFloat().reduced(0.5f), 3.0f, 1.0f);
             g.setColour(col::textDim.withAlpha(bodyAlpha));
             g.setFont(chipFont);
-            g.drawText(chipTxt, chip, juce::Justification::centred);
+            g.drawText(chipTxt, chip, juce::Justification::centredRight);
         }
         head.removeFromRight(6);
 
-        g.setColour((live ? tc : col::acN).withAlpha(bodyAlpha));
-        g.setFont(monoFontMedium(9.5f));
+        g.setColour((live ? col::text : col::textHint).withAlpha(bodyAlpha));
+        g.setFont(monoFont(9.5f));
         g.drawText(juce::String(clip.name), head, juce::Justification::centredLeft);
 
-        // The step preview takes the height a stretched row adds (20 px at the 73 px minimum).
         auto stepsArea = juce::Rectangle<int>(full.getX() + 10, full.getY() + 31, full.getWidth() - 20, full.getHeight() - 53);
         const float barScale = (float)stepsArea.getHeight() / 20.0f;
         if (!clip.bytes.empty()) {
@@ -954,20 +904,20 @@ void SceneGridView::paintFilledCell(juce::Graphics& g, int s, int t) {
             const float bw = static_cast<float>(stepsArea.getWidth()) / static_cast<float>(fable::SQ_STEPS_PER_BAR);
             for (int i = 0; i < fable::SQ_STEPS_PER_BAR; ++i) {
                 const auto& sb = steps[(size_t)i];
-                // Off steps read as thin flat slots (web .sq-steps span), not bars.
-                const float bh = sb.on ? (float)juce::jlimit(2, 20, sb.h) * barScale : 2.5f;
-                juce::Rectangle<float> bar(static_cast<float>(stepsArea.getX()) + static_cast<float>(i) * bw + 1.0f,
+                const float bh = sb.on ? (float)juce::jlimit(2, 20, sb.h) * barScale : 1.0f;
+                juce::Rectangle<float> bar(static_cast<float>(stepsArea.getX()) + static_cast<float>(i) * bw + 1.5f,
                                             static_cast<float>(stepsArea.getBottom()) - bh,
-                                            juce::jmax(1.0f, bw - 2.0f), bh);
-                g.setColour(sb.on ? tc.withAlpha(0.6f * bodyAlpha) : juce::Colours::white.withAlpha(0.08f * bodyAlpha));
+                                            juce::jmax(1.0f, bw - 3.0f), bh);
+                g.setColour(sb.on ? (live ? tc.withAlpha(bodyAlpha) : juce::Colours::white.withAlpha(0.28f * bodyAlpha))
+                                  : juce::Colours::white.withAlpha(0.08f * bodyAlpha));
                 g.fillRoundedRectangle(bar, 1.0f);
             }
         }
     }
-    auto progress = juce::Rectangle<int>(full.getX() + 10, full.getBottom() - 16, full.getWidth() - 20, 4);
+    auto progress = juce::Rectangle<int>(full.getX() + 10, full.getBottom() - 14, full.getWidth() - 20, 1);
     if (!animationOnly_) {
         g.setColour(juce::Colours::white.withAlpha(0.06f));
-        g.fillRoundedRectangle(progress.toFloat(), 1.5f);
+        g.fillRect(progress.toFloat());
     }
     if (!cachePainting_ && live && clip.bars > 0) {
         const int bar = proc.trackBar[t].load();
@@ -976,13 +926,9 @@ void SceneGridView::paintFilledCell(juce::Graphics& g, int s, int t) {
             const int totalSteps = (clip.hasArp && clip.arp.enabled ? 1 : clip.bars) * fable::SQ_STEPS_PER_BAR;
             const int pos = ((bar * fable::SQ_STEPS_PER_BAR + step) % totalSteps + totalSteps) % totalSteps;
             const float frac = juce::jlimit(0.0f, 1.0f, (float)pos / (float)totalSteps);
-            auto lit = progress.withWidth((int)(static_cast<float>(progress.getWidth()) * frac));
-            // Brighter than the plain track color + a soft glow so the live
-            // sweep stands out (web parity: .sq-cell-progress div).
-            g.setColour(tc.withAlpha(0.35f));
-            g.fillRoundedRectangle(lit.toFloat().expanded(0.0f, 1.5f), 2.0f);
-            g.setColour(tc.interpolatedWith(juce::Colours::white, 0.12f));
-            g.fillRoundedRectangle(lit.toFloat(), 1.5f);
+            auto lit = progress.toFloat().withWidth(static_cast<float>(progress.getWidth()) * frac).withHeight(1.5f);
+            g.setColour(tc);
+            g.fillRect(lit);
         }
     }
 
@@ -997,7 +943,7 @@ void SceneGridView::paintFilledCell(juce::Graphics& g, int s, int t) {
     }
     if (!cachePainting_ && queued) {
         g.setColour(tc.withAlpha(qpulse()));
-        g.drawRoundedRectangle(rf, 10.0f, 1.4f);
+        g.drawRoundedRectangle(rf.reduced(2.5f), 6.0f, 1.0f);
     }
     if (!cachePainting_ && stopping) {
         const float pulse = stopPulse();
@@ -1013,23 +959,20 @@ void SceneGridView::paintFilledCell(juce::Graphics& g, int s, int t) {
                    juce::Justification::centredRight);
     }
     if (!animationOnly_ && muted) {
-        g.setColour(col::acB);
-        g.setFont(monoFont(6.5f));
+        g.setColour(col::textHint);
+        g.setFont(monoFont(7.0f));
         drawSpaced(g, "MUTED", { full.getRight() - 60, full.getY() + 5, 40, 10 }, 1.4f, juce::Justification::right);
     }
 }
 
 void SceneGridView::paintFocusStrip(juce::Graphics& g) {
-    // Back chip (web: .sq-launcher-back). The cards below sit straight on the
-    // chassis, exactly as they do in session mode — no panel wrapper.
     auto rf = backChipR.toFloat();
-    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff141824), rf.getX(), rf.getY(),
-                                           juce::Colour(0xff0c0f16), rf.getX(), rf.getBottom(), false));
-    g.fillRoundedRectangle(rf, 10.0f);
-    g.setColour(navAccent().withAlpha(0.4f));
-    g.drawRoundedRectangle(rf.reduced(0.5f), 10.0f, 1.0f);
-    g.setColour(navAccent());
-    g.setFont(dispFont(9.0f));
+    g.setColour(col::bg);
+    g.fillRoundedRectangle(rf, 8.0f);
+    g.setColour(col::controlLine);
+    g.drawRoundedRectangle(rf.reduced(0.5f), 8.0f, 1.0f);
+    g.setColour(col::text);
+    g.setFont(dispFont(9.5f));
     drawSpaced(g, "< SESSION", backChipR.reduced(12, 0), 1.8f);
 
     paintRail(g);
@@ -1063,17 +1006,18 @@ void SceneGridView::paintRail(juce::Graphics& g) {
         auto r = sceneCardR[s].toFloat();
         // The retargeted scene is ringed (web: .sq-scene-card.active).
         if (s == singleRowScene_) {
-            g.setColour(juce::Colour(0xffcfd6e4));
-            g.drawRoundedRectangle(r.reduced(0.5f), 10.0f, 1.4f);
+            g.setColour(col::text);
+            g.drawRoundedRectangle(r.reduced(0.5f), 10.0f, 1.2f);
         }
 
-        // .sq-scene-progress: the focused track's clip playhead, along the
-        // bottom edge of the card that owns it.
         const float progress = railProgress(s);
         if (progress >= 0.0f) {
-            g.setColour(juce::Colour(0xff4dff9e));
-            g.fillRect(juce::Rectangle<float>(r.getX() + 1.0f, r.getBottom() - 3.0f,
-                                              (r.getWidth() - 2.0f) * progress, 2.0f));
+            const auto& tracks = proc.conductor().session().tracks;
+            const juce::Colour tc = (focusTrack_ >= 0 && focusTrack_ < (int)tracks.size())
+                ? minimalTrackColour(tracks[(size_t)focusTrack_].color) : col::text;
+            g.setColour(tc);
+            g.fillRect(juce::Rectangle<float>(r.getX() + 1.0f, r.getBottom() - 2.0f,
+                                              (r.getWidth() - 2.0f) * progress, 1.5f));
         }
     }
 }

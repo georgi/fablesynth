@@ -9,16 +9,16 @@ namespace c {
     const juce::Colour card     {0xff0a0f17};
     const juce::Colour cardLine {juce::Colours::white.withAlpha(.06f)};
     const juce::Colour well     {0xff080c13};
-    const juce::Colour field    {0xff0c121c};
+    const juce::Colour field    {0xff0e0e10};
     const juce::Colour cell     {0xff0e1520};
     const juce::Colour cellNow  {0xff142230};
     const juce::Colour display  {0xff070b11};
     const juce::Colour label    {0xff8d9db3};
     const juce::Colour hint     {0xff7d8ea4};
     const juce::Colour dim      {0xff56667c};
-    const juce::Colour value    {0xffdfe6f3};
+    const juce::Colour value    {0xfff2f2f0};
     const juce::Colour status   {0xffa2b2c8};
-    const juce::Colour accent   {0xffffa14d};
+    const juce::Colour accent   {0xffe8c27e};
     const juce::Colour help     {0xff5f6f86};
 }
 inline juce::Font font(float h, bool bold = false) { return fui::seqFont(h, bold); }

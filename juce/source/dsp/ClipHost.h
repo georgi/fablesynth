@@ -31,9 +31,20 @@ struct HostEvent {
 
 class ClipHost {
 public:
+    static constexpr size_t kDefaultClipBytes = 4096;
+    static constexpr size_t kDefaultMaxEvents = 256;
+
     std::vector<HostEvent> events; // drained by the embedding engine per block
 
-    void setTempo(double bpm, double swing, double sr, double anchor) {
+    ClipHost() {
+        clip_.reserve(kDefaultClipBytes);
+        pend_.reserve(kDefaultClipBytes);
+        events.reserve(kDefaultMaxEvents);
+        maxBytes_ = clip_.capacity();
+        maxEvents_ = events.capacity();
+    }
+
+    void setTempo(double bpm, double swing, double sr, double anchor) noexcept {
         const bool anchorMoved = anchor != anchor_;
         bpm_ = bpm; swing_ = swing; sr_ = sr; anchor_ = anchor;
         // Melodic POLY (worklet polyClipArm/polyClipRetime): a moved anchor
@@ -47,25 +58,24 @@ public:
     // thread once audio is running. Call once, before the first tick (the
     // embedding engine does this from setHostClipMode(true)). maxBytes covers
     // the largest possible clip (SQ_MAX_BARS * DR1 bytes-per-bar = 4096);
-    // maxEvents is the per-drain event headroom (Start/Stop plus one Pos per
-    // fired step — far above the worst case, since events are drained every
-    // block). After this, clip_ AND pend_ keep their capacity for the object's
-    // lifetime: scheduleClip/updateClip only ever assign() within reserve
-    // (assign never shrinks capacity), and the pending->playing handoff is a
-    // std::swap (see tick) that trades the two buffers without freeing either.
+    // maxEvents is the per-drain event headroom. Audio-thread calls clamp
+    // strictly to pre-allocated capacity and never allocate.
     void prepare(int maxBytes, int maxEvents) {
-        clip_.reserve((size_t)maxBytes);
-        pend_.reserve((size_t)maxBytes);
-        events.reserve((size_t)maxEvents);
-        maxEvents_ = (size_t)maxEvents;
+        const size_t bytes = (size_t)std::max(0, maxBytes);
+        const size_t evCap = (size_t)std::max(0, maxEvents);
+        if (bytes > clip_.capacity()) clip_.reserve(bytes);
+        if (bytes > pend_.capacity()) pend_.reserve(bytes);
+        if (evCap > events.capacity()) events.reserve(evCap);
+        maxBytes_ = std::min(clip_.capacity(), pend_.capacity());
+        maxEvents_ = events.capacity();
     }
 
     // Replaces any pending clip and disarms a pending stop (a re-launch
     // before the boundary re-targets; docs §6 rule 1). `tag` is the clip's
     // launch identity (scene index), carried through to the Start ack so the
     // conductor attributes it correctly (Finding 1).
-    void scheduleClip(const uint8_t* d, size_t n, int bars, double at, int tag = 0, ArpPattern arp = {}, SequenceRhythm rhythm = {}, const ScaleMap& scale = {}) {
-        pend_.assign(d, d + n); pendBars_ = bars; pendAt_ = at; hasPend_ = true;
+    void scheduleClip(const uint8_t* d, size_t n, int bars, double at, int tag = 0, ArpPattern arp = {}, SequenceRhythm rhythm = {}, const ScaleMap& scale = {}) noexcept {
+        copyClipBytes(pend_, d, n); pendBars_ = bars; pendAt_ = at; hasPend_ = true;
         pendArp_ = arp; pendRhythm_ = rhythm; pendScale_ = scale;
         pendTag_ = tag;
         hasStop_ = false;
@@ -73,18 +83,18 @@ public:
 
     // Cancels a pending clip if one waits; otherwise stops the playing clip.
     // Stop still acks so a pending-only launch clears in the conductor.
-    void scheduleStop(double at) { hasPend_ = false; stopAt_ = at; hasStop_ = true; }
+    void scheduleStop(double at) noexcept { hasPend_ = false; stopAt_ = at; hasStop_ = true; }
 
     // Hot-swap bytes: pending slot when one exists, else the live clip.
     // Position is derived arithmetic, so the playhead never moves; a bars
     // change re-derives the entry under floor() (mid-flight resize).
-    void updateClip(const uint8_t* d, size_t n, int bars, ArpPattern arp = {}, SequenceRhythm rhythm = {}, const ScaleMap& scale = {}) {
-        if (hasPend_) { pend_.assign(d, d + n); pendBars_ = bars; pendArp_ = arp; pendRhythm_ = rhythm; pendScale_ = scale; return; }
+    void updateClip(const uint8_t* d, size_t n, int bars, ArpPattern arp = {}, SequenceRhythm rhythm = {}, const ScaleMap& scale = {}) noexcept {
+        if (hasPend_) { copyClipBytes(pend_, d, n); pendBars_ = bars; pendArp_ = arp; pendRhythm_ = rhythm; pendScale_ = scale; return; }
         if (!playing_) return;
         const bool rephase = arp.enabled != arp_.enabled || (arp.enabled && arp.rate != arp_.rate) || rhythmRephases(rhythm);
         const bool resized = bars != clipBars_ || (arp.enabled && arp.length != arp_.length);
         arp_ = arp; rhythm_ = rhythm; scale_ = scale;
-        clip_.assign(d, d + n);
+        copyClipBytes(clip_, d, n);
         clipBars_ = bars;
         if (rephase) rephase_ = true;
         else if (resized && clipStep_ >= 0)
@@ -93,50 +103,50 @@ public:
 
     // True when swapping in `r` would re-phase the live POLY clock (worklet
     // clipupdate: enabled flag, mode, cycleBeats, or steps in fit mode).
-    bool rhythmRephases(const SequenceRhythm& r) const {
+    bool rhythmRephases(const SequenceRhythm& r) const noexcept {
         return rhythm_.enabled != r.enabled
             || (r.enabled && (rhythm_.fit != r.fit || rhythm_.cycleBeats != r.cycleBeats || (r.fit && rhythm_.steps != r.steps)));
     }
     // Melodic POLY clock active for the live clip (the arp keeps its own clock).
-    bool polyActive() const { return rhythm_.enabled && !arp_.enabled; }
+    bool polyActive() const noexcept { return rhythm_.enabled && !arp_.enabled; }
     // Samples per POLY step — the unit written note durations scale by.
-    double polyDuration() const { return stepDuration(); }
+    double polyDuration() const noexcept { return stepDuration(); }
     // Source step (0..steps-1) the NEXT POLY fire will read, for tie/slide lookahead.
-    int polyNextSource() const { return polySource(clipStep_ + 1); }
+    int polyNextSource() const noexcept { return polySource(clipStep_ + 1); }
 
-    void clear() { playing_ = false; hasPend_ = false; hasStop_ = false; clipStep_ = -1; }
+    void clear() noexcept { playing_ = false; hasPend_ = false; hasStop_ = false; clipStep_ = -1; }
 
-    bool isPlaying() const { return playing_; }
-    bool hasPending() const { return hasPend_; }
-    int  playingBars() const { return hasPend_ ? pendBars_ : clipBars_; }
+    bool isPlaying() const noexcept { return playing_; }
+    bool hasPending() const noexcept { return hasPend_; }
+    int  playingBars() const noexcept { return hasPend_ ? pendBars_ : clipBars_; }
     // Bars of the currently loaded (live) clip — unlike playingBars(), never
     // shadowed by a still-pending clip; the fire callback needs this to wrap
     // its tie lookahead within the clip that's actually sounding.
-    int  clipBars() const { return clipBars_; }
-    const uint8_t* clipData() const { return clip_.data(); }
-    const ArpPattern& arp() const { return arp_; }
+    int  clipBars() const noexcept { return clipBars_; }
+    const uint8_t* clipData() const noexcept { return clip_.data(); }
+    const ArpPattern& arp() const noexcept { return arp_; }
     // Scale mode (Scales.h): the written note of the step being fired, moved
     // into the scale the live clip's map holds at that anchor-grid sixteenth.
-    int scaleNote(int note) const { return fable::scaleNote(scale_, firePos16_, note); }
-    const ScaleMap& scaleMap() const { return scale_; }
-    double stepInterval(int) const { return std::max(1.0, toNext_); }
-    int  clipStep() const { return clipStep_; } // last fired absolute step
+    int scaleNote(int note) const noexcept { return fable::scaleNote(scale_, firePos16_, note); }
+    const ScaleMap& scaleMap() const noexcept { return scale_; }
+    double stepInterval(int) const noexcept { return std::max(1.0, toNext_); }
+    int  clipStep() const noexcept { return clipStep_; } // last fired absolute step
 
     // Embedders with independent lane clocks can tick the first sample, split
     // before the next transport/grid boundary, then consume the remaining span.
-    double nextBoundary(double frame) const {
+    double nextBoundary(double frame) const noexcept {
         double next = playing_ ? frame + std::max(0.0, toNext_) : std::numeric_limits<double>::infinity();
         if (hasPend_) next = std::min(next, pendAt_);
         if (hasStop_) next = std::min(next, stopAt_);
         return next;
     }
-    void elapse(int samples) { if (playing_) toNext_ -= samples; }
+    void elapse(int samples) noexcept { if (playing_) toNext_ -= samples; }
 
     // Test hooks: reserved buffer capacities, to assert prepare()'s
     // allocation-free steady state (no realloc across launch/update/stop).
-    size_t clipCapacity()   const { return clip_.capacity(); }
-    size_t pendCapacity()   const { return pend_.capacity(); }
-    size_t eventsCapacity() const { return events.capacity(); }
+    size_t clipCapacity()   const noexcept { return clip_.capacity(); }
+    size_t pendCapacity()   const noexcept { return pend_.capacity(); }
+    size_t eventsCapacity() const noexcept { return events.capacity(); }
 
     // One render quantum: [frame, frame+n). fire(absStep) triggers the step's
     // voices in the embedding engine. Order matters: stop, swap, fire —
@@ -148,8 +158,8 @@ public:
     //
     // 2-arg overload: no swap hook (existing callers/tests unaffected).
     template <typename FireFn>
-    void tick(double frame, int n, FireFn&& fire) {
-        tick(frame, n, std::forward<FireFn>(fire), [](bool) {});
+    void tick(double frame, int n, FireFn&& fire) noexcept {
+        tick(frame, n, std::forward<FireFn>(fire), [](bool) noexcept {});
     }
 
     // onSwap(wasPlaying) runs at the pending->playing swap, after the new
@@ -159,7 +169,7 @@ public:
     // new clip's first trigger (docs/sq4-clips.md §6 rule 4; worklet.js
     // hostTick: "the old clip's tail note ends where the new clip starts").
     template <typename FireFn, typename SwapFn>
-    void tick(double frame, int n, FireFn&& fire, SwapFn&& onSwap) {
+    void tick(double frame, int n, FireFn&& fire, SwapFn&& onSwap) noexcept {
         lastFrame_ = frame;
         const double end = frame + n;
         if (hasStop_ && stopAt_ < end) {
@@ -174,7 +184,7 @@ public:
             const bool wasPlaying = playing_;
             // Capacity-preserving handoff: swap (not move-assign) so both
             // clip_ and pend_ retain their reserved buffers — pend_ inherits
-            // the outgoing clip's storage for the next scheduleClip's assign().
+            // the outgoing clip's storage for the next scheduleClip's copy.
             std::swap(clip_, pend_); clipBars_ = pendBars_; clipTag_ = pendTag_;
             arp_ = pendArp_; rhythm_ = pendRhythm_; scale_ = pendScale_;
             playing_ = true;
@@ -195,21 +205,10 @@ public:
             }
             // A large host quantum (offline render, high bpm) can leave more
             // than one grid step already due as of this block's start.
-            // fireStep reschedules anchor-absolute from the frame it's given
-            // (self-correcting — see its comment — not a running countdown),
-            // so a *fixed* `frame` on every iteration would recompute the
-            // same due time and only ever fire once, no matter how deep the
-            // backlog. Instead advance a local `due` cursor to each fired
-            // step's own scheduled time and keep the original firing
-            // condition (due <= frame, i.e. "already due as of this block's
-            // start" — exactly what the old single-fire `if` checked) so a
-            // block with no backlog fires at the identical time it always
-            // did; only a genuinely overdue backlog loops to catch up,
-            // instead of leaking the excess as ever-growing, never-fired
-            // backlog (the original bug).
+            // Bounded to 256 catch-up steps per block to prevent audio-thread stalls.
             double due = frame + toNext_;
-            int guard = 0; // pathological-swing safety net; never hit in practice
-            while (due <= frame && guard++ < 100000) {
+            int guard = 0;
+            while (due <= frame && guard++ < 256) {
                 fireStep(due, fire);
                 due += toNext_;
             }
@@ -219,27 +218,30 @@ public:
     }
 
 private:
-    // Append a host event. prepare() reserves maxEvents_ up front and the
-    // buffer is drained every block, so a prepared host must never exceed that
-    // reserve here (doing so would allocate on the audio thread) — the assert
-    // is a debug-only safety net if the worst-case sizing is ever wrong.
-    // maxEvents_ == 0 means unprepared (the direct-construction unit tests),
-    // which grow freely.
-    void pushEvent(const HostEvent& e) {
-        assert(maxEvents_ == 0 || events.size() < maxEvents_);
-        events.push_back(e);
+    static void copyClipBytes(std::vector<uint8_t>& dst, const uint8_t* d, size_t n) noexcept {
+        const size_t cap = dst.capacity();
+        const size_t count = (d != nullptr) ? std::min(n, cap) : 0;
+        dst.resize(count); // count <= dst.capacity(): allocation-free
+        if (count > 0) std::copy_n(d, count, dst.data());
     }
 
-    double clampBpm() const { return std::max(60.0, std::min(200.0, bpm_)); }
-    double clampSwing() const { return std::max(0.0, std::min(1.0, swing_)); }
-    double stepDuration() const {
+    // Append a host event strictly within pre-allocated capacity so the audio
+    // thread can never trigger a heap allocation.
+    void pushEvent(const HostEvent& e) noexcept {
+        if (events.size() < events.capacity())
+            events.push_back(e);
+    }
+
+    double clampBpm() const noexcept { return std::max(60.0, std::min(200.0, bpm_)); }
+    double clampSwing() const noexcept { return std::max(0.0, std::min(1.0, swing_)); }
+    double stepDuration() const noexcept {
         if (polyActive()) return 60.0 / clampBpm() * sr_ * (rhythm_.fit ? (double)rhythm_.cycleBeats / rhythm_.steps : .25);
         return 60.0 / clampBpm() * (arp_.enabled ? arp_.rate : .25) * sr_;
     }
-    int totalSteps() const { return arp_.enabled ? std::max(16, arp_.length) : clipBars_ * SQ_STEPS_PER_BAR; }
+    int totalSteps() const noexcept { return arp_.enabled ? std::max(16, arp_.length) : clipBars_ * SQ_STEPS_PER_BAR; }
 
     // round: activation snaps to the boundary step; floor: mid-flight resize.
-    int phaseStep(double frame, int total, bool roundNearest) const {
+    int phaseStep(double frame, int total, bool roundNearest) const noexcept {
         if (polyActive()) return (int)polyPhase(std::max(0.0, frame - anchor_), roundNearest ? Quant::Round : Quant::Floor);
         const double dur = stepDuration();
         const double pos = std::max(0.0, frame - anchor_) / dur;
@@ -251,11 +253,11 @@ private:
     // clipStep_ is the unwrapped POLY step count k; the source step read from
     // the clip is (k - rotation) mod steps. Grid mode swings odd k.
     enum class Quant { Floor, Ceil, Round };
-    double polyFrame(long k) const {
+    double polyFrame(long k) const noexcept {
         const double dur = stepDuration();
         return (double)k * dur + (!rhythm_.fit && (k & 1) ? clampSwing() * SQ_SWING_MAX * dur : 0.0);
     }
-    long polyPhase(double elapsed, Quant q) const {
+    long polyPhase(double elapsed, Quant q) const noexcept {
         const double dur = stepDuration();
         long k = std::max(0L, (long)std::floor(elapsed / dur));
         if (polyFrame(k) > elapsed + 1e-6) k = std::max(0L, k - 1);
@@ -263,17 +265,17 @@ private:
         if (q == Quant::Ceil) return polyFrame(k) >= elapsed - 1e-6 ? k : k + 1;
         return elapsed - polyFrame(k) < polyFrame(k + 1) - elapsed ? k : k + 1;
     }
-    int polySource(long k) const {
+    int polySource(long k) const noexcept {
         const long m = (k - rhythm_.rotation) % rhythm_.steps;
         return (int)(m < 0 ? m + rhythm_.steps : m);
     }
-    void polyArm(double now) {
+    void polyArm(double now) noexcept {
         const long k = polyPhase(std::max(0.0, now - anchor_), Quant::Ceil);
         clipStep_ = (int)(k - 1);
         toNext_ = anchor_ + polyFrame(k) - now;
     }
     template <typename FireFn>
-    void polyFireStep(double frame, FireFn&& fire) {
+    void polyFireStep(double frame, FireFn&& fire) noexcept {
         const long k = (long)clipStep_ + 1;
         const int s = polySource(k);
         clipStep_ = (int)k;
@@ -291,7 +293,7 @@ private:
     // drifts late without bound, desyncing devices launched at different
     // times (docs/sq4-clips.md §6 rule 2; worklet.js clipFire).
     template <typename FireFn>
-    void fireStep(double frame, FireFn&& fire) {
+    void fireStep(double frame, FireFn&& fire) noexcept {
         if (polyActive()) { polyFireStep(frame, fire); return; }
         const double dur = stepDuration();
         const double sw = clampSwing();
@@ -321,7 +323,7 @@ private:
     double pendAt_ = -1, stopAt_ = -1, toNext_ = 0, lastFrame_ = 0, lastEnd_ = 0;
     bool hasPend_ = false, hasStop_ = false, playing_ = false, rephase_ = false;
     int clipStep_ = -1;
-    size_t maxEvents_ = 0; // reserved event headroom, 0 until prepare() (see pushEvent)
+    size_t maxBytes_ = 0, maxEvents_ = 0;
 };
 
 } // namespace fable

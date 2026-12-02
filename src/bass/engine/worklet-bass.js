@@ -93,6 +93,33 @@ function smoothCoef(n, tauSr) {
   return 1 - Math.exp(-n / tauSr);
 }
 
+function flushDenormal(x) {
+  return Math.abs(x) < 1e-25 ? 0 : x;
+}
+
+// Smooth C1 soft-knee limiter for extreme-resonance (res > 0.96) SVF feedback:
+// 100% linear inside [-3, +3] (exact small-signal Q / transfer curve),
+// asymptoting smoothly to +/-6 so LP24 self-oscillation at res = 0.999 rings
+// musically without exploding. Lockstep with BassEngine.cpp softLimitSvf().
+function softLimitSvf(v) {
+  const a = Math.abs(v);
+  if (a <= 3) return v;
+  const excess = (a - 3) / 3;
+  const lim = 3 + 3 * (excess / (1 + excess));
+  return v > 0 ? lim : -lim;
+}
+
+function resToK1(res, twoPole) {
+  const r = Math.min(0.999, Math.max(0, res));
+  if (twoPole) {
+    const r2 = r * r;
+    const resT = r + 0.0035 * r2 * r2;
+    const kk = 2 - 1.93 * resT;
+    return Math.max(0.002, 0.5 * kk * kk);
+  }
+  return 2 - 1.93 * r;
+}
+
 const SUBSQ_MIP = { off: 0, offFine: 0, blend: 0 };
 
 // ---------------------------------------------------------------------------
@@ -107,10 +134,12 @@ const SUBSQ_MIP = { off: 0, offFine: 0, blend: 0 };
 // master gain -> DC block -> lookahead limiter (-1 dBFS hard ceiling).
 // ---------------------------------------------------------------------------
 
-const HB1_TAPS = 63;
-const HB2_TAPS = 17;
+const HB1_TAPS = 79;
+const HB2_TAPS = 33;
+const HB3_TAPS = 17;
+const HB_BETA = 8.5;
 // Up+shape+down group delay, exact in base samples.
-const DRIVE_LATENCY = (HB1_TAPS - 1) / 2 + (HB2_TAPS - 1) / 4; // 35
+const DRIVE_LATENCY = (HB1_TAPS - 1) / 2 + (HB2_TAPS - 1) / 4 + (HB3_TAPS - 1) / 8; // 49
 // Safety-limiter static curve: threshold -6 dB, ratio 14 — the settings of the
 // DynamicsCompressorNode this replaces, kept only to reproduce its makeup gain.
 const LIM_THR = 0.501;
@@ -164,6 +193,11 @@ class HalfBand {
   reset() {
     this.hx.fill(0); this.he.fill(0); this.ho.fill(0);
     this.px = 0; this.pd = 0; this.y0 = 0; this.y1 = 0;
+  }
+
+  copyFrom(o) {
+    this.hx.set(o.hx); this.he.set(o.he); this.ho.set(o.ho);
+    this.px = o.px; this.pd = o.pd; this.y0 = o.y0; this.y1 = o.y1;
   }
 
   // One base-rate sample in, both upsampled samples out (y0, y1). Equivalent
@@ -298,9 +332,10 @@ class BassFx {
     const scale = sr / 44100;
     this.headroom = {};
     for (const stage of ['input', 'ott', 'comp', 'drive', 'chorus', 'delay', 'reverb']) {
+      // Inter-stage headroom defaults to 16.0 (+24 dBFS); only delay feedback is held at -1 dBFS.
       this.headroom[stage] = new globalThis.FablePeakGuard(sr);
     }
-    this.delayFeedbackGuard = new globalThis.FablePeakGuard(sr);
+    this.delayFeedbackGuard = new globalThis.FablePeakGuard(sr, 0.8912509381337456);
 
     this.combL = []; this.combR = [];
     for (let i = 0; i < 8; i++) {
@@ -335,10 +370,10 @@ class BassFx {
     this.dcR = new Biquad(); this.dcR.highpass(8, 0.707, sr);
     this.dlDamp = new Biquad(); this.dlDamp.lowpass(4500, 0.707, sr);
 
-    // 4x drive oversampler, one cascade per channel.
+    // 8x drive oversampler, one cascade per channel.
     const os = () => ({
-      u1: new HalfBand(HB1_TAPS, 6), u2: new HalfBand(HB2_TAPS, 6),
-      d2: new HalfBand(HB2_TAPS, 6), d1: new HalfBand(HB1_TAPS, 6),
+      u1: new HalfBand(HB1_TAPS, HB_BETA), u2: new HalfBand(HB2_TAPS, HB_BETA), u3: new HalfBand(HB3_TAPS, HB_BETA),
+      d3: new HalfBand(HB3_TAPS, HB_BETA), d2: new HalfBand(HB2_TAPS, HB_BETA), d1: new HalfBand(HB1_TAPS, HB_BETA),
     });
     this.osL = os(); this.osR = os();
     this.dryL = new DelayLine(DRIVE_LATENCY + 4);
@@ -349,6 +384,8 @@ class BassFx {
     this.dvIn = new Float64Array(FX_COEF_CHUNK);
     this.dvUp1 = new Float64Array(2 * FX_COEF_CHUNK);
     this.dvUp2 = new Float64Array(4 * FX_COEF_CHUNK);
+    this.dvUp3 = new Float64Array(8 * FX_COEF_CHUNK);
+    this.dvDn3 = new Float64Array(4 * FX_COEF_CHUNK);
     this.dvDn2 = new Float64Array(2 * FX_COEF_CHUNK);
     this.wetL = new Float64Array(FX_COEF_CHUNK);
     this.wetR = new Float64Array(FX_COEF_CHUNK);
@@ -371,7 +408,7 @@ class BassFx {
     for (const r of [this.driveAmtR, this.chRateR, this.chDepthR, this.verbSizeR]) r.setSteps(steps);
     this.chunkPos = 0;
 
-    this.chPhase = 0;
+    this.chRe = 1; this.chIm = 0; this.chCos = 1; this.chSin = 0;
     this.driveK = 1; this.drivePre = 1; this.driveNorm = 1;
     this.chRate = 0.6; this.chDepth = 0.3;
     this.roomSize = 0.84;
@@ -402,9 +439,10 @@ class BassFx {
     for (const guard of Object.values(this.headroom)) guard.reset();
     this.delayFeedbackGuard.reset();
     this.driveColorL.reset(); this.driveColorR.reset(); this.comp.reset(); this.ott.reset(); this.eq.reset();
-    for (const o of [this.osL, this.osR]) { o.u1.reset(); o.u2.reset(); o.d2.reset(); o.d1.reset(); }
+    for (const o of [this.osL, this.osR]) { o.u1.reset(); o.u2.reset(); o.u3.reset(); o.d3.reset(); o.d2.reset(); o.d1.reset(); }
+    this.driveMonoReady = false; this.driveMonoSkipped = false;
     this.lim.reset();
-    this.chPhase = 0;
+    this.chRe = 1; this.chIm = 0;
     this.chunkPos = 0;
     this.snapRamps();
     this.driveGated = false; this.chorusGated = false; this.delayGated = false; this.verbGated = false;
@@ -483,14 +521,19 @@ class BassFx {
       this.driveNorm = 1 / (this.drivePre * Math.tanh(this.driveK));
       this.chRate = this.chRateR.cur;
       this.chDepth = this.chDepthR.cur;
+      const w = (2 * Math.PI * this.chRate) / this.sr;
+      this.chCos = Math.cos(w);
+      this.chSin = Math.sin(w);
     }
     if (verbMoved || force) {
       // SIZE maps to roomsize/decay — a longer, brighter tail. Unlike the
       // ConvolverNode this replaces there is no buffer to re-render, so the
       // tail stays continuous across a SIZE change.
+      // Sample-rate-invariant Freeverb comb damping (44.1 kHz reference).
       const size = this.verbSizeR.cur;
       this.roomSize = 0.7 + size * 0.28;
-      const damp = 0.4 - size * 0.2;
+      const damp441 = 0.4 - size * 0.2;
+      const damp = Math.pow(damp441, 44100 / this.sr);
       for (let i = 0; i < 8; i++) {
         this.combL[i].feedback = this.roomSize; this.combR[i].feedback = this.roomSize;
         this.combL[i].damp1 = damp; this.combR[i].damp1 = damp;
@@ -513,15 +556,17 @@ class BassFx {
   // per-sample form interleaved these six filters; each one still sees exactly
   // the same input sequence in the same order, so the result is bit-identical.
   driveSegment(o, src, at, m, dst) {
-    const inb = this.dvIn, up1 = this.dvUp1, up2 = this.dvUp2, dn2 = this.dvDn2;
+    const inb = this.dvIn, up1 = this.dvUp1, up2 = this.dvUp2, up3 = this.dvUp3, dn3 = this.dvDn3, dn2 = this.dvDn2;
     const pre = this.drivePre;
     for (let i = 0; i < m; i++) inb[i] = pre * src[at + i];
     o.u1.interpolateBlock(inb, 0, m, up1);
     o.u2.interpolateBlock(up1, 0, 2 * m, up2);
+    o.u3.interpolateBlock(up2, 0, 4 * m, up3);
     const color = o === this.osL ? this.driveColorL : this.driveColorR;
-    const k = this.driveK, norm = this.driveNorm, n4 = 4 * m;
-    for (let i = 0; i < n4; i++) up2[i] = color.shape(up2[i], k, norm);
-    o.d2.decimateBlock(up2, 2 * m, dn2, 0);
+    const k = this.driveK, norm = this.driveNorm, n8 = 8 * m;
+    for (let i = 0; i < n8; i++) up3[i] = color.shapeAdaa(up3[i], k, norm);
+    o.d3.decimateBlock(up3, 4 * m, dn3, 0);
+    o.d2.decimateBlock(dn3, 2 * m, dn2, 0);
     o.d1.decimateBlock(dn2, m, dst, 0);
   }
 
@@ -535,7 +580,7 @@ class BassFx {
     if (driveGate && !this.driveGated) {
       this.driveWet.snap(0); this.driveDry.snap(1);
       this.driveColorL.reset(); this.driveColorR.reset();
-      for (const o of [this.osL, this.osR]) { o.u1.reset(); o.u2.reset(); o.d2.reset(); o.d1.reset(); }
+      for (const o of [this.osL, this.osR]) { o.u1.reset(); o.u2.reset(); o.u3.reset(); o.d3.reset(); o.d2.reset(); o.d1.reset(); }
     }
     if (chorusGate && !this.chorusGated) {
       this.chWet.snap(0); this.chDry.snap(1);
@@ -595,7 +640,14 @@ class BassFx {
       for (let i = 0; i < n; i++) if (L[i] !== R[i]) { monoIn = false; break; }
     }
     const monoDrive = monoIn && this.driveMonoReady;
-    // A short block cannot refill the deepest history (24 base samples), so it
+    if (!monoDrive && this.driveMonoSkipped) {
+      this.osR.u1.copyFrom(this.osL.u1); this.osR.u2.copyFrom(this.osL.u2); this.osR.u3.copyFrom(this.osL.u3);
+      this.osR.d3.copyFrom(this.osL.d3); this.osR.d2.copyFrom(this.osL.d2); this.osR.d1.copyFrom(this.osL.d1);
+      this.driveColorR.copyShapeFrom(this.driveColorL);
+      this.driveMonoSkipped = false;
+    }
+    if (monoDrive) this.driveMonoSkipped = true;
+    // A short block cannot refill the deepest history (39 base samples), so it
     // is never allowed to arm the fast path.
     this.driveMonoReady = monoIn && n >= 64;
 
@@ -604,7 +656,12 @@ class BassFx {
     while (pos < n) {
       // One coefficient chunk at a time, so the shaper's gains still step
       // exactly where the per-sample loop stepped them.
-      if (this.chunkPos === 0) this.updateCoefs(false);
+      if (this.chunkPos === 0) {
+        this.updateCoefs(false);
+        const inv = 0.5 * (3 - (this.chRe * this.chRe + this.chIm * this.chIm));
+        this.chRe *= inv;
+        this.chIm *= inv;
+      }
       const m = Math.min(FX_COEF_CHUNK - this.chunkPos, n - pos);
       this.chunkPos += m;
       if (this.chunkPos >= FX_COEF_CHUNK) this.chunkPos = 0;
@@ -641,14 +698,16 @@ class BassFx {
 
         // ---- chorus (two modulated taps, stereo) ----
         if (!this.chorusGated) {
-          this.chPhase += this.chRate / sr;
-          if (this.chPhase >= 1) this.chPhase -= 1;
-          const lfo = Math.sin(2 * Math.PI * this.chPhase);
+          const nre = this.chRe * this.chCos - this.chIm * this.chSin;
+          this.chIm = this.chRe * this.chSin + this.chIm * this.chCos;
+          this.chRe = nre;
+          const lfo = this.chIm;
           const depth = 0.0008 + this.chDepth * 0.0045;
           const mono = 0.5 * (l + r);
           this.chDl1.write(mono); this.chDl2.write(mono);
-          const c1 = this.chDl1.readHermite((0.012 + depth * lfo) * sr);
-          const c2 = this.chDl2.readHermite((0.017 - depth * 0.8 * lfo) * sr);
+          // +1 compensates for write() advancing w before readHermite().
+          const c1 = this.chDl1.readHermite((0.012 + depth * lfo) * sr + 1);
+          const c2 = this.chDl2.readHermite((0.017 - depth * 0.8 * lfo) * sr + 1);
           const wet = this.chWet.next(), dry = this.chDry.next();
           l = dry * l + wet * c1;
           r = dry * r + wet * c2;
@@ -667,8 +726,8 @@ class BassFx {
           const feedbackL = mono + fb * dRv;
           const feedbackR = this.dlDamp.process(fb * dLv);
           const feedbackGain = this.delayFeedbackGuard.gainFor(feedbackL, feedbackR);
-          dlL.write(feedbackL * feedbackGain);
-          dlR.write(feedbackR * feedbackGain);
+          dlL.write(flushDenormal(feedbackL * feedbackGain));
+          dlR.write(flushDenormal(feedbackR * feedbackGain));
           const wet = this.dlWet.next(), dry = this.dlDry.next();
           if (this.echoMetering) {
             this.echoEnergy[1] += (wet * dLv) * (wet * dLv);
@@ -709,6 +768,17 @@ class BassFx {
       if (this.echoMetering) this.echoSamples += m;
       if (this.reverbMetering) this.reverbSamples += m;
       pos += m;
+    }
+
+    // Defensive denormal flush for recursive FX states (JS has no hardware FTZ/DAZ).
+    this.dlDamp.z1 = flushDenormal(this.dlDamp.z1); this.dlDamp.z2 = flushDenormal(this.dlDamp.z2);
+    this.dcL.z1 = flushDenormal(this.dcL.z1); this.dcL.z2 = flushDenormal(this.dcL.z2);
+    this.dcR.z1 = flushDenormal(this.dcR.z1); this.dcR.z2 = flushDenormal(this.dcR.z2);
+    if (!this.verbGated) {
+      for (let c = 0; c < 8; c++) {
+        this.combL[c].filt = flushDenormal(this.combL[c].filt);
+        this.combR[c].filt = flushDenormal(this.combR[c].filt);
+      }
     }
 
     // Keep the skipped oversampler in step, so the moment the channels diverge
@@ -786,7 +856,13 @@ class BassProcessor extends AudioWorkletProcessor {
     this.nSub = 0;
     this.osL = makeDriveOs(); this.osR = makeDriveOs(); this.adaaMix = 0;
     this.ftype = 1; this.twoPole = true;
-    this.k1 = 0; this.k2 = 0;
+    this.k1 = 0; this.k2 = 0; this.k1Prev = -1; this.fltSoftSat = false;
+    // 3 ms equal-power filter-type crossfade matching BassEngine.cpp (J2).
+    this.xfLen = Math.max(8, Math.round(0.003 * sampleRate));
+    this.fltXfPos = 1 << 30;
+    this.svfOld = new Float64Array(8);
+    this.ftypeOld = 1; this.twoPoleOld = true;
+    this.fxL = new Float32Array(128); this.fxR = new Float32Array(128);
     this.accSm = 0; // ramped accent amount (0..1)
     this.gainSm = -1; // slewed amp gain (-1 = new note from silence)
     this.lfoClock = new LfoClock();
@@ -827,6 +903,10 @@ class BassProcessor extends AudioWorkletProcessor {
         if (this.ampStage === 0 && !this.gate && this.ampSm < 1e-4) {
           const c = Math.max(20, Math.min(sampleRate * 0.45, this.p['flt.cut'] || 340));
           this.cutSm = c; this.cutPrev = c; this.cutLog2Sm = Math.log2(c);
+          this.ftype = this.p['flt.type'] | 0;
+          this.twoPole = this.ftype === 1;
+          this.fltXfPos = 1 << 30;
+          this.k1Prev = -1;
         }
         this.fxDirty = true;
         this.fxSnap = true; // a patch load is not a 15 ms glide
@@ -1231,6 +1311,7 @@ class BassProcessor extends AudioWorkletProcessor {
       this.semi = semi;
       this.accSm = 0;
       this.gainSm = this.vel * 0.9;
+      this.k1Prev = -1;
       const ti = this.p['osc.table'] | 0;
       const tblSize = this.tables[ti]?.size > 0 ? this.tables[ti].size : 2048;
       this.phases.fill(0.5 * tblSize);
@@ -1282,6 +1363,8 @@ class BassProcessor extends AudioWorkletProcessor {
     this.fenvT = 1e9;
     this.svf.fill(0); resetDriveOs(this.osL); resetDriveOs(this.osR); this.adaaMix = 0;
     this.posSm = -1; this.cutSm = 0; this.cutPrev = -1; this.cutLog2Sm = -1e9;
+    this.k1Prev = -1; this.fltSoftSat = false;
+    this.fltXfPos = 1 << 30; this.svfOld.fill(0);
     this.accSm = 0; this.gainSm = -1;
     this.phases.fill(0);
     this.subPhase = 0; this.subIncPrev = -1;
@@ -1401,7 +1484,8 @@ class BassProcessor extends AudioWorkletProcessor {
     if (!(level >= 1e-5)) return false;
 
     const uni = Math.max(1, Math.min(MAXUNI, p['osc.unison'] | 0));
-    const det = p['osc.detune'];
+    let det = p['osc.detune'];
+    det = Number.isFinite(det) ? Math.min(1, Math.max(0, det)) : 0;
     const spr = Math.min(1, Math.max(0, p['osc.spread']));
 
     const pos = Math.min(1, Math.max(0, p['osc.pos']));
@@ -1413,9 +1497,18 @@ class BassProcessor extends AudioWorkletProcessor {
     this.ft = posF - f0;
 
     const cps = freq / sampleRate;
-    const maxRatio = Math.pow(2, (Math.abs(det) * 50) / 1200);
+    const maxRatio = Math.pow(2, (det * 50) / 1200);
+    // Cover the larger of inc0 (previous sub-block) and inc1 (this sub-block)
+    // across the 16-sample ramp so downward slides never alias.
+    let maxInc = cps * maxRatio * table.size;
+    if (this.havePrev && this.pUni === uni) {
+      for (let u = 0; u < uni; u++) {
+        if (this.pIncs[u] > maxInc) maxInc = this.pIncs[u];
+      }
+    }
+    const mipCps = maxInc / table.size;
     const W = 0.07;
-    const mipF = Math.log2((cps * maxRatio * 1024) / 0.475);
+    const mipF = Math.log2((mipCps * 1024) / 0.475);
     let mip = 0, mipBlend = 0;
     if (mipF > 0) {
       mip = Math.min(table.mips - 1, Math.ceil(mipF));
@@ -1547,10 +1640,38 @@ class BassProcessor extends AudioWorkletProcessor {
         ph += inc; if (ph >= 1) ph -= 1;
       }
     } else {
-      for (let i = 0; i < n; i++) {
-        const v = Math.sin(ph * 2 * Math.PI) * gain * 1.2;
-        tmpL[off + i] += v; tmpR[off + i] += v;
-        ph += inc0 + dInc * i; if (ph >= 1) ph -= 1;
+      const scale = gain * 1.2;
+      const ang0 = ph * 2 * Math.PI;
+      let re = Math.cos(ang0), im = Math.sin(ang0);
+      if (Math.abs(dInc) < 1e-12) {
+        const w = inc0 * 2 * Math.PI;
+        const cw = Math.cos(w), sw = Math.sin(w);
+        for (let i = 0; i < n; i++) {
+          const v = im * scale;
+          tmpL[off + i] += v; tmpR[off + i] += v;
+          const nre = re * cw - im * sw;
+          im = re * sw + im * cw;
+          re = nre;
+        }
+        ph += inc0 * n;
+        ph -= Math.floor(ph);
+      } else {
+        const w0 = inc0 * 2 * Math.PI;
+        const dw = dInc * 2 * Math.PI;
+        let cw = Math.cos(w0), sw = Math.sin(w0);
+        const cdw = Math.cos(dw), sdw = Math.sin(dw);
+        for (let i = 0; i < n; i++) {
+          const v = im * scale;
+          tmpL[off + i] += v; tmpR[off + i] += v;
+          const nre = re * cw - im * sw;
+          im = re * sw + im * cw;
+          re = nre;
+          const ncw = cw * cdw - sw * sdw;
+          sw = cw * sdw + sw * cdw;
+          cw = ncw;
+        }
+        ph += inc0 * n + dInc * (0.5 * n * (n - 1));
+        ph -= Math.floor(ph);
       }
     }
     this.subPhase = ph;
@@ -1597,7 +1718,7 @@ class BassProcessor extends AudioWorkletProcessor {
     if (this.fenvT < att) env = this.fenvT / att;
     else env = Math.exp(-4.5 * (this.fenvT - att) / dec0);
     env *= 1 + accBoost0;
-    this.fenvVal = env;
+    this.fenvVal = flushDenormal(env);
 
     const lfo = (this.playing || this.clip) ? this.lfoValue() * Math.min(1, Math.max(0, p['lfo.depth'])) : 0;
     const track = Math.min(1, Math.max(0, p['flt.track']));
@@ -1637,52 +1758,85 @@ class BassProcessor extends AudioWorkletProcessor {
     this.cutPrev = this.cutSm;
     this.curCut = this.nSub > 0 ? this.cutSub[this.nSub - 1] : this.cutSm;
     const res = Math.min(0.999, Math.max(0, p['flt.res']));
+    this.fltSoftSat = res > 0.96;
 
     const ftype = p['flt.type'] | 0;
+    const twoPole = ftype === 1;
     if (ftype !== this.ftype) {
-      // A type switch changes what the states mean — the LP24 second stage in
-      // particular keeps ringing into the new response. Start clean.
-      this.svf.fill(0);
-      resetDriveOs(this.osL); resetDriveOs(this.osR); this.adaaMix = 0;
+      // 3 ms equal-power crossfade matching BassEngine.cpp (J2): keep the old
+      // filter running on a copy of the SVF state instead of wiping live state.
+      if (this.ampStage !== 0) {
+        this.svfOld.set(this.svf);
+        this.ftypeOld = this.ftype;
+        this.twoPoleOld = this.twoPole;
+        this.fltXfPos = 0;
+      }
+      // Clear the dormant LP24 second stage as it re-engages (B8).
+      if (twoPole && !this.twoPole) {
+        this.svf[4] = this.svf[5] = this.svf[6] = this.svf[7] = 0;
+      }
+      if (twoPole !== this.twoPole) this.k1Prev = -1;
     }
     this.ftype = ftype;
-    this.twoPole = ftype === 1;
-    if (this.twoPole) {
-      // Finding B3. LP24 used to cascade two stages with the SAME k, so the
-      // peak at fc was (1/k)^2 — two coincident resonances — and with
-      // k = 2 - 1.93*res bottoming out at 0.071 the filter reached only
-      // Q ~= 14 and never rang, while the bottom quarter of the knob did
-      // nothing at all. The resonance now lives in stage 1 alone and stage 2
-      // stays critically damped. k1*k2 = (2 - 1.93*resT)^2, so the peak
-      // magnitude at fc is the old one to within 0.03 dB up to res = 0.9 and
-      // existing patches keep their timbre; above that the single resonant
-      // stage's Q climbs from 14 to ~470 and the filter sings.
-      // Lockstep with juce/source/dsp/Engine.cpp:751-754.
-      const r2 = res * res;
-      const resT = res + 0.0035 * r2 * r2;
-      const kk = 2 - 1.93 * resT;
-      this.k1 = Math.max(0.002, 0.5 * kk * kk);
-      this.k2 = 2;
-    } else {
-      this.k1 = 2 - 1.93 * res; // SVF coefficients are per sub-block, in runFilter
-      this.k2 = this.k1;
-    }
+    this.twoPole = twoPole;
+    // Finding B3: LP24 puts resonance in stage 1 alone with a critically
+    // damped stage 2; one-pole-pair types keep k = 2 - 1.93*res.
+    this.k1 = resToK1(res, twoPole);
+    this.k2 = twoPole ? 2 : this.k1;
   }
 
-  // One Cytomic SVF stage over buf[at, at+m). mode 0 = LP, 2 = BP, 3 = notch,
-  // anything else = HP. The type test is hoisted out of the sample loop.
-  svfStage(buf, at, m, o1, a1, a2, a3, k1, mode) {
-    const F = this.svf;
+  // One Cytomic SVF stage over buf[at, at+m). Matches BASS_FILTER_TYPES:
+  // mode 0 = LP (LP12 / LP24), 2 = BP12, 3 = HP12, 4 (default) = NOTCH.
+  // The type test is hoisted out of the sample loop.
+  svfStage(F, buf, at, m, o1, a1, a2, a3, k1, mode, softSat) {
     let ic1 = F[o1], ic2 = F[o1 + 1];
     const end = at + m;
-    if (mode === 0) {
+    if (softSat) {
+      if (mode === 0) {
+        for (let i = at; i < end; i++) {
+          const x = buf[i];
+          const v3 = x - ic2;
+          const v1 = a1 * ic1 + a2 * v3;
+          const v2 = ic2 + a2 * ic1 + a3 * v3;
+          ic1 = softLimitSvf(2 * v1 - ic1); ic2 = softLimitSvf(2 * v2 - ic2);
+          buf[i] = v2; // LP
+        }
+      } else if (mode === 2) {
+        for (let i = at; i < end; i++) {
+          const x = buf[i];
+          const v3 = x - ic2;
+          const v1 = a1 * ic1 + a2 * v3;
+          const v2 = ic2 + a2 * ic1 + a3 * v3;
+          ic1 = softLimitSvf(2 * v1 - ic1); ic2 = softLimitSvf(2 * v2 - ic2);
+          buf[i] = k1 * v1; // BP
+        }
+      } else if (mode === 3) {
+        for (let i = at; i < end; i++) {
+          const x = buf[i];
+          const v3 = x - ic2;
+          const v1 = a1 * ic1 + a2 * v3;
+          const v2 = ic2 + a2 * ic1 + a3 * v3;
+          ic1 = softLimitSvf(2 * v1 - ic1); ic2 = softLimitSvf(2 * v2 - ic2);
+          buf[i] = x - k1 * v1 - v2; // HP
+        }
+      } else {
+        for (let i = at; i < end; i++) {
+          const x = buf[i];
+          const v3 = x - ic2;
+          const v1 = a1 * ic1 + a2 * v3;
+          const v2 = ic2 + a2 * ic1 + a3 * v3;
+          ic1 = softLimitSvf(2 * v1 - ic1); ic2 = softLimitSvf(2 * v2 - ic2);
+          buf[i] = x - k1 * v1; // NOTCH
+        }
+      }
+    } else if (mode === 0) {
       for (let i = at; i < end; i++) {
         const x = buf[i];
         const v3 = x - ic2;
         const v1 = a1 * ic1 + a2 * v3;
         const v2 = ic2 + a2 * ic1 + a3 * v3;
         ic1 = 2 * v1 - ic1; ic2 = 2 * v2 - ic2;
-        buf[i] = v2;
+        buf[i] = v2; // LP
       }
     } else if (mode === 2) {
       for (let i = at; i < end; i++) {
@@ -1691,7 +1845,7 @@ class BassProcessor extends AudioWorkletProcessor {
         const v1 = a1 * ic1 + a2 * v3;
         const v2 = ic2 + a2 * ic1 + a3 * v3;
         ic1 = 2 * v1 - ic1; ic2 = 2 * v2 - ic2;
-        buf[i] = k1 * v1;
+        buf[i] = k1 * v1; // BP
       }
     } else if (mode === 3) {
       for (let i = at; i < end; i++) {
@@ -1700,7 +1854,7 @@ class BassProcessor extends AudioWorkletProcessor {
         const v1 = a1 * ic1 + a2 * v3;
         const v2 = ic2 + a2 * ic1 + a3 * v3;
         ic1 = 2 * v1 - ic1; ic2 = 2 * v2 - ic2;
-        buf[i] = x - k1 * v1 - v2;
+        buf[i] = x - k1 * v1 - v2; // HP
       }
     } else {
       for (let i = at; i < end; i++) {
@@ -1709,17 +1863,48 @@ class BassProcessor extends AudioWorkletProcessor {
         const v1 = a1 * ic1 + a2 * v3;
         const v2 = ic2 + a2 * ic1 + a3 * v3;
         ic1 = 2 * v1 - ic1; ic2 = 2 * v2 - ic2;
-        buf[i] = x - k1 * v1;
+        buf[i] = x - k1 * v1; // NOTCH
       }
     }
-    F[o1] = ic1; F[o1 + 1] = ic2;
+    F[o1] = flushDenormal(ic1); F[o1 + 1] = flushDenormal(ic2);
+  }
+
+  svfChain(bufL, bufR, n, ftype, twoPole, k1Start, k1End, k2, F, mono, softSat) {
+    const mode = ftype === 1 ? 0 : ftype;
+    const chans = mono ? 1 : 2;
+    const invN = n > 0 ? 1 / n : 0;
+    for (let at = 0; at < n; at += FLT_SUB) {
+      const m = Math.min(FLT_SUB, n - at);
+      const e = at + m;
+      const k1 = k1Start + (k1End - k1Start) * (e * invN);
+      const cut = this.cutSub[Math.min((at / FLT_SUB) | 0, this.nSub - 1)];
+      const gC = Math.tan((Math.PI * cut) / sampleRate);
+      const a1 = 1 / (1 + gC * (gC + k1));
+      const a2 = gC * a1, a3 = gC * a2;
+      for (let ch = 0; ch < chans; ch++) {
+        this.svfStage(F, ch === 0 ? bufL : bufR, at, m, ch * 2, a1, a2, a3, k1, mode, softSat);
+      }
+      if (twoPole) {
+        // Stage 2 carries no resonance (B3), so it needs its own coefficients.
+        const b1 = 1 / (1 + gC * (gC + k2));
+        const b2 = gC * b1, b3 = gC * b2;
+        for (let ch = 0; ch < chans; ch++) {
+          this.svfStage(F, ch === 0 ? bufL : bufR, at, m, 4 + ch * 2, b1, b2, b3, k2, 0, false);
+        }
+      }
+    }
+    if (mono) {
+      // Keep the unused channel's state in step, so a later switch to a spread
+      // patch starts from the same place instead of stale numbers.
+      bufR.set(bufL.subarray(0, n));
+      F[2] = F[0]; F[3] = F[1]; F[6] = F[4]; F[7] = F[5];
+    }
   }
 
   // ADAA lcosh drive, then the SVF. `mono` says the two input channels are
   // identical (uni 1 or spread 0): the right channel is then a copy, which
-  // halves the exp/log1p count. The cutoff ramps from the previous chunk's
-  // value and the coefficients are recomputed every FLT_SUB samples — holding
-  // one cutoff per chunk puts an audible step on every filter-env sweep.
+  // halves the exp/log1p count. The cutoff and resonance k1 ramp from the
+  // previous chunk's values and coefficients are recomputed every FLT_SUB samples.
   runFilter(inL, inR, outL, outR, drive, n, mono) {
     // Drive: 2x oversampled ADAA tanh. The stage is in the path only while the
     // saturator is active; at drive 0 it is a bit-exact copy.
@@ -1744,34 +1929,28 @@ class BassProcessor extends AudioWorkletProcessor {
     if (mono) copyDriveOs(osR, osL);
     this.adaaMix = active ? adaaTarget : 0;
 
-    const ftype = this.ftype;
-    const mode = ftype === 1 ? 0 : ftype;
-    const k1 = this.k1, k2 = this.k2;
-    const F = this.svf;
-    const chans = mono ? 1 : 2;
-    for (let at = 0; at < n; at += FLT_SUB) {
-      const m = Math.min(FLT_SUB, n - at);
-      const cut = this.cutSub[Math.min((at / FLT_SUB) | 0, this.nSub - 1)];
-      const gC = Math.tan((Math.PI * cut) / sampleRate);
-      const a1 = 1 / (1 + gC * (gC + k1));
-      const a2 = gC * a1, a3 = gC * a2;
-      for (let ch = 0; ch < chans; ch++) {
-        this.svfStage(ch === 0 ? outL : outR, at, m, ch * 2, a1, a2, a3, k1, mode);
-      }
-      if (this.twoPole) {
-        // Stage 2 carries no resonance (B3), so it needs its own coefficients.
-        const b1 = 1 / (1 + gC * (gC + k2));
-        const b2 = gC * b1, b3 = gC * b2;
-        for (let ch = 0; ch < chans; ch++) {
-          this.svfStage(ch === 0 ? outL : outR, at, m, 4 + ch * 2, b1, b2, b3, k2, 0);
-        }
-      }
+    const fade = this.fltXfPos < this.xfLen;
+    if (fade) {
+      this.fxL.set(outL.subarray(0, n));
+      if (!mono) this.fxR.set(outR.subarray(0, n));
     }
-    if (mono) {
-      // Keep the unused channel's state in step, so a later switch to a spread
-      // patch starts from the same place instead of stale numbers.
-      outR.set(outL.subarray(0, n));
-      F[2] = F[0]; F[3] = F[1]; F[6] = F[4]; F[7] = F[5];
+
+    const k1Start = this.k1Prev > 0 ? this.k1Prev : this.k1;
+    this.svfChain(outL, outR, n, this.ftype, this.twoPole, k1Start, this.k1, this.k2, this.svf, mono, this.fltSoftSat);
+    this.k1Prev = this.k1;
+
+    if (fade) {
+      const res = Math.min(0.999, Math.max(0, this.p['flt.res']));
+      const ok1 = resToK1(res, this.twoPoleOld);
+      const ok2 = this.twoPoleOld ? 2 : ok1;
+      this.svfChain(this.fxL, this.fxR, n, this.ftypeOld, this.twoPoleOld, ok1, ok1, ok2, this.svfOld, mono, this.fltSoftSat);
+      for (let i = 0; i < n; i++) {
+        const w = Math.min(1, (this.fltXfPos + i) / this.xfLen);
+        const gOld = Math.cos(w * Math.PI * 0.5), gNew = Math.sin(w * Math.PI * 0.5);
+        outL[i] = this.fxL[i] * gOld + outL[i] * gNew;
+        outR[i] = this.fxR[i] * gOld + outR[i] * gNew;
+      }
+      this.fltXfPos += n;
     }
   }
 
@@ -1790,6 +1969,8 @@ class BassProcessor extends AudioWorkletProcessor {
       L[off + i] += this.dcyL;
       R[off + i] += this.dcyR;
     }
+    this.dcyL = flushDenormal(this.dcyL);
+    this.dcyR = flushDenormal(this.dcyR);
   }
 
   renderVoice(L, R, off, n) {
@@ -1870,6 +2051,12 @@ class BassProcessor extends AudioWorkletProcessor {
       L[off + i] += yL;
       R[off + i] += yR;
     }
+    this.ampLevel = flushDenormal(this.ampLevel);
+    this.ampSm = flushDenormal(this.ampSm);
+    this.dcxL = flushDenormal(this.dcxL);
+    this.dcxR = flushDenormal(this.dcxR);
+    this.dcyL = flushDenormal(this.dcyL);
+    this.dcyR = flushDenormal(this.dcyR);
   }
 
   process(inputs, outputs) {

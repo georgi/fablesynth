@@ -39,6 +39,12 @@
 
 namespace fable {
 
+#ifndef FABLE_FLUSH_DENORMAL_DEFINED
+#define FABLE_FLUSH_DENORMAL_DEFINED
+inline double flushDenormal(double x) noexcept { return (std::abs(x) < 1.0e-24) ? 0.0 : x; }
+inline float flushDenormalf(float x) noexcept { return (std::abs(x) < 1.0e-24f) ? 0.0f : x; }
+#endif
+
 struct LabSettings {
     bool  crushOn = false;  float crushBits = 6, crushRate = 6000, crushChaos = 0.2f, crushMix = 1;
     bool  resoOn = false;   float resoNote = 48; int resoChord = 2; float resoDecay = 0.7f, resoMix = 0.5f;
@@ -67,58 +73,85 @@ inline double labGlitchBeats(int div) {
 
 namespace lab {
 constexpr double kPi = 3.141592653589793;
+constexpr double kLn2 = 0.6931471805599453;
+
+inline double lcosh(double z) noexcept {
+    const double a = std::abs(z);
+    return a + std::log1p(std::exp(-2.0 * a)) - kLn2;
+}
+
+// Overflow-safe first-order ADAA tanh saturator (0.5-sample linear group delay).
+struct AdaaTanh {
+    double xPrev = 0, fPrev = 0;
+    void reset() noexcept { xPrev = 0; fPrev = 0; }
+    double process(double x) noexcept {
+        if (!std::isfinite(x)) x = 0.0;
+        const double z = std::clamp(x, -100.0, 100.0);
+        const double f = lcosh(z);
+        const double dx = z - xPrev;
+        const double y = (std::abs(dx) > 1.0e-5) ? (f - fPrev) / dx : std::tanh(0.5 * (z + xPrev));
+        xPrev = z; fPrev = f;
+        return y;
+    }
+};
 
 struct Rng {
     uint32_t s = 0x9e3779b9u;
-    double uni() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (double)(s >> 8) * (1.0 / 16777216.0); }
-    double bi() { return uni() * 2.0 - 1.0; }
+    double uni() noexcept { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (double)(s >> 8) * (1.0 / 16777216.0); }
+    double bi() noexcept { return uni() * 2.0 - 1.0; }
 };
 
 // One-pole parameter smoother (20 ms), stepped per sample.
 struct Glide {
     double cur = 0, target = 0, coef = 0.001;
-    double next() { cur += (target - cur) * coef; return cur; }
-    void snap() { cur = target; }
+    double next() noexcept { cur += (target - cur) * coef; return cur; }
+    void snap() noexcept { cur = target; }
 };
 
 // RBJ biquad, transposed direct form II.
 struct Biquad {
     double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
-    void set(bool high, double hz, double q, double sr) {
-        const double w = 2 * kPi * hz / sr, c = std::cos(w), al = std::sin(w) / (2 * q), a0 = 1 + al;
+    void set(bool high, double hz, double q, double sr) noexcept {
+        const double fc = std::clamp(hz, 5.0, 0.49 * sr);
+        const double w = 2 * kPi * fc / sr, c = std::cos(w), al = std::sin(w) / (2 * q), a0 = 1 + al;
         const double k = high ? (1 + c) / 2 : (1 - c) / 2;
         b0 = k / a0; b1 = (high ? -2 * k : 2 * k) / a0; b2 = k / a0;
         a1 = -2 * c / a0; a2 = (1 - al) / a0;
     }
-    double process(double x) { const double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
-    void reset() { z1 = z2 = 0; }
+    double process(double x) noexcept {
+        const double y = b0 * x + z1;
+        z1 = flushDenormal(b1 * x - a1 * y + z2);
+        z2 = flushDenormal(b2 * x - a2 * y);
+        return y;
+    }
+    void reset() noexcept { z1 = z2 = 0; }
 };
 // Butterworth cascades: fourth order (two biquads) and eighth order (four).
 struct Butter4 {
     Biquad s1, s2;
-    void set(bool high, double hz, double sr) { s1.set(high, hz, 0.5411961001461970, sr); s2.set(high, hz, 1.3065629648763766, sr); }
-    double process(double x) { return s2.process(s1.process(x)); }
-    void reset() { s1.reset(); s2.reset(); }
+    void set(bool high, double hz, double sr) noexcept { s1.set(high, hz, 0.5411961001461970, sr); s2.set(high, hz, 1.3065629648763766, sr); }
+    double process(double x) noexcept { return s2.process(s1.process(x)); }
+    void reset() noexcept { s1.reset(); s2.reset(); }
 };
 struct Butter8 {
     std::array<Biquad, 4> s;
-    void set(bool high, double hz, double sr) {
+    void set(bool high, double hz, double sr) noexcept {
         static constexpr double q[4] = {0.5097955791041592, 0.6013448869350453, 0.8999762231364156, 2.5629154477415055};
         for (int i = 0; i < 4; ++i) s[(size_t)i].set(high, hz, q[i], sr);
     }
-    double process(double x) { for (auto& b : s) x = b.process(x); return x; }
-    void reset() { for (auto& b : s) b.reset(); }
+    double process(double x) noexcept { for (auto& b : s) x = b.process(x); return x; }
+    void reset() noexcept { for (auto& b : s) b.reset(); }
 };
 
 // Power-of-two circular float buffer addressed by absolute sample position.
 struct Ring {
     std::vector<float> b; long long mask = 0, w = 0;
     void prepare(int minSize) { int n = 1; while (n < minSize) n <<= 1; b.assign((size_t)n, 0.0f); mask = n - 1; w = 0; }
-    void clear() { std::fill(b.begin(), b.end(), 0.0f); w = 0; }
-    void write(double x) { b[(size_t)(w & mask)] = (float)x; ++w; }
-    double at(long long i) const { return b[(size_t)(i & mask)]; }
+    void clear() noexcept { std::fill(b.begin(), b.end(), 0.0f); w = 0; }
+    void write(double x) noexcept { b[(size_t)(w & mask)] = flushDenormalf((float)x); ++w; }
+    double at(long long i) const noexcept { return b[(size_t)(i & mask)]; }
     // 4-point Hermite at absolute position p (needs p-1 .. p+2 written).
-    double hermite(double p) const {
+    double hermite(double p) const noexcept {
         const double fl = std::floor(p); const long long i = (long long)fl; const double t = p - fl;
         const double y0 = at(i - 1), y1 = at(i), y2 = at(i + 1), y3 = at(i + 2);
         const double c1 = 0.5 * (y2 - y0), c2 = y0 - 2.5 * y1 + 2 * y2 - 0.5 * y3, c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
@@ -131,7 +164,7 @@ struct Ring {
 struct SincTable {
     static constexpr int kHalf = 8, kRes = 512;
     std::vector<double> h;
-    static double bessel0(double x) {
+    static double bessel0(double x) noexcept {
         double sum = 1, term = 1;
         for (int k = 1; k < 50; ++k) { term *= (x / (2 * k)) * (x / (2 * k)); sum += term; if (term < 1e-15 * sum) break; }
         return sum;
@@ -145,14 +178,14 @@ struct SincTable {
             h[(size_t)i] = sinc * bessel0(beta * std::sqrt(std::max(0.0, 1 - r * r))) / norm;
         }
     }
-    double tap(double x) const {
+    double tap(double x) const noexcept {
         x = std::abs(x) * kRes;
         const int i = (int)x; if (i >= kHalf * kRes) return 0;
         return h[(size_t)i] + (x - i) * (h[(size_t)i + 1] - h[(size_t)i]);
     }
     // Band-limited read at absolute position p. fc is the cutoff as a fraction
     // of Nyquist: 0.94 at normal speed, scaled by 1 / rate when reading faster.
-    double read(const Ring& r, double p, double fc) const {
+    double read(const Ring& r, double p, double fc) const noexcept {
         const int half = (int)std::ceil(kHalf / fc);
         const double fl = std::floor(p); const long long i0 = (long long)fl; const double frac = p - fl;
         double sum = 0;
@@ -162,11 +195,11 @@ struct SincTable {
 };
 
 // Loop delay for a damped comb that resonates exactly at hz: the integer
-// delay minus the damping one-pole's phase delay, corrected for the Hermite
-// read's own phase response (solved by fixed-point iteration).
-inline double combDelay(double hz, double sr, double damp) {
+// delay minus the damping one-pole's and ADAA1's (0.5 sample) phase delay,
+// corrected for the Hermite read's own phase response (fixed-point iteration).
+inline double combDelay(double hz, double sr, double damp) noexcept {
     const double w = 2 * kPi * hz / sr, b = 1 - damp;
-    const double tauLp = std::atan2(b * std::sin(w), 1 - b * std::cos(w)) / w;
+    const double tauLp = std::atan2(b * std::sin(w), 1 - b * std::cos(w)) / w + 0.5;
     double d = sr / hz - tauLp;
     for (int it = 0; it < 4; ++it) {
         const double t = std::ceil(d) - d; // Hermite fraction at the read position
@@ -186,17 +219,17 @@ struct Hilbert {
     static constexpr double kb[4] = {0.4021921162426 * 0.4021921162426, 0.8561710882420 * 0.8561710882420,
                                      0.9722909545651 * 0.9722909545651, 0.9952884791278 * 0.9952884791278};
     double xa[4][2] {}, ya[4][2] {}, xb[4][2] {}, yb[4][2] {}, delayed = 0;
-    void reset() { *this = Hilbert{}; }
-    static double chain(const double* k, double (*xs)[2], double (*ys)[2], double x) {
+    void reset() noexcept { *this = Hilbert{}; }
+    static double chain(const double* k, double (*xs)[2], double (*ys)[2], double x) noexcept {
         for (int i = 0; i < 4; ++i) {
-            const double y = k[i] * (x + ys[i][1]) - xs[i][1];
-            xs[i][1] = xs[i][0]; xs[i][0] = x;
+            const double y = flushDenormal(k[i] * (x + ys[i][1]) - xs[i][1]);
+            xs[i][1] = xs[i][0]; xs[i][0] = flushDenormal(x);
             ys[i][1] = ys[i][0]; ys[i][0] = y;
             x = y;
         }
         return x;
     }
-    void process(double x, double& re, double& im) {
+    void process(double x, double& re, double& im) noexcept {
         re = delayed; delayed = chain(ka, xa, ya, x);
         im = chain(kb, xb, yb, x);
     }
@@ -205,13 +238,15 @@ struct Hilbert {
 
 class LabFx {
 public:
-    static constexpr int kCoefChunk = 32; // SHIFT band limits follow its glide at this rate
+    static constexpr int kCoefChunk = 32; // SHIFT & SPRAY filter cutoffs follow their glide at this rate
 
     void prepare(double sampleRate) {
         sr_ = sampleRate;
         const double glide = 1.0 - std::exp(-1.0 / (0.02 * sr_));
         for (auto* w : wets()) w->coef = glide;
         for (auto* g : glides()) g->coef = glide;
+        resoDelayCoef_ = 1.0 - std::exp(-1.0 / (0.0139 * sr_));
+        resoDamp_ = 1.0 - std::pow(1.0 - kDamp48, 48000.0 / sr_);
         sinc_.build();
         for (auto& c : combs_) c.ring.prepare((int)(sr_ / 30.0) + 8);
         for (auto& s : shift_) s.ring.prepare((int)(sr_ * 0.4) + 8);
@@ -221,19 +256,22 @@ public:
         fade_ = std::max(8.0, std::round(0.002 * sr_));
         gateStep_ = 1.0 / (0.006 * sr_);
         sprayCut_ = -1;
+        sprayCutPrimed_ = false;
         setParams(settings_, patchBpm_);
         reset();
     }
 
-    void reset() {
+    void reset() noexcept {
         for (auto* w : wets()) { w->cur = 0; w->cleared = true; }
         clearCrush(); clearReso(); clearShift(); clearSpray(); clearGlitch();
         beat_ = 0;
         for (auto* g : glides()) g->snap();
         for (auto& c : combs_) c.d = c.target;
+        sprayCut_ = std::exp2(sprayCutLog_.cur);
+        sprayLp_.set(false, sprayCut_, sr_);
     }
 
-    void setParams(const LabSettings& s, double bpm) {
+    void setParams(const LabSettings& s, double bpm) noexcept {
         settings_ = s; patchBpm_ = bpm;
         if (tempoOverride_ > 0) bpm = tempoOverride_;
         bpm_ = std::clamp(std::isfinite(bpm) && bpm > 1 ? bpm : 120.0, 40.0, 300.0);
@@ -250,7 +288,7 @@ public:
         const double maxDelay = (double)combs_[0].ring.b.size() - 8;
         for (size_t i = 0; i < combs_.size(); ++i) {
             const double hz = 440.0 * std::exp2((std::clamp((double)s.resoNote, 24.0, 84.0) + chord[i] - 69.0) / 12.0);
-            combs_[i].target = std::clamp(lab::combDelay(hz, sr_, kDamp), 4.0, std::max(4.0, maxDelay));
+            combs_[i].target = std::clamp(lab::combDelay(hz, sr_, resoDamp_), 4.0, std::max(4.0, maxDelay));
         }
         resoFb_.target = 0.6 + 0.395 * std::clamp((double)s.resoDecay, 0.0, 1.0);
 
@@ -266,32 +304,38 @@ public:
         sprayNorm_ = 1.0 / std::sqrt(std::max(1.0, density * sprayLen_ / sr_));
         // The fastest grain (pitch plus scatter detune) sets the anti-alias cutoff.
         const double maxRatio = sprayRatio_ * std::exp2(std::clamp((double)s.sprayScatter, 0.0, 1.0) * 0.3 / 12.0);
-        const double cut = std::min(0.45, 0.45 / maxRatio) * sr_;
-        if (std::abs(cut - sprayCut_) > 1e-6) { sprayCut_ = cut; sprayLp_.set(false, cut, sr_); }
+        const double cut = std::clamp(std::min(0.45, 0.45 / maxRatio) * sr_, 5.0, 0.49 * sr_);
+        sprayCutLog_.target = std::log2(cut);
+        if (!sprayCutPrimed_) {
+            sprayCutLog_.snap();
+            sprayCut_ = cut;
+            sprayLp_.set(false, cut, sr_);
+            sprayCutPrimed_ = true;
+        }
     }
 
     // Host beat position at the start of the next process() call. Without
     // it GLITCH runs a free clock at the set tempo.
-    void setTransport(double ppq, bool playing) {
+    void setTransport(double ppq, bool playing) noexcept {
         synced_ = playing && std::isfinite(ppq);
         if (synced_) beat_ = ppq;
     }
     // Advance the free-running GLITCH clock across samples the owner skipped
     // while idle. A host-synced clock is set from the transport instead.
-    void advanceClock(double samples) { if (!synced_) beat_ += bpm_ / 60.0 / sr_ * samples; }
+    void advanceClock(double samples) noexcept { if (!synced_) beat_ += bpm_ / 60.0 / sr_ * samples; }
     // A session tempo (SQ-4) that wins over the patch tempo; <= 0 clears.
-    void setTempoOverride(double bpm) {
+    void setTempoOverride(double bpm) noexcept {
         const double next = std::isfinite(bpm) && bpm > 1 ? bpm : 0.0;
         if (std::abs(next - tempoOverride_) > 1e-9) { tempoOverride_ = next; setParams(settings_, patchBpm_); }
     }
 
     // True while any stage is audible or still has state to clear.
-    bool active() const {
+    bool active() const noexcept {
         for (const auto* w : wetsConst()) if (w->live() || !w->cleared) return true;
         return false;
     }
 
-    void processSample(float& l, float& r) {
+    void processSample(float& l, float& r) noexcept {
         double x = l, y = r;
         stage(crushWet_, x, y, &LabFx::crush, &LabFx::clearCrush);
         stage(resoWet_, x, y, &LabFx::reso, &LabFx::clearReso);
@@ -303,16 +347,16 @@ public:
     }
 
 private:
-    static constexpr double kDamp = 0.65; // RESO loop damping (one-pole coefficient)
+    static constexpr double kDamp48 = 0.65; // RESO loop damping at 48 kHz (SR-scaled in prepare)
 
     struct Wet {
         double cur = 0, target = 0, coef = 0.001;
         bool cleared = true;
-        bool live() const { return target > 0.0 || cur > 1.0e-5; }
+        bool live() const noexcept { return target > 0.0 || cur > 1.0e-5; }
     };
-    using StageFn = void (LabFx::*)(double&, double&);
-    using ClearFn = void (LabFx::*)();
-    void stage(Wet& w, double& l, double& r, StageFn run, ClearFn clear) {
+    using StageFn = void (LabFx::*)(double&, double&) noexcept;
+    using ClearFn = void (LabFx::*)() noexcept;
+    void stage(Wet& w, double& l, double& r, StageFn run, ClearFn clear) noexcept {
         if (w.live()) {
             w.cleared = false;
             w.cur += (w.target - w.cur) * w.coef;
@@ -323,18 +367,18 @@ private:
             w.cur = 0; w.cleared = true; (this->*clear)();
         }
     }
-    std::array<Wet*, 5> wets() { return {&crushWet_, &resoWet_, &shiftWet_, &sprayWet_, &glitchWet_}; }
-    std::array<const Wet*, 5> wetsConst() const { return {&crushWet_, &resoWet_, &shiftWet_, &sprayWet_, &glitchWet_}; }
-    std::array<lab::Glide*, 6> glides() { return {&crushBits_, &crushRate_, &resoFb_, &shiftHz_, &shiftFb_, &shiftSpread_}; }
+    std::array<Wet*, 5> wets() noexcept { return {&crushWet_, &resoWet_, &shiftWet_, &sprayWet_, &glitchWet_}; }
+    std::array<const Wet*, 5> wetsConst() const noexcept { return {&crushWet_, &resoWet_, &shiftWet_, &sprayWet_, &glitchWet_}; }
+    std::array<lab::Glide*, 7> glides() noexcept { return {&crushBits_, &crushRate_, &resoFb_, &shiftHz_, &shiftFb_, &shiftSpread_, &sprayCutLog_}; }
 
     // ---- CRUSH ----
-    double quantize(double x, double steps) {
+    double quantize(double x, double steps) noexcept {
         double y = std::round(x * steps) / steps;
         const double chaos = settings_.crushChaos;
         if (chaos > 0 && rng_.uni() < chaos * 0.15) y += (rng_.uni() < 0.5 ? -1.0 : 1.0) / steps;
         return std::clamp(y, -1.0, 1.0);
     }
-    void crush(double& l, double& r) {
+    void crush(double& l, double& r) noexcept {
         const double bits = crushBits_.next(), inc = crushRate_.next() / sr_;
         double outL = crushL_, outR = crushR_;
         crushPhase_ += inc;
@@ -353,52 +397,52 @@ private:
         crushPrevL_ = l; crushPrevR_ = r;
         l = outL; r = outR;
     }
-    void clearCrush() { crushPhase_ = 1.0; crushL_ = crushR_ = crushPrevL_ = crushPrevR_ = 0; }
+    void clearCrush() noexcept { crushPhase_ = 1.0; crushL_ = crushR_ = crushPrevL_ = crushPrevR_ = 0; }
 
     // ---- RESO ----
-    struct Comb { lab::Ring ring; double lp = 0, d = 100, target = 100; };
-    void reso(double& l, double& r) {
+    struct Comb { lab::Ring ring; lab::AdaaTanh sat; double lp = 0, d = 100, target = 100; };
+    void reso(double& l, double& r) noexcept {
         const double x = 0.5 * (l + r), g = resoFb_.next();
         // Energy-normalized excitation keeps long resonances audible.
         const double excitation = std::sqrt(1.0 - g * g);
         std::array<double, 4> out {};
         for (size_t i = 0; i < combs_.size(); ++i) {
             auto& c = combs_[i];
-            c.d += (c.target - c.d) * 0.0015;
+            c.d += (c.target - c.d) * resoDelayCoef_;
             const double y = c.ring.hermite((double)c.ring.w - c.d);
-            c.lp += kDamp * (y - c.lp);
-            c.ring.write(std::tanh(x * excitation + g * c.lp));
+            c.lp = flushDenormal(c.lp + resoDamp_ * (y - c.lp));
+            c.ring.write(c.sat.process(x * excitation + g * c.lp));
             out[i] = y;
         }
         l = 0.5 * (out[0] + out[2] + 0.5 * (out[1] + out[3]));
         r = 0.5 * (out[1] + out[3] + 0.5 * (out[0] + out[2]));
     }
-    void clearReso() { for (auto& c : combs_) { c.ring.clear(); c.lp = 0; c.d = c.target; } }
+    void clearReso() noexcept { for (auto& c : combs_) { c.ring.clear(); c.sat.reset(); c.lp = 0; c.d = c.target; } }
 
     // ---- SHIFT ----
     struct ShiftChannel {
-        lab::Ring ring; lab::Hilbert hilbert; lab::Butter8 lp, hp;
+        lab::Ring ring; lab::Hilbert hilbert; lab::Butter8 lp, hp; lab::AdaaTanh sat;
         double phase = 0, dcX = 0, dcY = 0, hz = 1e9;
     };
-    void tuneShift(ShiftChannel& c, double hz) {
+    void tuneShift(ShiftChannel& c, double hz) noexcept {
         // Band-limit so every shifted component stays inside (0, Nyquist).
         const double lpHz = std::clamp(0.47 * sr_ - std::max(0.0, hz), 500.0, 0.45 * sr_);
         const double hpHz = std::clamp(hz < 0 ? -hz * 1.05 : 20.0, 20.0, 0.4 * sr_);
         c.lp.set(false, lpHz, sr_); c.hp.set(true, hpHz, sr_);
         c.hz = hz;
     }
-    double shiftChannel(ShiftChannel& c, double x, double hz, double fb) {
+    double shiftChannel(ShiftChannel& c, double x, double hz, double fb) noexcept {
         const double fed = x + fb * c.ring.hermite((double)c.ring.w - shiftDelay_);
         double re, im;
         c.hilbert.process(c.hp.process(c.lp.process(fed)), re, im);
         c.phase += hz / sr_; c.phase -= std::floor(c.phase);
         const double a = 2.0 * lab::kPi * c.phase;
         const double y = re * std::cos(a) + im * std::sin(a); // upper sideband: +hz shifts up
-        c.dcY = y - c.dcX + dcCoef_ * c.dcY; c.dcX = y; // DC-blocked, soft-clipped feedback
-        c.ring.write(std::tanh(c.dcY));
+        c.dcY = flushDenormal(y - c.dcX + dcCoef_ * c.dcY); c.dcX = y; // DC-blocked, ADAA soft-clipped feedback
+        c.ring.write(c.sat.process(c.dcY));
         return y;
     }
-    void shift(double& l, double& r) {
+    void shift(double& l, double& r) noexcept {
         const double hz = shiftHz_.next(), fb = shiftFb_.next(), spread = shiftSpread_.next();
         const double hzR = hz * (1.0 - 2.0 * spread);
         if (--shiftTick_ <= 0) {
@@ -409,9 +453,9 @@ private:
         l = shiftChannel(shift_[0], l, hz, fb);
         r = shiftChannel(shift_[1], r, hzR, fb);
     }
-    void clearShift() {
+    void clearShift() noexcept {
         for (auto& c : shift_) {
-            c.ring.clear(); c.hilbert.reset(); c.lp.reset(); c.hp.reset();
+            c.ring.clear(); c.hilbert.reset(); c.lp.reset(); c.hp.reset(); c.sat.reset();
             c.phase = c.dcX = c.dcY = 0; c.hz = 1e9;
         }
         shiftTick_ = 0;
@@ -419,7 +463,7 @@ private:
 
     // ---- SPRAY ----
     struct Grain { bool on = false; double pos = 0, inc = 1, gl = 1, gr = 1; int len = 1, age = 0; };
-    void spawnGrain() {
+    void spawnGrain() noexcept {
         for (auto& g : grains_) {
             if (g.on) continue;
             const double scatter = settings_.sprayScatter;
@@ -437,7 +481,16 @@ private:
             return;
         }
     }
-    void spray(double& l, double& r) {
+    void spray(double& l, double& r) noexcept {
+        const double cutLog = sprayCutLog_.next();
+        if (--sprayTick_ <= 0) {
+            sprayTick_ = kCoefChunk;
+            const double nextCut = std::exp2(cutLog);
+            if (std::abs(nextCut - sprayCut_) > 0.01) {
+                sprayCut_ = nextCut;
+                sprayLp_.set(false, sprayCut_, sr_);
+            }
+        }
         spray_.write(sprayLp_.process(0.5 * (l + r)));
         if (--sprayCountdown_ <= 0) {
             spawnGrain();
@@ -454,21 +507,30 @@ private:
         }
         l = ol * sprayNorm_; r = orr * sprayNorm_;
     }
-    void clearSpray() {
+    void clearSpray() noexcept {
         spray_.clear(); sprayLp_.reset();
         for (auto& g : grains_) g.on = false;
         sprayCountdown_ = 0;
+        sprayTick_ = 0;
     }
 
     // ---- GLITCH ----
     // A read head is the live input or a band-limited read of the record.
     struct Head { bool live = true; double pos = 0, rate = 1; };
-    double readHead(const Head& h, int ch, double dry) const {
+    double readHead(const Head& h, int ch, double dry) const noexcept {
         if (h.live) return dry;
-        return sinc_.read(glitch_[(size_t)ch], h.pos, 0.94 * std::min(1.0, 1.0 / h.rate));
+        const double fc = 0.94 * std::min(1.0, 1.0 / h.rate);
+        const int half = (int)std::ceil((double)lab::SincTable::kHalf / fc);
+        const auto& ring = glitch_[(size_t)ch];
+        // Causal lookahead guard: keep floor(p) + half <= ring.w - 1 so fast
+        // re-pitching on short slices never overtakes the write head.
+        const double maxP = (double)(ring.w - 1 - half);
+        const double minP = (double)(ring.w - (long long)ring.b.size() + half);
+        const double p = std::clamp(h.pos, minP, maxP);
+        return sinc_.read(ring, p, fc);
     }
-    void spliceTo(const Head& next) { tail_ = head_; head_ = next; xfade_ = (int)fade_; }
-    void glitch(double& l, double& r) {
+    void spliceTo(const Head& next) noexcept { tail_ = head_; head_ = next; xfade_ = (int)fade_; }
+    void glitch(double& l, double& r) noexcept {
         const double now = (double)glitch_[0].w;
         glitch_[0].write(l); glitch_[1].write(r);
         const long period = (long)std::floor(beat_ / 2.0); // decide every half bar
@@ -511,7 +573,7 @@ private:
         const double a = std::sin(glitchGate_ * 0.5 * lab::kPi), b = std::cos(glitchGate_ * 0.5 * lab::kPi);
         l = a * hl + b * l; r = a * hr + b * r;
     }
-    void clearGlitch() {
+    void clearGlitch() noexcept {
         for (auto& g : glitch_) g.clear();
         head_ = tail_ = Head{}; xfade_ = 0;
         glitchActive_ = false; glitchGate_ = 0; glitchPeriod_ = -1; glitchPos_ = 0; glitchRepeat_ = 0;
@@ -520,6 +582,7 @@ private:
     double sr_ = 48000, bpm_ = 120, beat_ = 0, patchBpm_ = 120, tempoOverride_ = 0;
     bool synced_ = false; // beat_ follows the host transport
     double dcCoef_ = 0.997, fade_ = 96, gateStep_ = 0.003;
+    double resoDelayCoef_ = 0.0015, resoDamp_ = 0.65;
     LabSettings settings_;
     lab::Rng rng_;
     lab::SincTable sinc_;
@@ -534,7 +597,9 @@ private:
     double shiftDelay_ = 6000; int shiftTick_ = 0;
 
     lab::Ring spray_; lab::Butter8 sprayLp_; std::array<Grain, 24> grains_;
+    lab::Glide sprayCutLog_;
     double sprayRatio_ = 2, sprayInterval_ = 4000, sprayLen_ = 4000, sprayCountdown_ = 0, sprayNorm_ = 1, sprayCut_ = -1;
+    int sprayTick_ = 0; bool sprayCutPrimed_ = false;
 
     std::array<lab::Ring, 2> glitch_;
     Head head_, tail_; int xfade_ = 0;

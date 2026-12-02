@@ -1043,7 +1043,7 @@ int main() {
                 for (int at = 0; at < pre; at += 32) e.render(L.data() + at, R.data() + at, 32);
                 if (mode > 0) e.params()[(size_t)pid] = to;
                 for (int at = pre; at < (int)L.size(); at += 32)
-                    e.render(L.data() + at, R.data() + at, 32);
+                    e.render(L.data() + at, R.data() + at, std::min(32, (int)L.size() - at));
                 worst = std::max(worst, maxDelta(L, pre - 1, pre + 8));
             }
             return worst;

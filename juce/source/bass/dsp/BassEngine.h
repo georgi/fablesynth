@@ -105,6 +105,7 @@ struct BassStep {
 class BassEngine {
 public:
     void prepare(double sampleRate);
+    void reset() noexcept;
 
     // Finding J3: message-thread publication. Builds the new set, publishes a
     // raw pointer to it, and parks the outgoing set on a retire list that only
@@ -115,22 +116,22 @@ public:
     // Called from setTables and from the editor timer; safe to call anywhere
     // except the audio thread.
     void collectRetiredTables();
-    size_t retiredTableSetCount() const { return retired_.size(); }
+    size_t retiredTableSetCount() const noexcept { return retired_.size(); }
 
     // ---- parameters (Finding J1) ----
     // These write the BLOCK TARGETS. The DSP reads a smoothed copy that the
     // render loop advances once per <=128-sample chunk; snapParams() jumps the
     // smoothed copy to the targets (prepare, program load, state restore).
-    void setParam(int id, float v) { if (autoPlayer_.hold(id, v)) return; target_[(size_t)id] = v; }
-    void setParams(const BassParamArray& p) { target_ = autoPlayer_.protect(p, target_); }
-    float automationValue(int id) const { return autoPlayer_.isHeld(id) ? target_[(size_t)id] : std::numeric_limits<float>::quiet_NaN(); }
-    bool holdAutomatedParam(int id, float value) { return autoPlayer_.hold(id, value); }
-    bool hasClipAutomation() const { return autoPlayer_.active(); }
-    bool takeAutomationFxDirty() { const bool dirty = autoFxDirty_; autoFxDirty_ = false; return dirty; }
+    void setParam(int id, float v) noexcept { if (autoPlayer_.hold(id, v)) return; target_[(size_t)id] = v; }
+    void setParams(const BassParamArray& p) noexcept { target_ = autoPlayer_.protect(p, target_); }
+    float automationValue(int id) const noexcept { return autoPlayer_.isHeld(id) ? target_[(size_t)id] : std::numeric_limits<float>::quiet_NaN(); }
+    bool holdAutomatedParam(int id, float value) noexcept { return autoPlayer_.hold(id, value); }
+    bool hasClipAutomation() const noexcept { return autoPlayer_.active(); }
+    bool takeAutomationFxDirty() noexcept { const bool dirty = autoFxDirty_; autoFxDirty_ = false; return dirty; }
     void setAutomationTrace(AutoPlayer::Trace trace, void* context) { autoPlayer_.setTrace(trace, context); }
-    size_t automationCapacity() const { return autoPlayer_.capacity(); }
-    BassParamArray& params() { return target_; }
-    void snapParams() {
+    size_t automationCapacity() const noexcept { return autoPlayer_.capacity(); }
+    BassParamArray& params() noexcept { return target_; }
+    void snapParams() noexcept {
         p_ = ps_ = rampTarget_ = target_;
         rampPos_ = rampLen_ = 0;
         if (ampStage_ == 0 && !gate_ && ampSm_ < 1e-4) {
@@ -140,45 +141,50 @@ public:
             cutLog2Sm_ = std::log2(c);
         }
     }
-    const BassParamArray& smoothedParams() const { return p_; }
+    const BassParamArray& smoothedParams() const noexcept { return p_; }
     // Test hooks: turn the J1 smoother / the J2 switch crossfade off so a test
     // can measure the same render with and without the fix. Always on in the
     // plugin.
-    void setParamSmoothing(bool on) { smoothParams_ = on; if (!on) snapParams(); }
-    void setSwitchCrossfade(bool on) { switchXfade_ = on; }
-    void advanceParamSmoothingForTesting(int n);
-    int paramRampPositionForTesting() const { return rampPos_; }
+    void setParamSmoothing(bool on) noexcept { smoothParams_ = on; if (!on) snapParams(); }
+    void setSwitchCrossfade(bool on) noexcept { switchXfade_ = on; }
+    void advanceParamSmoothingForTesting(int n) noexcept;
+    int paramRampPositionForTesting() const noexcept { return rampPos_; }
 
     // Finding B3: res -> the SVF damping of both filter stages. Public so the
     // tests assert the shipping taper rather than a copy of it.
-    static void resToK(double res, bool twoPole, double& k1, double& k2);
+    static void resToK(double res, bool twoPole, double& k1, double& k2) noexcept;
 
     // ---- voice control (worklet onMsg 'noteon'/'noteoff'/'panic') ----
-    void keyOn(int semi, float vel, bool acc = false); // audition when stopped; legato = slide
-    void keyOff(int semi);
-    void panic();
+    void keyOn(int semi, float vel, bool acc = false) noexcept; // audition when stopped; legato = slide
+    void keyOff(int semi) noexcept;
+    void allNotesOff() noexcept;
+    void panic() noexcept;
+    void setSustainPedal(bool down) noexcept;
+    void setPitchBend(double semitones) noexcept;
+    void setModWheel(double amount) noexcept;
+    void setChannelPressure(double amount) noexcept;
 
     // ---- sequencer (worklet onMsg 'play'/'stop'/'pats'/'chain' + fireStep) ----
-    void play();
-    void stop();
+    void play() noexcept;
+    void stop() noexcept;
     // worklet: `this.playing || this.clip` — a loaded hosted clip owns the
     // voice (audition gating, bar-locked LFO) exactly like the internal/
     // host-transport-locked sequencer does.
-    bool isPlaying() const {
+    bool isPlaying() const noexcept {
         return playing_ || hostPlaying_ || (hostClipMode_ && clipHost_.isPlaying());
     }
-    void setPatterns(const uint8_t* data, int n);  // n must be BL_PATTERN_BYTES; copies
-    void setChain(const int* list, int n);         // ignores empty; clamps entries + chainPos
-    void setBpmOverride(double bpm);               // host tempo; <= 0 clears the override
-    int  currentStep() const { return step_; }     // -1 when stopped
-    int  currentPattern() const { return chain_[(size_t)chainPos_]; }
-    int  chainLength() const { return chainLen_; }
+    void setPatterns(const uint8_t* data, int n) noexcept;  // n must be BL_PATTERN_BYTES; copies
+    void setChain(const int* list, int n) noexcept;         // ignores empty; clamps entries + chainPos
+    void setBpmOverride(double bpm) noexcept;               // host tempo; <= 0 clears the override
+    int  currentStep() const noexcept { return step_; }     // -1 when stopped
+    int  currentPattern() const noexcept { return chain_[(size_t)chainPos_]; }
+    int  chainLength() const noexcept { return chainLen_; }
 
     // ---- host transport lock (same contract as DrumEngine::setHostTransport):
     // while the host is rolling with a song position, absolute 16th k fires at
     //   p(k) = k*0.25 + (k odd ? swing*BL_SWING_MAX*0.25 : 0) ppq,
     // the pattern is chain[(k/16) % chain.size()], and k < 0 never fires.
-    void setHostTransport(double ppq, double bpm, bool playing);
+    void setHostTransport(double ppq, double bpm, bool playing) noexcept;
 
     // ---- SQ-4 hosted-clip mode (docs/sq4-clips.md §6, same contract as
     // Engine::setHostClipMode/hostTempo/...). While on, play()/stop() and the
@@ -195,22 +201,22 @@ public:
         if (on) { autoPlayer_.prepare(); clipHost_.prepare(SQ_MAX_BARS * 256, hostMaxEvents(maxBlock)); }
         else { clipHost_.clear(); clearAutomation(); }
     }
-    void hostTempo(double bpm, double swing, double anchorFrame) {
+    void hostTempo(double bpm, double swing, double anchorFrame) noexcept {
         setBpmOverride(bpm);
         anchorFrame_ = anchorFrame;
         clipHost_.setTempo(effectiveBpm(), swing, sr_, anchorFrame);
     }
-    void setArp(const ArpPattern&);
+    void setArp(const ArpPattern&) noexcept;
     // Standalone scale mode (worklet 'scale'): written notes snap to this map
     // at chainPos * 16 + step; length 0 = OFF.
-    void setSeqScale(const ScaleMap& m) { seqScale_ = m; }
+    void setSeqScale(const ScaleMap& m) noexcept { seqScale_ = m; }
     // Standalone melodic POLY (worklet-bass.js 'sequenceRhythm'): one clock
     // plays the first `steps` cells of bar one, on the swung 1/16 grid or FIT
     // into `cycleBeats` straight slots. A timing-mode change re-phases from the
     // song position; ignored while a hosted clip owns the transport.
-    void setSequenceRhythm(const SequenceRhythm&);
+    void setSequenceRhythm(const SequenceRhythm&) noexcept;
     // SEQUENCER tab LED: off keeps the clock but fires no pattern notes.
-    void setSeqEnabled(bool on) { if (!on && seqEnabled_ && !arp_.enabled) { release(); samplesToGateOff_ = -1; } seqEnabled_ = on; }
+    void setSeqEnabled(bool on) noexcept { if (!on && seqEnabled_ && !arp_.enabled) { release(); samplesToGateOff_ = -1; } seqEnabled_ = on; }
     void hostClip(const uint8_t* data, int bytes, int bars, double atFrame, int tag = 0, ArpPattern arp = {}, const AutoBank* automation = nullptr, SequenceRhythm rhythm = {}, const ScaleMap& scale = {}) {
         autoPlayer_.schedule(automation);
         clipHost_.scheduleClip(data, (size_t)bytes, bars, atFrame, tag, arp, rhythm, scale);
@@ -222,21 +228,21 @@ public:
         autoPlayer_.update(automation, clipHost_.hasPending());
         clipHost_.updateClip(data, (size_t)bytes, bars, arp, rhythm, scale);
     }
-    void hostSetFrame(double blockStartFrame) { hostFrame_ = blockStartFrame; } // SQ-4 processor calls before render() each block
+    void hostSetFrame(double blockStartFrame) noexcept { hostFrame_ = blockStartFrame; } // SQ-4 processor calls before render() each block
     // Lossless drain: copy up to `max`, erase only the copied prefix, keep the
     // rest for the next call (Finding 3 — the SeqProcessor loops until 0).
-    int  takeHostEvents(HostEvent* out, int max) {
+    int  takeHostEvents(HostEvent* out, int max) noexcept {
         if (max <= 0 || out == nullptr) return 0;
         int n = std::min((int)clipHost_.events.size(), max);
         std::copy(clipHost_.events.begin(), clipHost_.events.begin() + n, out);
         clipHost_.events.erase(clipHost_.events.begin(), clipHost_.events.begin() + n);
         return n;
     }
-    size_t hostEventsCapacity() const { return clipHost_.eventsCapacity(); }
+    size_t hostEventsCapacity() const noexcept { return clipHost_.eventsCapacity(); }
     // Worst-case host-event count for one prepared block (see Engine.h's
     // hostMaxEvents for the full rationale): ceil(maxBlock / minStepDur) + 8,
     // minStepDur at max bpm 200; maxBlock<=0 keeps the old fixed 64.
-    int hostMaxEvents(int maxBlock) const {
+    int hostMaxEvents(int maxBlock) const noexcept {
         if (maxBlock <= 0) return 64;
         const double minStepDur = sr_ * 60.0 / 200.0 / 8.0;
         const int n = (int)std::ceil((double)maxBlock / minStepDur) + 8;
@@ -244,7 +250,7 @@ public:
     }
 
     // Render n samples into stereo L/R (zero-filled first, voice accumulates).
-    void render(float* L, float* R, int n);
+    void render(float* L, float* R, int n) noexcept;
 
     // viz (read by the processor after render, published as atomics) —
     // mirrors the worklet's 'viz' message fields.
@@ -253,73 +259,74 @@ public:
     int   vizSemi = -100;          // sounding note (offset from root), -100 = idle
 
     // Unpack step s of pattern pat from a packed pattern buffer (seq.ts getStep).
-    static BassStep readStep(const uint8_t* pats, int pat, int s);
+    static BassStep readStep(const uint8_t* pats, int pat, int s) noexcept;
 
 private:
     // ---- voice control (worklet noteOn/glideTo/release/kill) ----
-    void noteOn(int semi, bool acc, float vel);
-    void arpFire(const ArpPattern&, int step, double interval);
+    void noteOn(int semi, bool acc, float vel) noexcept;
+    void arpFire(const ArpPattern&, int step, double interval) noexcept;
     ArpPattern arp_;
     ScaleMap seqScale_;
     bool seqEnabled_ = true;
-    void glideTo(int semi, bool acc);
-    void release();
-    void kill();
+    void glideTo(int semi, bool acc) noexcept;
+    void release() noexcept;
+    void kill() noexcept;
+    void heldRemove(int semi) noexcept;
 
     // ---- sequencer ----
-    void fireStep();
-    double effectiveBpm() const;
+    void fireStep() noexcept;
+    double effectiveBpm() const noexcept;
 
     // host-lock helpers (DrumEngine scheme)
-    double hostStepPpq(long k) const;
-    void   hostResync();
-    void   fireHostStep(long k);
-    void   fireStepAt(int s, int pat, int patNext, double dur);  // shared step-fire body
-    void   clipFireAt(int abs);   // hosted twin of fireStepAt; byte source is clipHost_'s clip
+    double hostStepPpq(long k) const noexcept;
+    void   hostResync() noexcept;
+    void   fireHostStep(long k) noexcept;
+    void   fireStepAt(int s, int pat, int patNext, double dur) noexcept;  // shared step-fire body
+    void   clipFireAt(int abs) noexcept;   // hosted twin of fireStepAt; byte source is clipHost_'s clip
     // melodic POLY helpers (worklet-bass.js polyDuration/polyFrame/polyPhase/polyFire)
     SequenceRhythm seqRhythm_{};
     long   polyK_ = 0;
-    bool   polyOn() const { return seqRhythm_.enabled && !arp_.enabled; }
-    double polyDuration(const SequenceRhythm&, double bpm) const;
-    static double polyFrame(const SequenceRhythm&, long k, double dur, double swing);
-    static long polyPhaseCeil(const SequenceRhythm&, double elapsed, double dur, double swing);
-    static int polySource(const SequenceRhythm& r, long k) { return (int)(((k - r.rotation) % r.steps + r.steps) % r.steps); }
-    void   polyEmit(long k, double dur);
-    void   polyFire(double bpm);
+    bool   polyOn() const noexcept { return seqRhythm_.enabled && !arp_.enabled; }
+    double polyDuration(const SequenceRhythm&, double bpm) const noexcept;
+    static double polyFrame(const SequenceRhythm&, long k, double dur, double swing) noexcept;
+    static long polyPhaseCeil(const SequenceRhythm&, double elapsed, double dur, double swing) noexcept;
+    static int polySource(const SequenceRhythm& r, long k) noexcept { return (int)(((k - r.rotation) % r.steps + r.steps) % r.steps); }
+    void   polyEmit(long k, double dur) noexcept;
+    void   polyFire(double bpm) noexcept;
 
     // ---- render internals (worklet setupOsc/renderOsc/renderSub/
     //      lfoValue/setupFilter/runFilter/renderVoice) ----
-    bool setupOsc(double noteAbs, int n);
-    void renderOsc(float* tmpL, float* tmpR, int off, int n);
-    void renderSub(float* tmpL, float* tmpR, int off, int n, double noteRootAbs);
-    double lfoValue(double beats);
-    void setupFilter(double noteAbs, double beats, int n);
+    bool setupOsc(double noteAbs, int n) noexcept;
+    void renderOsc(float* tmpL, float* tmpR, int off, int n) noexcept;
+    void renderSub(float* tmpL, float* tmpR, int off, int n, double noteRootAbs) noexcept;
+    double lfoValue(double beats) noexcept;
+    void setupFilter(double noteAbs, double beats, int n) noexcept;
     void runFilter(const float* inL, const float* inR,
-                   float* outL, float* outR, double drive, int n);
-    void renderVoice(float* L, float* R, int off, int n, double beats);
-    void dcTail(float* L, float* R, int off, int n);
+                   float* outL, float* outR, double drive, int n) noexcept;
+    void renderVoice(float* L, float* R, int off, int n, double beats) noexcept;
+    void dcTail(float* L, float* R, int off, int n) noexcept;
 
     // Finding J1/J2: advance the smoothed parameter copy by one chunk and arm
     // a crossfade for any discrete parameter that changed with it.
-    void beginParamRamp(int n);
-    void advanceParams(int n);
-    void applyDiscreteParams();
+    void beginParamRamp(int n) noexcept;
+    void advanceParams(int n) noexcept;
+    void applyDiscreteParams() noexcept;
     // Finding J2 helpers.
     struct OscSnap {
         double phases[BL_MAXUNI], pIncs[BL_MAXUNI];
         float  pGl[BL_MAXUNI], pGr[BL_MAXUNI];
-        double pFt, posSm, subPhase, subIncPrev, semi;
+        double pFt, posSm, subPhase, subIncPrev, semi, pitchBendSm;
         int    pOff0, pUni;
         bool   havePrev;
     };
-    void saveOsc(OscSnap& s) const;
-    void restoreOsc(const OscSnap& s);
-    void oscPass(float* dstL, float* dstR, int n);   // the sub-block osc+sub loop
+    void saveOsc(OscSnap& s) const noexcept;
+    void restoreOsc(const OscSnap& s) noexcept;
+    void oscPass(float* dstL, float* dstR, int n) noexcept;   // the sub-block osc+sub loop
     // One SVF pass (drive output -> filter output) over `n` samples with its
     // own state block, so the old filter type can run beside the new one.
     void svfChain(float* bufL, float* bufR, int n,
-                  int ftype, bool twoPole, double k1, double k2,
-                  double* F, bool mono) const;
+                  int ftype, bool twoPole, double k1Start, double k1End, double k2,
+                  double* F, bool mono, bool softSat) const noexcept;
 
     BassParamArray target_ = defaultBassParams();   // host/UI block targets
     BassParamArray p_ = defaultBassParams();        // smoothed values the DSP reads
@@ -382,8 +389,14 @@ private:
     int    ampStage_ = 0;          // 0 idle · 1 att · 2 dec/sus · 3 rel
     double ampLevel_ = 0;
     double ampSm_ = 0;                         // slewed ampLevel_ (BL_AMP_SLEW)
-    // Finding B6: reserved in prepare() so the MIDI path never allocates.
-    std::vector<int> held_;        // keyboard stack, last = current
+    // Fixed-capacity keyboard stack (zero allocation even before prepare()).
+    std::array<int, 128> held_{};  // keyboard stack, last = current
+    int    heldCount_ = 0;
+    bool   sustainDown_ = false;
+    bool   sustainHolding_ = false;
+    double pitchBendTarget_ = 0.0, pitchBendSm_ = 0.0;
+    double modWheelTarget_ = 0.0, modWheelSm_ = 0.0;
+    double aftertouchTarget_ = 0.0, aftertouchSm_ = 0.0;
 
     // osc state
     double phases_[BL_MAXUNI] = {0};
@@ -415,7 +428,8 @@ private:
     DriveOs2 osL_, osR_;                     // 2x drive oversampler + ADAA history
     double driveMix_ = 0;                    // dry <-> ADAA transition state
     int    ftype_ = 1; bool twoPole_ = true;
-    double k1_ = 0, k2_ = 0;
+    double k1_ = 0, k2_ = 0, k1Prev_ = -1.0;
+    bool   fltSoftSat_ = false;
     double fenvVal_ = 0;
     bool   mono_ = false, monoPrev_ = false;   // Finding B8: L == R fast path
     double gainSm_ = -1;                       // Finding B2: slewed accent gain (-1 = new note)
@@ -454,6 +468,8 @@ private:
     std::unique_ptr<const TableSet> live_ = std::make_unique<const TableSet>();
     std::atomic<const TableSet*> tablesPub_{live_.get()};
     std::atomic<uint64_t> renderEpoch_{0};
+    static_assert(std::atomic<const TableSet*>::is_always_lock_free);
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
     struct RetiredSet { std::unique_ptr<const TableSet> set; uint64_t epoch = 0; };
     std::vector<RetiredSet> retired_;      // message thread only
     const TableSet* curTables_ = nullptr;  // render-call snapshot (audio thread only)

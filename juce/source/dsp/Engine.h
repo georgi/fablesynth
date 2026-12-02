@@ -26,16 +26,16 @@ namespace fable {
 
 constexpr int NVOICES  = 8;
 constexpr int MAXUNI   = 16;
-// The comb delay is sized in prepare() from the active sample rate.  This is
-// merely the small safe minimum for an unprepared engine; at 48 kHz the
-// prepared capacity remains 2402 samples (20 Hz + fractional-read headroom).
-constexpr int COMB_MIN_CAPACITY = 3;
+// The comb delay is sized in prepare() to a power of two >= sr / 20 + 4.
+// This is merely the safe power-of-two minimum for an unprepared engine (4-point
+// Cubic Hermite interpolation requires at least 4 samples).
+constexpr int COMB_MIN_CAPACITY = 4;
 
 // Fast deterministic RNG (xorshift32) — replaces Math.random() for noise,
 // start-phase randomisation and S&H. Deterministic => reproducible tests.
 struct Rng {
     uint32_t s = 0x9e3779b9u;
-    inline float next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (s >> 8) * (1.0f / 16777216.0f); }
+    inline float next() noexcept { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (s >> 8) * (1.0f / 16777216.0f); }
 };
 
 // Minimum mod-envelope attack on a mono retrigger (worklet RETRIGGER_SOFT_SEC).
@@ -51,31 +51,31 @@ public:
     // constant below it is sample-rate invariant (and 0.12007 at 48 kHz, so
     // the 48 kHz behaviour is unchanged).
     double cs = 0.12;
-    void   set(double a, double d, double sus, double r, double sr);
+    void   set(double a, double d, double sus, double r, double sr) noexcept;
     // CURVE model (worklet Env.setModel); call after set() with the same times.
-    void   setModel(int model, double a, double d, double r, double hold, double ac, double dc, double rc, double sr);
-    void   trigger() { state = 1; x = 0; from = level; caSoft = 0; iaSoft = 0; }
+    void   setModel(int model, double a, double d, double r, double hold, double ac, double dc, double rc, double sr) noexcept;
+    void   trigger() noexcept { state = 1; x = 0; from = level; caSoft = 0; iaSoft = 0; }
     // Slows this attack to at least `sec` (worklet Env.softAttack): used on a
     // mono retrigger under a sounding voice, cleared when the attack ends.
-    void   softAttack(double sec) {
+    void   softAttack(double sec) noexcept {
         if (state != 1) return;
         const double sr = sr_ > 0 ? sr_ : 48000.0; // the rate of the last set()
         caSoft = std::min(ca, 1.0 - std::exp(-1.0 / (sec * sr)));
         iaSoft = std::min(ia, 1.0 / std::max(1.0, sec * sr));
     }
-    void   release() { if (state != 0) { state = 4; x = 0; from = level; } }
-    void   kill()    { state = 0; level = 0; }
-    double process();
+    void   release() noexcept { if (state != 0) { state = 4; x = 0; from = level; } }
+    void   kill() noexcept    { state = 0; level = 0; }
+    double process() noexcept;
     // Block advance for block-rate consumers. Idle (0) and sustain (3) are
     // fixed points of process(), so they skip the loop — exact, not approximate.
-    double processBlock(int n) {
+    double processBlock(int n) noexcept {
         if (state == 0) return level;
         if (state == 3) { level = s; return level; }
         for (int i = 0; i < n; i++) process();
         return level;
     }
 private:
-    double processCurve();
+    double processCurve() noexcept;
     double a_ = -1, d_ = -1, r_ = -1, sr_ = -1; // last-set values (coef cache key)
     int    model_ = 0;
     double x = 0, from = 0;            // CURVE segment phase and start level
@@ -90,15 +90,15 @@ public:
     double phase = 0, hold = 0;
     long   elapsed = 0;                 // samples since reset (for rise/fade-in)
     Rng*   rng = nullptr;
-    void   reset() { clock.reset(); phase = 0; hold = rng->next() * 2 - 1; elapsed = 0; }
+    void   reset() noexcept { clock.reset(); phase = 0; hold = rng->next() * 2 - 1; elapsed = 0; }
     // Reads frac(phase + off). `shapeBlock` is the LFO's drawn-shape params
     // (LfoXField: count, then points) for the CUSTOM shape.
-    double valueOff(int shape, double off, const float* shapeBlock) const;
-    double riseGain(double riseSec, double sr) const {
+    double valueOff(int shape, double off, const float* shapeBlock) const noexcept;
+    double riseGain(double riseSec, double sr) const noexcept {
         return riseSec <= 0 ? 1.0 : std::min(1.0, (double)elapsed / (riseSec * sr));
     }
     // `oneshot` runs a single cycle from the note start, then holds its end.
-    void   advance(double rate, int n, double sr, bool oneshot = false);
+    void   advance(double rate, int n, double sr, bool oneshot = false) noexcept;
 };
 
 // Everything one filter run needs EXCEPT the comb delay lines. Split out for
@@ -108,31 +108,36 @@ public:
 struct FilterCore {
     int    ftype = 0; bool twoPole = false;
     double svf[8]  = {0};   // 2 stages x 2 ch x (ic1, ic2)
-    double fmt[12] = {0};   // formant: 2 ch x 3 bands x (s1, s2)
+    double fmt[12] = {0};   // formant ZDF-SVF: 2 ch x 3 bands x (ic1, ic2)
     DriveOs2 osL, osR;                 // 2x drive oversampler + ADAA history per channel
     double drive = 0;                  // ADAA drive amount for this run
     double driveMix = 0, driveMixTarget = 0; // dry <-> ADAA transition state
-    double cutSm = 0;
+    double cutSm = 0;                  // smoothed cutoff in Hz (also feeds vizCut)
+    double cutLogSm = -1.0;            // smoothed cutoff in log2(Hz) space
     // k1 damps SVF stage 1, k2 stage 2. They differ only for LP24, where the
     // resonance now lives in ONE stage (finding B3); every other type sets
     // k2 == k1 and uses stage 1 alone.
     double k1 = 0, k2 = 0;
+    double k1Prev = -1.0, k2Prev = -1.0;
     double cutTarget = 0, cutPrev = -1;    // chunk cutoff ramp (Finding 7)
-    double combLen = 1, combFb = 0, combLenPrev = -1;
+    double combLen = 2, combFb = 0, combLenPrev = -1;
     int    combW = 0;                  // write index into FilterState's lines
-    double fc[9]  = {0};               // formant biquad coefs: 3 bands x (b0,a1,a2)
+    double fmtFreq[3] = {730, 1090, 2440};
+    double fmtFreqPrev[3] = {-1, -1, -1};
+    double fmtK = 0.5, fmtKPrev = -1.0;
     double famp[3] = {0};
-    void   reset();
+    void   reset() noexcept;
 };
 
 struct FilterState {
     FilterCore c;                      // live configuration
     FilterCore old;                    // frozen pre-switch copy (J2 crossfade)
-    // Allocated only by Engine::prepare(), never from render(). A fixed 4096
-    // sample line silently shortened a 20 Hz comb at high sample rates.
+    // Allocated only by Engine::prepare(), never from render(). Sized to a
+    // power of two >= ceil(sr/20) + 4 so reads wrap via unsigned bitmask.
     std::vector<float> combL, combR;
+    uint32_t combMask = 0;
     void   prepare(int combCapacity);
-    void   reset();
+    void   reset() noexcept;
 };
 
 struct EngineTable;
@@ -178,12 +183,14 @@ struct OscState {
     // with its own phase. cinc is the undetuned increment; modOk marks the
     // table state as valid for this chunk.
     double cinc = 0, pCinc = -1, mph = 0;
+    double pModFt = 0;
+    int    pModOff0 = -1;
     bool   modOk = false;
 };
 
 class Voice {
 public:
-    int    note = 60; double vel = 1; bool gate = false; long age = 0;
+    int    note = 60; double vel = 1; bool gate = false; bool sustained = false; long age = 0;
     double pitch = 60, velGain = 0;
     // Note queued behind a steal fade (Env state 5); fired by renderBlock once
     // the fading voice reaches silence. Mirrors the worklet's voice.pending.
@@ -195,6 +202,7 @@ public:
     double rand = 0;                   // RANDOM source: one unipolar draw per note
     OscState oA, oB;
     double subPhase = 0, subIncPrev = -1;
+    double subOnSm = -1.0, noiseOnSm = -1.0; // 3 ms click-free SUB_ON / NOISE_ON smoothing
     double pb[7] = {0};                // pink noise filter state
     FilterState f1, f2;
     double dcxL = 0, dcxR = 0, dcyL = 0, dcyR = 0;
@@ -218,24 +226,24 @@ public:
     int    subShapePrev = -1, subShapeOld = -1, subXfRemain = 0, subXfLen = 0;
 
     // A voice sounds until its slewed amp level is silent too.
-    bool   active() const { return ampEnv.state != 0 || ampSm > 1e-4; }
+    bool   active() const noexcept { return ampEnv.state != 0 || ampSm > 1e-4; }
     // modRng feeds LFO 3/4 and RANDOM, separate from rng so the appended
     // modulators leave every existing patch's random draws unchanged.
     // randA/randB: random oscillator start phases (false = phase 0, for a
     // single-voice FM/AM/RM carrier; see Engine::phaseRand).
     void   noteOn(int n, double v, double startPitch, long a, Rng& rng, Rng& modRng,
-                  bool randA = true, bool randB = true);
+                  bool randA = true, bool randB = true) noexcept;
     // Mono note change without legato: restart envelopes, per-note LFOs and
     // RANDOM; keep oscillator phase and filter state (worklet Voice.retrigger).
-    void   retrigger(int n, double v, Rng& modRng) {
-        note = n; vel = v; velGain = 0.25 + 0.75 * v * v;
+    void   retrigger(int n, double v, Rng& modRng) noexcept {
+        note = n; vel = v; sustained = false; velGain = 0.25 + 0.75 * v * v;
         ampEnv.trigger(); modEnv.trigger(); modEnv2.trigger();
         // The voice is sounding: restart the mod envelopes over kRetriggerSoftSec.
         modEnv.softAttack(kRetriggerSoftSec); modEnv2.softAttack(kRetriggerSoftSec);
         lfo1.reset(); lfo2.reset(); lfo3.reset(); lfo4.reset(); rand = modRng.next();
     }
-    void   noteOff() { gate = false; ampEnv.release(); modEnv.release(); modEnv2.release(); }
-    void   kill()    { gate = false; hasPending = false; ampEnv.kill(); modEnv.kill(); modEnv2.kill(); ampSm = 0; velSm = -1; }
+    void   noteOff() noexcept { gate = false; sustained = false; ampEnv.release(); modEnv.release(); modEnv2.release(); }
+    void   kill() noexcept    { gate = false; sustained = false; hasPending = false; ampEnv.kill(); modEnv.kill(); modEnv2.kill(); ampSm = 0; velSm = -1; }
 };
 
 // Engine table view — mirrors the worklet's {frames,mips,size,mask,data}.
@@ -307,19 +315,22 @@ public:
         return c;
     }
 
-    void noteOn(int note, double vel);
-    void noteOff(int note);
-    void pitchBend(double semis) { bend_ = semis; }
+    void noteOn(int note, double vel) noexcept;
+    void noteOff(int note) noexcept;
+    void sustainPedal(bool down) noexcept;
+    void allNotesOff() noexcept;
+    void reset() noexcept;
+    void pitchBend(double semis) noexcept { bend_ = std::isfinite(semis) ? semis : 0.0; }
     // Clamp to a sane musical range; non-finite or <=1 falls back to 120. The
     // upper bound keeps a degenerate host tempo from making the per-block LFO
     // phase step exceed a cycle.
-    void setBpm(double b) { bpm_ = (std::isfinite(b) && b > 1.0) ? std::min(b, 1000.0) : 120.0; }
+    void setBpm(double b) noexcept { bpm_ = (std::isfinite(b) && b > 1.0) ? std::min(b, 1000.0) : 120.0; }
     // Host transport for synced-LFO phase locking: ppq = quarter notes since the
     // song origin, playing = host transport running. When playing, a synced
     // free-run LFO derives its phase from ppq so it lines up with the downbeat.
     // ppq is sanitised so a non-finite host position can't latch a NaN phase.
-    void setTransport(double ppq, bool playing) { ppq_ = std::isfinite(ppq) ? ppq : 0.0; playing_ = playing; }
-    void panic() { for (auto& v : voices_) v.kill(); seqOffCount_ = 0; seqOnCount_ = 0; seqLastNote_ = -1; heldN_ = 0; }
+    void setTransport(double ppq, bool playing) noexcept { ppq_ = std::isfinite(ppq) ? ppq : 0.0; playing_ = playing; }
+    void panic() noexcept { for (auto& v : voices_) v.kill(); seqOffCount_ = 0; seqOnCount_ = 0; seqLastNote_ = -1; heldN_ = 0; sustain_ = false; }
 
     // ---- note sequencer (port of worklet.js seqRead/seqGateOff/seqFire).
     // 16 steps x 4 chained patterns firing noteOn/noteOff into the polyphonic
@@ -327,46 +338,46 @@ public:
     // a per-note off queue (seqScheduleOff), so overlapping notes ring
     // concurrently — matching the web worklet's poly seqOffQueue; accents fire
     // velocity SEQ_ACCENT_VEL vs SEQ_PLAIN_VEL so VELO mod routes respond.
-    void setSequenceAutomation(const AutoBank* bank) {
+    void setSequenceAutomation(const AutoBank* bank) noexcept {
         if (!sequenceAuto_) return;
         if (bank) *sequenceAuto_=*bank; else sequenceAuto_->count=0;
         if (sequenceAutoRunning_) autoPlayer_.update(sequenceAuto_.get(),false);
     }
-    bool hasSequenceAutomation() const { return sequenceAuto_ && sequenceAuto_->count>0; }
-    double sequenceAutomationSteps() const { return seqIsPlaying() ? seqSongPos_/((60/seqEffectiveBpm()/4)*sr_) : -1; }
-    void seqPlay();                                 // worklet 'play' (yields to a rolling host)
-    void setArp(const ArpPattern&);
+    bool hasSequenceAutomation() const noexcept { return sequenceAuto_ && sequenceAuto_->count>0; }
+    double sequenceAutomationSteps() const noexcept { return seqIsPlaying() ? seqSongPos_/((60/seqEffectiveBpm()/4)*sr_) : -1; }
+    void seqPlay() noexcept;                        // worklet 'play' (yields to a rolling host)
+    void setArp(const ArpPattern&) noexcept;
     // Standalone scale mode (worklet 'scale'): written notes snap to this map
     // at chainPos * 16 + step; length 0 = OFF.
-    void setSeqScale(const ScaleMap& m) { seqScale_ = m; }
+    void setSeqScale(const ScaleMap& m) noexcept { seqScale_ = m; }
     // Standalone melodic POLY (worklet.js 'sequenceRhythm'): one clock plays the
     // first `steps` cells of bar one, on the swung 1/16 grid or FIT into
     // `cycleBeats` straight slots. A timing-mode change re-phases from the song
     // position; ignored while a hosted clip owns the transport.
-    void setSequenceRhythm(const SequenceRhythm&);
-    void seqStop();                                 // worklet 'stop'
+    void setSequenceRhythm(const SequenceRhythm&) noexcept;
+    void seqStop() noexcept;                        // worklet 'stop'
     // SEQUENCER tab LED: off keeps the clock (step display, synced LFOs) but
     // fires no pattern notes. The arp path ignores it.
-    void setSeqEnabled(bool on) { if (!on && seqEnabled_ && !arp_.enabled) seqGateOff(); seqEnabled_ = on; }
-    bool seqIsPlaying() const { return seqPlaying_ || seqHostPlaying_; }
-    void setSeqPatterns(const uint8_t* data, int n); // n must be SEQ_PATTERN_BYTES; copies
-    void setSeqChain(const int* list, int n);        // ignores empty; clamps entries + chainPos
-    void setBpmOverride(double bpm);                 // host tempo wins over SEQ_BPM; <= 0 clears
-    int  seqCurrentStep() const { return seqStep_; } // -1 when stopped
-    int  seqChainLength() const { return (int)seqChain_.size(); }
-    int  seqCurrentPattern() const { return seqChain_[(size_t)seqChainPos_]; }
+    void setSeqEnabled(bool on) noexcept { if (!on && seqEnabled_ && !arp_.enabled) seqGateOff(); seqEnabled_ = on; }
+    bool seqIsPlaying() const noexcept { return seqPlaying_ || seqHostPlaying_; }
+    void setSeqPatterns(const uint8_t* data, int n) noexcept; // n must be SEQ_PATTERN_BYTES; copies
+    void setSeqChain(const int* list, int n) noexcept;        // ignores empty; clamps entries + chainPos (no heap alloc)
+    void setBpmOverride(double bpm) noexcept;                 // host tempo wins over SEQ_BPM; <= 0 clears
+    int  seqCurrentStep() const noexcept { return seqStep_; } // -1 when stopped
+    int  seqChainLength() const noexcept { return seqChainLen_; }
+    int  seqCurrentPattern() const noexcept { return seqChain_[(size_t)seqChainPos_]; }
     // The most recent MIDI note the sequencer (standalone or hosted-clip) fired
     // while any seq note is still sounding, -1 when none — backed by the
     // per-note off queue, so this observes hosted-clip mode too (test/UI).
-    int  seqCurrentNote() const { return seqOffCount_ > 0 ? seqLastNote_ : -1; }
+    int  seqCurrentNote() const noexcept { return seqOffCount_ > 0 ? seqLastNote_ : -1; }
     // Number of seq-fired notes still sounding (pending their per-note off).
-    int  seqPendingOffCount() const { return seqOffCount_; }
+    int  seqPendingOffCount() const noexcept { return seqOffCount_; }
 
     // Host transport lock (same contract as BassEngine::setHostTransport):
     // while the host is rolling with a song position, absolute 16th k fires at
     //   p(k) = k*0.25 + (k odd ? swing*SEQ_SWING_MAX*0.25 : 0) ppq,
-    // the pattern is chain[(k/16) % chain.size()], and k < 0 never fires.
-    void setSeqHostTransport(double ppq, double bpm, bool playing);
+    // the pattern is chain[(k/16) % seqChainLen_], and k < 0 never fires.
+    void setSeqHostTransport(double ppq, double bpm, bool playing) noexcept;
 
     // ---- SQ-4 hosted-clip mode (docs/sq4-clips.md §6) ----
     // While on, seqPlay()/seqStop() and host-transport seq firing are
@@ -438,11 +449,11 @@ public:
     // Render the summed (pre-FX) voice mix into L/R. Chunks internally to the
     // 128-sample block cadence so block-rate modulation matches the web engine
     // regardless of the host buffer size.
-    void render(float* L, float* R, int n);
+    void render(float* L, float* R, int n) noexcept;
     // Route sums for the FX destinations, in the order DRIVE AMT, DRIVE MIX,
     // CHORUS MIX, DELAY FDBK, DELAY MIX, REVERB MIX (MOD_DESTS 43..48). They
     // follow the viz voice; the processor hands them to Fx::setMod each block.
-    const std::array<double, 6>& fxMod() const { return fxMod_; }
+    const std::array<double, 6>& fxMod() const noexcept { return fxMod_; }
 
     // Live visualization feedback (modulated wt positions + active voice count).
     double vizCut[2] = {-1, -1};
@@ -458,20 +469,21 @@ public:
     bool   vizModAny = false;
 
 private:
-    void beginParamRamp();             // once per target change, sample-clocked
-    void smoothParams(int n);          // finding J1, per render chunk
+    void beginParamRamp() noexcept;    // once per target change, sample-clocked
+    void smoothParams(int n) noexcept; // finding J1, per render chunk
     // Crossfade length for a discrete switch (finding J2): 3 ms, sample-rate
     // derived, matching the DR-1 engine's filter-type fade.
-    int  xfSamples() const { return std::max(8, (int)(0.003 * sr_)); }
+    int  xfSamples() const noexcept { return std::max(8, (int)(0.003 * sr_)); }
     bool setupOsc(OscState& o, int base, int wbase, int obase, Voice& v, const double* pm,
-                  double mPitch, double mPan, int n, bool wantMod);
-    void renderOsc(OscState& o, float* tmpL, float* tmpR, int n, const float* mod = nullptr);
-    void renderOscWarp(OscState& o, float* tmpL, float* tmpR, int n, const float* mod);
-    void renderMod(OscState& o, float* out, int n);
-    bool phaseRand(int wbase, int base) const;
-    void setupFilter(FilterCore& fc, int base, Voice& v, double e2, double mCut, const double* pm, int n);
+                  double mPitch, double mPan, int n, bool wantMod) noexcept;
+    void renderOsc(OscState& o, float* tmpL, float* tmpR, int n, const float* mod = nullptr) noexcept;
+    void renderOscWarp(OscState& o, float* tmpL, float* tmpR, int n, const float* mod) noexcept;
+    void renderMod(OscState& o, float* out, int n) noexcept;
+    bool phaseRand(int wbase, int base) const noexcept;
+    void setupFilter(FilterCore& fc, int base, Voice& v, double e2, double mCut, const double* pm, int n) noexcept;
     void runFilter(FilterState& fs, FilterCore& c, bool writeComb,
-                   const float* inL, const float* inR, float* outL, float* outR, int n);
+                   const float* inL, const float* inR, float* outL, float* outR, int n,
+                   bool forceEngageOs = false) noexcept;
     // One pass of the voice's filter section (route + on/off topology) using
     // the supplied cores. Writes into the two scratch pairs and hands back the
     // pair holding the result. Never writes tmpL_/tmpR_/bL_/bR_, so the frozen
@@ -479,38 +491,38 @@ private:
     void runFilterSection(Voice& v, FilterCore& c1, FilterCore& c2,
                           int route, bool f1on, bool f2on, bool writeComb,
                           float* s1L, float* s1R, float* s2L, float* s2R,
-                          float*& oL, float*& oR, int n);
+                          float*& oL, float*& oR, int n) noexcept;
     // LFO value with a shape-switch crossfade folded in (finding J2).
-    double lfoShapeValue(int idx, const Lfo& l, int base) const;
-    void renderVoice(Voice& v, float* L, float* R, int n);
-    void renderBlock(float* L, float* R, int n, double ppqChunk); // n <= 128
-    void snapshotVizMod();             // copy the just-rendered voice's route sums
-    double lfoHz(int base) const;
-    void updateGlobalLfo(Lfo& g, int base, double ppqChunk, int n, double rateMul = 1);
+    double lfoShapeValue(int idx, const Lfo& l, int base) const noexcept;
+    void renderVoice(Voice& v, float* L, float* R, int n) noexcept;
+    void renderBlock(float* L, float* R, int n, double ppqChunk) noexcept; // n <= 128
+    void snapshotVizMod() noexcept;    // copy the just-rendered voice's route sums
+    double lfoHz(int base) const noexcept;
+    void updateGlobalLfo(Lfo& g, int base, double ppqChunk, int n, double rateMul = 1) noexcept;
 
     // ---- note sequencer internals ----
-    void seqGateOff();                       // worklet seqGateOff (gate off all)
-    void arpFire(const ArpPattern&, int step, double interval);
-    void seqScheduleOff(int note, double remaining); // per-note off queue (worklet seqScheduleOff)
-    double seqEarliestOff() const;           // smallest pending-off remaining (-1 = none)
-    void seqFire();                          // worklet seqFire (internal clock)
-    void seqFireAt(int s, int pat, int /*patNext*/, double dur); // shared step-fire body
-    void clipFireAt(int abs); // hosted twin of seqFireAt; byte source is clipHost_'s clip
-    double seqEffectiveBpm() const;
+    void seqGateOff() noexcept;              // worklet seqGateOff (gate off all)
+    void arpFire(const ArpPattern&, int step, double interval) noexcept;
+    void seqScheduleOff(int note, double remaining) noexcept; // per-note off queue (worklet seqScheduleOff)
+    double seqEarliestOff() const noexcept;  // smallest pending-off remaining (-1 = none)
+    void seqFire() noexcept;                 // worklet seqFire (internal clock)
+    void seqFireAt(int s, int pat, int /*patNext*/, double dur) noexcept; // shared step-fire body
+    void clipFireAt(int abs) noexcept; // hosted twin of seqFireAt; byte source is clipHost_'s clip
+    double seqEffectiveBpm() const noexcept;
     // host-lock helpers (BassEngine scheme)
-    double seqHostStepPpq(long k) const;
-    void   seqHostResync();
-    void   seqFireHostStep(long k);
+    double seqHostStepPpq(long k) const noexcept;
+    void   seqHostResync() noexcept;
+    void   seqFireHostStep(long k) noexcept;
     // melodic POLY helpers (worklet.js polyDuration/polyFrame/polyPhase/polyFire)
     SequenceRhythm seqRhythm_{};
     long   polyK_ = 0;
-    bool   polyOn() const { return seqRhythm_.enabled && !arp_.enabled; }
-    double polyDuration(const SequenceRhythm&, double bpm) const;
-    static double polyFrame(const SequenceRhythm&, long k, double dur, double swing);
-    static long polyPhaseCeil(const SequenceRhythm&, double elapsed, double dur, double swing);
-    static int polySource(const SequenceRhythm& r, long k) { return (int)(((k - r.rotation) % r.steps + r.steps) % r.steps); }
-    void   polyEmit(long k, double dur);
-    void   polyFire(double bpm);
+    bool   polyOn() const noexcept { return seqRhythm_.enabled && !arp_.enabled; }
+    double polyDuration(const SequenceRhythm&, double bpm) const noexcept;
+    static double polyFrame(const SequenceRhythm&, long k, double dur, double swing) noexcept;
+    static long polyPhaseCeil(const SequenceRhythm&, double elapsed, double dur, double swing) noexcept;
+    static int polySource(const SequenceRhythm& r, long k) noexcept { return (int)(((k - r.rotation) % r.steps + r.steps) % r.steps); }
+    void   polyEmit(long k, double dur) noexcept;
+    void   polyFire(double bpm) noexcept;
 
     ParamArray p_ = defaultParams();   // smoothed values the DSP reads
     ParamArray pt_ = defaultParams();  // automation targets (finding J1)
@@ -532,6 +544,9 @@ private:
     // copies pin entries across blocks/fades; no atomic shared_ptr load or
     // final destruction happens on audio. Renders are strictly sequential.
     using TableSet = std::vector<std::shared_ptr<const EngineTable>>;
+    static_assert(std::atomic<const TableSet*>::is_always_lock_free);
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
+    static_assert(std::atomic<bool>::is_always_lock_free);
     std::unique_ptr<const TableSet> live_ = std::make_unique<const TableSet>();
     std::atomic<const TableSet*> tablesPub_{live_.get()};
     std::atomic<uint64_t> renderEpoch_{0};
@@ -547,20 +562,25 @@ private:
     double sr_ = 48000;
     int    combCapacity_ = COMB_MIN_CAPACITY;
     // Sample-rate-derived per-sample coefficients (Finding 9), set in prepare():
-    // DC-blocker pole and Kellet pink-noise poles/gains mapped from their
-    // 48 kHz reference so 44.1/48/96/192 kHz produce the same spectra.
+    // DC-blocker pole, cached amp/velocity slew & switch ramp coefficients, and
+    // Kellet pink-noise poles/gains/output calibration mapped from 48 kHz.
     double dcR_ = 0.9998;
+    double slewK_ = 0.06708475285225634;   // 1 - exp(-1 / (0.0003 * 48000))
+    double velK_ = 0.005194816908782231;   // 1 - exp(-1 / (0.004 * 48000))
+    double onRampStep_ = 1.0 / 144.0;      // 1 / (0.003 * 48000) for SUB_ON/NOISE_ON
     double pinkP_[6] = {0.99886, 0.99332, 0.969, 0.8665, 0.55, 0.7616};
     double pinkG_[6] = {0.0555179, 0.0750759, 0.153852, 0.3104856, 0.5329522, 0.016898};
+    double pinkOutScale_ = 0.11;           // 0.11 * sqrt(sr / 48000) keeps in-band PSD constant
     double bend_ = 0;
     double lastPitch_ = 60;
+    bool   sustain_ = false;
     // Held keys, oldest first (worklet `held`); the newest is the mono line.
     std::array<int, 128> held_ {};
     int    heldN_ = 0;
-    void   heldRemove(int n);
-    void   polyNoteOn(int n, double vel);
-    void   monoNoteOn(int n, double vel);
-    void   monoNoteOff(int n);
+    void   heldRemove(int n) noexcept;
+    void   polyNoteOn(int n, double vel) noexcept;
+    void   monoNoteOn(int n, double vel) noexcept;
+    void   monoNoteOff(int n) noexcept;
     long   clock_ = 0;
     Rng    rng_;
     Rng    modRng_{0x85ebca6bu};      // LFO 3/4 + RANDOM (worklet modRng)
@@ -574,7 +594,8 @@ private:
     ArpPattern arp_;
     ScaleMap seqScale_;
     bool seqEnabled_ = true;
-    std::vector<int> seqChain_ { 0 };
+    std::array<int, SEQ_NPATTERNS> seqChain_{0};
+    int    seqChainLen_ = 1;
     int    seqChainPos_ = 0;
     bool   seqPlaying_ = false;       // internal clock running
     int    seqStep_ = -1;
@@ -637,11 +658,11 @@ private:
     double srcs_[NUM_MOD_SOURCES] = {0}, vizSrcs_[NUM_MOD_SOURCES] = {0};
     double mPitch_ = 0, mAmp_ = 0, mPan_ = 0;
     double amtMod_[MOD_MATRIX_SIZE] = {0};
-    double routeSource(int s, int src, const double* srcs, double& aux) const;
-    void   evalRoutes(const double* srcs);
+    double routeSource(int s, int src, const double* srcs, double& aux) const noexcept;
+    void   evalRoutes(const double* srcs) noexcept;
     // Destinations outside the voice: the FX controls (fxMod_, read by the
     // processor into Fx::setMod) and the rate of each free-running LFO.
-    void   updateGlobalMods(int act);
+    void   updateGlobalMods(int act) noexcept;
     std::array<double, 6> fxMod_{};
     double gRate_[4] = {1, 1, 1, 1};
 

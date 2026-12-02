@@ -128,7 +128,7 @@ void BpmReadout::paint(juce::Graphics& g) {
 void BpmReadout::paintReadout(juce::Graphics& g) {
     // .st-value well, cyan mono digits like the web tempo stepper.
     auto r = getLocalBounds().toFloat();
-    g.setColour(juce::Colour(0xff0c0f16));
+    g.setColour(juce::Colour(0xff0d0d0f));
     g.fillRoundedRectangle(r, 6.0f);
     g.setColour(col::line);
     g.drawRoundedRectangle(r.reduced(0.5f), 6.0f, 1.0f);
@@ -141,11 +141,11 @@ void BpmReadout::paintReadout(juce::Graphics& g) {
 DrumHeader::DrumHeader(DrumUiModel& p)
     : proc(p), scope(p), bpm(p),
       transport([&p] { return p.sequencerPlaying(); }, [&p](bool on) { p.setSequencerPlaying(on); },
-                juce::Colour(0xff11141c)),
+                juce::Colour(0xff111113)),
       swing(p.parameters(), "master.swing", Knob::Md, Accent::N),
       vol(p.parameters(), "master.volume", Knob::Md, Accent::N) {
     auto styleBtn = [this](juce::TextButton& b, int dir) {
-        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
         b.setColour(juce::TextButton::textColourOffId, col::text);
         b.onClick = [this, dir] {
             const int n = proc.numPrograms();
@@ -234,7 +234,7 @@ void DrumHeader::paintHeader(juce::Graphics& g) {
     drawSpaced(g, "KIT", kitLabelArea, 1.2f, juce::Justification::centredLeft);
 
     // kit name readout (.dr-kitname): dark well, cyan 10px, current program
-    g.setColour(juce::Colour(0xff0c0f16));
+    g.setColour(juce::Colour(0xff0d0d0f));
     g.fillRoundedRectangle(kitNameArea.toFloat(), 6.0f);
     g.setColour(col::line);
     g.drawRoundedRectangle(kitNameArea.toFloat().reduced(0.5f), 6.0f, 1.0f);
@@ -262,7 +262,7 @@ void DrumHeader::paintHeader(juce::Graphics& g) {
     // MIDI activity LED (.dr-midi)
     auto midiRow = midiArea;
     auto led = midiRow.removeFromLeft(13).withSizeKeepingCentre(7, 7).toFloat();
-    g.setColour(cachedMidi_ ? col::acA : juce::Colour(0xff232936));
+    g.setColour(cachedMidi_ ? col::acA : juce::Colour(0xff1e1e22));
     g.fillEllipse(led);
     if (cachedMidi_) { g.setColour(col::acA.withAlpha(0.5f)); g.fillEllipse(led.expanded(2)); }
     g.setColour(col::textDim);

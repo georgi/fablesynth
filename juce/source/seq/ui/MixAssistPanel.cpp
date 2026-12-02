@@ -2,6 +2,8 @@
 #include "../SeqProcessor.h"
 #include "../../ui/Theme.h"
 
+#include <array>
+#include <atomic>
 #include <cmath>
 
 namespace fui {
@@ -18,7 +20,124 @@ const struct { int value; const char* label; } kTargets[] = {{-14, "STREAM −14
 } // namespace
 
 // ===================== MixAssistSession =====================
+// Background worker: pulls lock-free stereo pre/post master taps + 4 track taps
+// off the message thread, feeds true ITU-R BS.1770-4 stereo loudness meters,
+// computes 50%-overlapping FFT frames, and runs analyse() off-thread.
+class MixAssistSession::Worker : public juce::Thread {
+public:
+    Worker(std::array<const fable::ProgramTap*, 6> taps, std::array<uint64_t, 6> startCursors,
+           double sr, double startedMs)
+        : juce::Thread("FableMixAssist"),
+          taps_(taps), cursors_(startCursors), startedMs_(startedMs),
+          listener_(sr, kFftSize, kTracks, kHopSize),
+          chunkL_(4096), chunkR_(4096),
+          spec_((size_t)kFftSize / 2),
+          trackSpec_((size_t)kTracks * (size_t)kFftSize / 2) {
+        for (auto& p : pending_) p.reserve((size_t)kFftSize * 4);
+        minCursor.store(startCursors[0], std::memory_order_relaxed);
+    }
+
+    std::atomic<double> progress { 0.0 };
+    std::atomic<uint64_t> minCursor { 0 };
+    std::atomic<bool> finished { false };
+    std::atomic<bool> stopRequested { false };
+    std::atomic<bool> finishOnStop { true };
+    juce::WaitableEvent wakeEvent;
+    juce::WaitableEvent drainedEvent;
+
+    // Populated by worker before finished=true; read on message thread after join/acquire.
+    std::optional<am::MixAnalysis> resultAnalysis;
+
+private:
+    void drainOnce() {
+        for (size_t i = 0; i < 6; ++i) {
+            uint64_t dropped = 0;
+            for (;;) {
+                const bool stereoLoudness = (i == 0 || i == 1);
+                const int got = taps_[i]->pull(cursors_[i], chunkL_.data(),
+                                               stereoLoudness ? chunkR_.data() : nullptr,
+                                               (int)chunkL_.size(), &dropped);
+                if (got <= 0) break;
+                if (i == 0) {
+                    listener_.feedLoudnessIn(chunkL_.data(), chunkR_.data(), got);
+                    auto& dst = pending_[0];
+                    const size_t base = dst.size();
+                    dst.resize(base + (size_t)got);
+                    for (int k = 0; k < got; ++k)
+                        dst[base + (size_t)k] = 0.5f * (chunkL_[(size_t)k] + chunkR_[(size_t)k]);
+                } else if (i == 1) {
+                    listener_.feedLoudnessOut(chunkL_.data(), chunkR_.data(), got);
+                    auto& dst = pending_[1];
+                    const size_t base = dst.size();
+                    dst.resize(base + (size_t)got);
+                    for (int k = 0; k < got; ++k)
+                        dst[base + (size_t)k] = 0.5f * (chunkL_[(size_t)k] + chunkR_[(size_t)k]);
+                } else {
+                    pending_[i].insert(pending_[i].end(), chunkL_.begin(), chunkL_.begin() + got);
+                }
+            }
+        }
+        uint64_t minC = cursors_[0];
+        for (size_t i = 1; i < 6; ++i) minC = std::min(minC, cursors_[i]);
+        minCursor.store(minC, std::memory_order_relaxed);
+
+        std::vector<am::TrackFrame> frames;
+        frames.reserve(kTracks);
+        for (;;) {
+            bool ready = true;
+            for (const auto& p : pending_) ready &= p.size() >= (size_t)kFftSize;
+            if (!ready) break;
+            am::analyserSpectrumDb(pending_[0].data(), kFftSize, spec_.data());
+            frames.clear();
+            for (int t = 0; t < kTracks; ++t) {
+                float* s = trackSpec_.data() + (size_t)t * (size_t)(kFftSize / 2);
+                am::analyserSpectrumDb(pending_[(size_t)t + 2].data(), kFftSize, s);
+                frames.push_back({{pending_[(size_t)t + 2].data(), kFftSize}, {s, kFftSize / 2}});
+            }
+            listener_.add({spec_.data(), kFftSize / 2}, {pending_[0].data(), kFftSize},
+                          {pending_[1].data(), kFftSize}, &frames);
+            // 50% COLA overlap: advance by kHopSize = kFftSize / 2.
+            for (auto& p : pending_) p.erase(p.begin(), p.begin() + kHopSize);
+        }
+    }
+
+    void run() override {
+        while (!threadShouldExit()) {
+            const bool stopping = stopRequested.load(std::memory_order_acquire);
+            if (stopping && !finishOnStop.load(std::memory_order_acquire)) {
+                finished.store(true, std::memory_order_release);
+                drainedEvent.signal();
+                return;
+            }
+            drainOnce();
+            const double heard = listener_.seconds();
+            progress.store(std::min(1.0, heard / kListenSeconds), std::memory_order_relaxed);
+            drainedEvent.signal();
+
+            if (heard >= kListenSeconds || nowMs() - startedMs_ > kTimeoutSeconds * 1000.0 || stopping) {
+                if (heard >= kMinSeconds)
+                    resultAnalysis = am::analyse(listener_);
+                finished.store(true, std::memory_order_release);
+                drainedEvent.signal();
+                return;
+            }
+            wakeEvent.wait(15);
+        }
+    }
+
+    std::array<const fable::ProgramTap*, 6> taps_;
+    std::array<uint64_t, 6> cursors_;
+    double startedMs_;
+    am::MixListener listener_;
+    std::vector<float> chunkL_, chunkR_, spec_, trackSpec_;
+    std::array<std::vector<float>, 6> pending_;
+};
+
 MixAssistSession::MixAssistSession(SeqAudioProcessor& proc) : proc_(proc), roles_((size_t)kTracks) {}
+
+MixAssistSession::~MixAssistSession() {
+    stop(false);
+}
 
 bool MixAssistSession::playing() const { return proc_.preparedSampleRate() > 0 && proc_.conductor().playing(); }
 
@@ -45,62 +164,60 @@ void MixAssistSession::write(const juce::String& id, float value) {
 void MixAssistSession::listen() {
     if (listening()) { stop(true); return; }
     const double sr = proc_.preparedSampleRate() > 0 ? proc_.preparedSampleRate() : 48000;
-    listener_ = std::make_unique<am::MixListener>(sr, kFftSize, kTracks);
     // Taps: pre-FX sum, post-FX output, then each track.
-    const fable::ProgramTap* taps[] = {&proc_.masterInputTap(), &proc_.masterOutputTap(), &proc_.trackTap(0),
-                                       &proc_.trackTap(1), &proc_.trackTap(2), &proc_.trackTap(3)};
-    cursors_.clear();
-    pending_.assign(6, {});
+    const std::array<const fable::ProgramTap*, 6> taps {{
+        &proc_.masterInputTap(), &proc_.masterOutputTap(),
+        &proc_.trackTap(0), &proc_.trackTap(1), &proc_.trackTap(2), &proc_.trackTap(3)
+    }};
+    std::array<uint64_t, 6> cursors {};
     // All taps advance in the same render call; start them on one frame.
     const uint64_t start = taps[0]->frames();
-    for (auto* tap : taps) cursors_.push_back(std::min(start, tap->frames()));
+    for (size_t i = 0; i < 6; ++i) cursors[i] = std::min(start, taps[i]->frames());
     base_ = current();
-    started_ = nowMs();
     progress_ = 0;
+    worker_ = std::make_unique<Worker>(taps, cursors, sr, nowMs());
+    worker_->startThread();
+}
+
+void MixAssistSession::adoptWorkerResult() {
+    if (worker_ && worker_->resultAnalysis)
+        analysis_ = std::move(worker_->resultAnalysis);
 }
 
 void MixAssistSession::poll() {
     if (!listening()) return;
-    const fable::ProgramTap* taps[] = {&proc_.masterInputTap(), &proc_.masterOutputTap(), &proc_.trackTap(0),
-                                       &proc_.trackTap(1), &proc_.trackTap(2), &proc_.trackTap(3)};
-    std::vector<float> chunk(4096);
-    for (size_t i = 0; i < 6; ++i) {
-        uint64_t dropped = 0;
-        for (;;) {
-            const int got = taps[i]->pull(cursors_[i], chunk.data(), nullptr, (int)chunk.size(), &dropped);
-            if (got <= 0) break;
-            pending_[i].insert(pending_[i].end(), chunk.begin(), chunk.begin() + got);
-        }
+    worker_->wakeEvent.signal();
+    // Offline fast-render backpressure: never waits in real-time 30 Hz UI,
+    // prevents tap ring drops during tight synchronous offline tests.
+    constexpr uint64_t kBackpressure = (uint64_t)fable::ProgramTap::kCapacity / 4;
+    while (!worker_->finished.load(std::memory_order_acquire)) {
+        const uint64_t head = proc_.masterInputTap().frames();
+        const uint64_t cur = worker_->minCursor.load(std::memory_order_relaxed);
+        if (head <= cur || head - cur < kBackpressure) break;
+        worker_->wakeEvent.signal();
+        worker_->drainedEvent.wait(25);
     }
-    auto& l = *listener_;
-    std::vector<float> spec(kFftSize / 2), trackSpec((size_t)kTracks * kFftSize / 2);
-    for (;;) {
-        bool ready = true;
-        for (const auto& p : pending_) ready &= p.size() >= (size_t)kFftSize;
-        if (!ready) break;
-        am::analyserSpectrumDb(pending_[0].data(), kFftSize, spec.data());
-        std::vector<am::TrackFrame> frames;
-        for (int t = 0; t < kTracks; ++t) {
-            float* s = trackSpec.data() + (size_t)t * kFftSize / 2;
-            am::analyserSpectrumDb(pending_[(size_t)t + 2].data(), kFftSize, s);
-            frames.push_back({{pending_[(size_t)t + 2].data(), kFftSize}, {s, kFftSize / 2}});
-        }
-        l.add({spec.data(), kFftSize / 2}, {pending_[0].data(), kFftSize}, {pending_[1].data(), kFftSize}, &frames);
-        for (auto& p : pending_) p.erase(p.begin(), p.begin() + kFftSize);
+    progress_ = worker_->progress.load(std::memory_order_relaxed);
+    if (worker_->finished.load(std::memory_order_acquire)) {
+        if (!worker_->waitForThreadToExit(2000)) worker_->stopThread(1000);
+        adoptWorkerResult();
+        worker_.reset();
+        progress_ = 0;
+        rebuildPlan();
     }
-    const double heard = l.frames * (double)kFftSize / l.sampleRate;
-    progress_ = std::min(1.0, heard / kListenSeconds);
-    if (heard >= kListenSeconds || nowMs() - started_ > kTimeoutSeconds * 1000) stop(true);
 }
 
 void MixAssistSession::stop(bool finish) {
     if (!listening()) return;
-    const auto& l = *listener_;
-    if (finish && l.frames * (double)l.fftSize / l.sampleRate >= kMinSeconds) analysis_ = am::analyse(l);
-    listener_.reset();
-    pending_.clear();
+    worker_->finishOnStop.store(finish, std::memory_order_release);
+    worker_->stopRequested.store(true, std::memory_order_release);
+    worker_->wakeEvent.signal();
+    if (!worker_->waitForThreadToExit(5000))
+        worker_->stopThread(1000);
+    if (finish) adoptWorkerResult();
+    worker_.reset();
     progress_ = 0;
-    rebuildPlan();
+    if (finish) rebuildPlan();
 }
 
 void MixAssistSession::setReference(const std::string& r) { reference_ = r; rebuildPlan(); }

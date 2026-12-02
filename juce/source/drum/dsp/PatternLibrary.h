@@ -1,18 +1,19 @@
 #pragma once
-#include <juce_core/juce_core.h>
 #include "PatternLibrary.gen.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // DR-1 pattern library — the native side of src/drum/patternLibrary.ts. The
 // generated header holds each entry's used bars packed at 2 bits per step;
 // patternLibrary() decodes them once into full 4-bar DR-1 sequences
 // ((bar * 16 + pad) * 16 + step, value 0 / 1 / 2) with chain 0..bars-1.
+// JUCE-free (Zone 1 DSP/data layer).
 namespace fable {
 
 struct PatternLibraryEntry {
-    juce::String name, genre, role, family, note;
+    std::string name, genre, role, family, note;
     int bpm = 120;
     float swing = 0;              // the swing the groove was written for, 0..1
     std::vector<uint8_t> steps;   // 1024 bytes; slots past the chain stay empty
@@ -47,11 +48,11 @@ inline const std::vector<PatternLibraryEntry>& patternLibrary() {
         out.reserve((size_t)patternlib::kCount);
         for (const auto& raw : patternlib::kEntries) {
             PatternLibraryEntry e;
-            e.name = juce::String::fromUTF8(raw.name);
-            e.genre = juce::String::fromUTF8(raw.genre);
+            e.name = raw.name;
+            e.genre = raw.genre;
             e.role = raw.role;
             e.family = raw.family;
-            e.note = juce::String::fromUTF8(patternlib::kNotes[raw.note]);
+            e.note = patternlib::kNotes[raw.note];
             e.bpm = raw.bpm;
             e.swing = raw.swing;
             e.steps.assign(1024, 0);

@@ -2,7 +2,7 @@
 
 namespace fui {
 namespace {
-const juce::Colour well{0xff0a0d13}, face{0xff11141c};
+const juce::Colour well{0xff0a0a0b}, face{0xff111113};
 void wellOutline(juce::Graphics& g, juce::Rectangle<float> r, float radius = 5.0f) {
     g.setColour(well); g.fillRoundedRectangle(r, radius);
     g.setColour(col::line); g.drawRoundedRectangle(r.reduced(0.5f), radius, 1.0f);
@@ -162,7 +162,7 @@ void PolyLanePanel::paint(juce::Graphics& g) {
     g.setColour(col::text); g.setFont(dispFont(11)); drawSpaced(g, "POLY", titleBounds, 1.7f);
     g.setColour(col::acA); g.setFont(monoFont(9, true));
     drawSpaced(g, juce::String(selectedPad + 1).paddedLeft('0', 2) + " " + model.padName(selectedPad), padBounds, .9f);
-    g.setColour(juce::Colour(0xff07090e)); g.fillRoundedRectangle(meterBounds.toFloat(), 5.0f);
+    g.setColour(juce::Colour(0xff070708)); g.fillRoundedRectangle(meterBounds.toFloat(), 5.0f);
     g.setColour(juce::Colours::black.withAlpha(.45f)); g.drawHorizontalLine(meterBounds.getY() + 1, (float)meterBounds.getX() + 4, (float)meterBounds.getRight() - 4);
     const int play = on && model.sequencerPlaying() ? model.lanePosition(selectedPad) - sourceBar * 16 : -1;
     const int gap = 3, usable = meterBounds.getWidth() - 14, width = juce::jmax(2, (usable - (laneSteps - 1) * gap) / laneSteps);

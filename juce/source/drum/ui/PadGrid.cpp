@@ -26,7 +26,7 @@ public:
     explicit RemoteImportPopover(std::function<void(juce::String)> onImport)
         : onImport_(std::move(onImport)) {
         url_.setFont(monoFont(11.0f));
-        url_.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff0a0d13));
+        url_.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff0a0a0b));
         url_.setColour(juce::TextEditor::textColourId, col::text);
         url_.setColour(juce::TextEditor::outlineColourId, col::line);
         url_.setTextToShowWhenEmpty("https://…/direct-audio-file.wav", col::textDim);
@@ -36,13 +36,13 @@ public:
         for (int index = 0; index < (int) dr1Cc0SampleSources().size(); ++index)
             sources_.addItem(dr1Cc0SampleSources()[(size_t) index].name, index + 1);
         sources_.setSelectedId(1, juce::dontSendNotification);
-        sources_.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff11141c));
+        sources_.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff111113));
         sources_.setColour(juce::ComboBox::textColourId, col::text);
         sources_.setColour(juce::ComboBox::outlineColourId, col::line);
         addAndMakeVisible(sources_);
 
         auto style = [](juce::TextButton& button, juce::Colour text) {
-            button.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+            button.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
             button.setColour(juce::TextButton::textColourOffId, text);
         };
         style(openSource_, col::textDim);
@@ -369,17 +369,13 @@ void PadGrid::paintPanel(juce::Graphics& g) {
 
 void PadGrid::paintPadUnder(juce::Graphics& g, int i, int sel, int drag) {
     const auto t = tileBounds(i).toFloat();
-    // .pad body: vertical gradient #1c212d -> #10131b, radius 10
-    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff1c212d), t.getX(), t.getY(),
-                                           juce::Colour(0xff10131b), t.getX(), t.getBottom(),
-                                           false));
-    g.fillRoundedRectangle(t, 10.0f);
+    // Minimal flat pad tile: raised #111113 when selected, #0a0a0b idle.
+    g.setColour(i == sel ? col::panelHi : col::bg);
+    g.fillRoundedRectangle(t, 8.0f);
 
-    if (i == sel) {          // .pad.sel: cyan border + halo
-        g.setColour(col::acA.withAlpha(0.3f));
-        g.drawRoundedRectangle(t.expanded(1.0f), 11.0f, 2.0f);
+    if (i == sel) {
         g.setColour(col::acA);
-        g.drawRoundedRectangle(t.reduced(0.5f), 10.0f, 1.0f);
+        g.drawRoundedRectangle(t.reduced(0.5f), 8.0f, 1.2f);
     } else if (i == drag) {  // .pad.drag-over: amber
         g.setColour(col::acB.withAlpha(0.35f));
         g.drawRoundedRectangle(t.expanded(1.0f), 11.0f, 2.0f);
@@ -425,7 +421,7 @@ void PadGrid::paintPadLed(juce::Graphics& g, int i, juce::uint32 now) {
         g.fillEllipse(led.expanded(2.5f));
         g.setColour(col::acA);
     } else {
-        g.setColour(juce::Colour(0xff232936));
+        g.setColour(juce::Colour(0xff1e1e22));
     }
     g.fillEllipse(led);
 

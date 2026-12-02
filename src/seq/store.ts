@@ -27,6 +27,7 @@ import {
 } from './gridEdit';
 import { isTourSeen, markTourSeen, nextTourStep, TOUR_STEPS } from './onboarding';
 import { masterFxParams, type MasterFxParams } from './masterFx';
+import { recordingFilename } from './wavEncode';
 
 export interface TrackPos {
   step: number;
@@ -37,6 +38,8 @@ export interface SeqStore {
   session: SessionDoc;
   powered: boolean;
   playing: boolean; // logical transport state; the audio context stays running
+  recording: boolean;
+  recordingSeconds: number;
   beat: number;
   bar: number;
   owner: OwnerMap;
@@ -68,6 +71,7 @@ export interface SeqStore {
 
   powerOn: (rig?: SeqRig) => Promise<void>;
   toggleTransport: () => void;
+  toggleRecording: () => Promise<void>;
   launch: (t: number, s: number) => void;
   stopTrack: (t: number) => void;
   launchScene: (s: number) => void;
@@ -161,6 +165,7 @@ export const useSeqStore = create<SeqStore>((set, get) => {
   // it to owner (acks don't carry a clip identity; devices hold one pending
   // slot, so the last schedule is by construction the one that started).
   const lastScheduled: Record<number, number> = {};
+  let recordingStartMs: number | null = null;
 
   const clampScene = (s: number): number =>
     Math.max(0, Math.min(get().session.scenes.length - 1, s));
@@ -313,6 +318,8 @@ export const useSeqStore = create<SeqStore>((set, get) => {
     trackFxOpen: false,
     swing: initialSession.swing,
     rig: null,
+    recording: false,
+    recordingSeconds: 0,
     anchor: 0,
     focus: null,
     deviceMode: 'seq',
@@ -390,6 +397,29 @@ export const useSeqStore = create<SeqStore>((set, get) => {
       );
       if (!hasActive && st.session.scenes.length > 0) return st.launchScene(0);
       return startTransport();
+    },
+
+    toggleRecording: async () => {
+      const st = get();
+      if (!st.rig || !st.rig.startRecording || !st.rig.stopRecording) return;
+      if (!st.recording) {
+        if (!st.rig.startRecording()) return;
+        recordingStartMs = Date.now();
+        set({ recording: true, recordingSeconds: 0 });
+        return;
+      }
+      recordingStartMs = null;
+      set({ recording: false, recordingSeconds: 0 });
+      const blob = await st.rig.stopRecording();
+      if (!blob || blob.size <= 44 || typeof document === 'undefined' || typeof URL === 'undefined') return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = recordingFilename(get().session.name);
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     },
 
     launch: (t, s) => {
@@ -659,7 +689,21 @@ export const useSeqStore = create<SeqStore>((set, get) => {
       persist();
     },
 
-    toggleMasterFx: () => set((st) => ({ masterFxOpen: !st.masterFxOpen })),
+    toggleMasterFx: () => {
+      const st = get();
+      if (st.masterFxOpen) {
+        set({ masterFxOpen: false });
+        return;
+      }
+      if (st.focus) lastFocusScene = st.focus.scene;
+      set({
+        masterFxOpen: true,
+        focus: null,
+        drumFxOpen: false,
+        drumFxScope: 'pad',
+        trackFxOpen: false,
+      });
+    },
     openDrumFx: (scope) => set({ drumFxOpen: true, drumFxScope: scope }),
     closeDrumFx: () => set({ drumFxOpen: false }),
     toggleTrackFx: () => set((st) => ({ trackFxOpen: !st.trackFxOpen })),
@@ -725,7 +769,12 @@ export const useSeqStore = create<SeqStore>((set, get) => {
 
     tick: () => {
       const st = get();
-      if (!st.rig || !st.playing) return;
+      if (!st.rig) return;
+      if (st.recording && recordingStartMs != null) {
+        const sec = Math.max(0, Math.floor((Date.now() - recordingStartMs) / 1000));
+        if (sec !== st.recordingSeconds) set({ recordingSeconds: sec });
+      }
+      if (!st.playing) return;
       const { beat, bar } = songPosition(st.rig.now(), st.anchor, st.session.bpm, st.rig.sampleRate);
       if (beat !== st.beat || bar !== st.bar) set({ beat, bar });
     },
@@ -748,7 +797,7 @@ export const useSeqStore = create<SeqStore>((set, get) => {
     exitFocus: () => {
       const f = get().focus;
       if (f) lastFocusScene = f.scene;
-      set({ focus: null, drumFxOpen: false, drumFxScope: 'pad', trackFxOpen: false });
+      set({ focus: null, masterFxOpen: false, drumFxOpen: false, drumFxScope: 'pad', trackFxOpen: false });
     },
 
     focusScene: (s) => {
@@ -906,6 +955,8 @@ export function resetSeqStore(session: SessionDoc = defaultSession()): void {
     trackFxOpen: false,
     swing: 0,
     rig: null,
+    recording: false,
+    recordingSeconds: 0,
     anchor: 0,
     focus: null,
     deviceMode: 'seq',

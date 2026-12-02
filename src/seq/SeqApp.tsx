@@ -55,6 +55,15 @@ export function SeqApp() {
       const st = useSeqStore.getState();
       const el = e.target as HTMLElement | null;
       if (el?.closest('input, textarea, select, [role="slider"], [contenteditable="true"]')) return;
+      if (st.masterFxOpen) {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+          e.preventDefault(); if (e.shiftKey) st.redo(); else st.undo();
+          return;
+        }
+        if (e.key === 'Escape') st.toggleMasterFx();
+        else if (e.key >= '1' && e.key <= String(st.session.tracks.length)) st.enterFocus(Number(e.key) - 1);
+        return;
+      }
       if (st.focus) {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && st.session.tracks[st.focus.track].machine === 'DR1') {
           e.preventDefault(); if (e.shiftKey) useDrumStore.getState().redo(); else useDrumStore.getState().undo(); return;

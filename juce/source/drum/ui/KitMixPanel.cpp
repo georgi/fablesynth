@@ -2,6 +2,7 @@
 #include "../../ui/Theme.h"
 #include "../dsp/DrumParams.h"
 
+#include <atomic>
 #include <cmath>
 #include <numeric>
 
@@ -20,66 +21,190 @@ SideChainInfo drumSideChain(const DrumUiModel& model, bool hosted, const std::ve
 }
 
 // ===================== KitMixLearner =====================
+// Background worker: drains all 16 lock-free PadCaptureTaps off the message
+// thread, runs 50%-overlapping Hann FFTs + Gauss-Newton kit fit, publishes result.
+class KitMixLearner::Worker : public juce::Thread {
+public:
+    Worker(std::array<const fable::PadCaptureTap*, kPads> taps,
+           std::array<uint64_t, kPads> startCursors,
+           double sr, std::vector<double> lvl, std::string refId, double amt, double startedMs)
+        : juce::Thread("FableKitMix"),
+          taps_(taps), cursors_(startCursors), lvl_(std::move(lvl)),
+          refId_(std::move(refId)), amount_(amt), startedMs_(startedMs),
+          capture_(sr, kPads), chunk_((size_t)kBlock) {
+        for (auto& p : pending_) p.reserve((size_t)kBlock * 4);
+        minCursor.store(startCursors[0], std::memory_order_relaxed);
+    }
+
+    std::atomic<double> progress { 0.0 };
+    std::atomic<uint64_t> minCursor { 0 };
+    std::atomic<bool> finished { false };
+    std::atomic<bool> stopRequested { false };
+    std::atomic<bool> finishOnStop { true };
+    juce::WaitableEvent wakeEvent;
+    juce::WaitableEvent drainedEvent;
+
+    // Populated by worker before finished=true; read on message thread after join/acquire.
+    bool hasResult = false;
+    std::vector<am::Bands> resultBands;
+    std::optional<am::KitMixFit> resultFit;
+    std::string fittedRef;
+    double fittedAmount = 0.0;
+
+private:
+    void drainOnce() {
+        uint64_t minC = ~uint64_t(0);
+        for (int i = 0; i < kPads; ++i) {
+            const auto* tap = taps_[(size_t)i];
+            if (!tap) continue;
+            auto& pending = pending_[(size_t)i];
+            for (;;) {
+                const int got = tap->pull(cursors_[(size_t)i], chunk_.data(), nullptr, kBlock);
+                if (got <= 0) break;
+                pending.insert(pending.end(), chunk_.begin(), chunk_.begin() + got);
+            }
+            minC = std::min(minC, cursors_[(size_t)i]);
+            // 50% COLA overlap: advance by kHop = kBlock / 2 per frame.
+            size_t at = 0;
+            while (pending.size() - at >= (size_t)kBlock) {
+                const int frames = (++blocks_[(size_t)i] + 1) * kHop - 1;
+                capture_.add(i, pending.data() + at, kBlock, frames, kHop);
+                at += (size_t)kHop;
+            }
+            if (at > 0) pending.erase(pending.begin(), pending.begin() + (long)at);
+        }
+        if (minC != ~uint64_t(0))
+            minCursor.store(minC, std::memory_order_relaxed);
+    }
+
+    void finalize() {
+        if (capture_.seconds() >= 2.0) {
+            resultBands = capture_.meanBands();
+            fittedRef = refId_;
+            fittedAmount = amount_;
+            resultFit = am::fitKitMix(resultBands, lvl_, am::referenceById(refId_), amount_);
+            hasResult = true;
+        }
+    }
+
+    void run() override {
+        while (!threadShouldExit()) {
+            const bool stopping = stopRequested.load(std::memory_order_acquire);
+            if (stopping && !finishOnStop.load(std::memory_order_acquire)) {
+                finished.store(true, std::memory_order_release);
+                drainedEvent.signal();
+                return;
+            }
+            drainOnce();
+            const double sec = capture_.seconds();
+            progress.store(std::min(1.0, sec / kLearnSeconds), std::memory_order_relaxed);
+            drainedEvent.signal();
+
+            if (sec >= kLearnSeconds
+                || juce::Time::getMillisecondCounterHiRes() - startedMs_ > kTimeoutSeconds * 1000.0
+                || stopping) {
+                finalize();
+                finished.store(true, std::memory_order_release);
+                drainedEvent.signal();
+                return;
+            }
+            wakeEvent.wait(15);
+        }
+    }
+
+    std::array<const fable::PadCaptureTap*, kPads> taps_{};
+    std::array<uint64_t, kPads> cursors_{};
+    std::vector<double> lvl_;
+    std::string refId_;
+    double amount_;
+    double startedMs_;
+    am::KitCapture capture_;
+    std::vector<float> chunk_;
+    std::array<std::vector<float>, kPads> pending_;
+    std::array<int, kPads> blocks_{};
+};
+
 KitMixLearner::KitMixLearner(DrumUiModel& model) : model_(model), params_(model.parameters()) {}
 KitMixLearner::~KitMixLearner() {
-    if (learning_) model_.setPadCapture(false);
+    stopInternal(false);
 }
 
 void KitMixLearner::learn() {
     if (learning_) { stop(); return; }
     if (!model_.padCapture(0)) return;
-    capture_ = std::make_unique<am::KitCapture>(model_.analysisSampleRate(), kPads);
     lvl_.clear();
     for (int i = 0; i < kPads; ++i) lvl_.push_back(readParam(params_, lvl(i)));
     model_.setPadCapture(true);
+    std::array<const fable::PadCaptureTap*, kPads> taps{};
+    std::array<uint64_t, kPads> cursors{};
     for (int i = 0; i < kPads; ++i) {
-        cursors_[(size_t)i] = model_.padCapture(i)->frames();
-        pending_[(size_t)i].clear();
-        blocks_[(size_t)i] = 0;
+        taps[(size_t)i] = model_.padCapture(i);
+        cursors[(size_t)i] = taps[(size_t)i] ? taps[(size_t)i]->frames() : 0;
     }
-    started_ = juce::Time::getMillisecondCounterHiRes();
     progress_ = 0;
     learning_ = true;
+    worker_ = std::make_unique<Worker>(taps, cursors, model_.analysisSampleRate(),
+                                       lvl_, reference_, amount_,
+                                       juce::Time::getMillisecondCounterHiRes());
+    worker_->startThread();
+}
+
+void KitMixLearner::adoptWorkerResult() {
+    if (!worker_ || !worker_->hasResult) return;
+    bands_ = std::move(worker_->resultBands);
+    learnedLvl_ = lvl_;
+    learned_ = true;
+    if (worker_->fittedRef == reference_ && std::abs(worker_->fittedAmount - amount_) < 1e-12)
+        fit_ = std::move(worker_->resultFit);
+    else
+        refit();
 }
 
 void KitMixLearner::poll() {
-    if (!learning_) return;
-    std::vector<float> chunk(kBlock);
-    for (int i = 0; i < kPads; ++i) {
-        const auto* tap = model_.padCapture(i);
-        auto& pending = pending_[(size_t)i];
-        for (;;) {
-            const int got = tap->pull(cursors_[(size_t)i], chunk.data(), nullptr, kBlock);
-            if (got <= 0) break;
-            pending.insert(pending.end(), chunk.begin(), chunk.begin() + got);
-        }
-        // Each pad posts kBlock-frame blocks with the frame count since capture began.
-        size_t at = 0;
-        while (pending.size() - at >= (size_t)kBlock) {
-            const int frames = ++blocks_[(size_t)i] * kBlock - 1;
-            capture_->add(i, pending.data() + at, kBlock, frames);
-            at += (size_t)kBlock;
-        }
-        pending.erase(pending.begin(), pending.begin() + (long)at);
+    if (!learning_ || !worker_) return;
+    worker_->wakeEvent.signal();
+    // Offline fast-render backpressure: never blocks in real-time 30 Hz UI,
+    // keeps tight offline test loops from lapping PadCaptureTap.
+    constexpr uint64_t kBackpressure = (uint64_t)fable::PadCaptureTap::kCapacity / 4;
+    const auto* tap0 = model_.padCapture(0);
+    while (tap0 && !worker_->finished.load(std::memory_order_acquire)) {
+        const uint64_t head = tap0->frames();
+        const uint64_t cur = worker_->minCursor.load(std::memory_order_relaxed);
+        if (head <= cur || head - cur < kBackpressure) break;
+        worker_->wakeEvent.signal();
+        worker_->drainedEvent.wait(25);
     }
-    progress_ = std::min(1.0, capture_->seconds() / kLearnSeconds);
-    if (capture_->seconds() >= kLearnSeconds
-        || juce::Time::getMillisecondCounterHiRes() - started_ > kTimeoutSeconds * 1000)
-        stop();
+    progress_ = worker_->progress.load(std::memory_order_relaxed);
+    if (worker_->finished.load(std::memory_order_acquire)) {
+        if (!worker_->waitForThreadToExit(2000)) worker_->stopThread(1000);
+        learning_ = false;
+        progress_ = 0;
+        model_.setPadCapture(false);
+        adoptWorkerResult();
+        worker_.reset();
+    }
 }
 
 void KitMixLearner::stop() {
-    if (!learning_) return;
+    stopInternal(true);
+}
+
+void KitMixLearner::stopInternal(bool finish) {
+    if (!learning_ && !worker_) return;
     learning_ = false;
     progress_ = 0;
-    model_.setPadCapture(false);
-    if (capture_ && capture_->seconds() >= 2) {
-        bands_ = capture_->meanBands();
-        learnedLvl_ = lvl_;
-        learned_ = true;
-        refit();
+    if (worker_) {
+        worker_->finishOnStop.store(finish, std::memory_order_release);
+        worker_->stopRequested.store(true, std::memory_order_release);
+        worker_->wakeEvent.signal();
+        if (!worker_->waitForThreadToExit(5000))
+            worker_->stopThread(1000);
+        model_.setPadCapture(false);
+        if (finish) adoptWorkerResult();
+        worker_.reset();
+    } else {
+        model_.setPadCapture(false);
     }
-    capture_.reset();
 }
 
 void KitMixLearner::setReference(const std::string& r) { reference_ = r; refit(); }

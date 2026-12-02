@@ -57,10 +57,10 @@ const LaneTag: React.FC<{ t: number }> = ({ t }) => {
         const on = t >= from;
         const u = Math.min(1, Math.max(0, (t - from) / (to - from)));
         return (
-          <div key={label} style={{ opacity: on ? 1 : 0.25, fontFamily: DISPLAY, fontSize: 54, color: C.ice, textShadow: on ? `0 0 34px ${col}` : undefined }}>
+          <div key={label} style={{ opacity: on ? 1 : 0.25, fontFamily: DISPLAY, fontWeight: 300, fontSize: 54, color: C.ice }}>
             {label}
-            <div style={{ height: 4, marginTop: 6, background: `${col}33` }}>
-              <div style={{ height: 4, width: `${u * 100}%`, background: col, boxShadow: `0 0 12px ${col}` }} />
+            <div style={{ height: 2, marginTop: 8, background: 'rgba(255,255,255,0.1)' }}>
+              <div style={{ height: 2, width: `${u * 100}%`, background: col }} />
             </div>
           </div>
         );
@@ -88,7 +88,7 @@ export const Part2: React.FC = () => {
       {post >= 0 && post < 14 && <Flash color="#ffffff" peak={0.7} dur={14} />}
       {post >= 0 && (
         <AbsoluteFill style={{ alignItems: 'center', justifyContent: 'center', opacity: lerp(post, 0, 4, 0, 1) * lerp(post, 34, 46, 1, 0) }}>
-          <div style={{ fontFamily: DISPLAY, fontSize: 210, letterSpacing: '0.08em', color: C.ice, textShadow: `0 0 60px ${C.green}, 0 6px 40px #000`, transform: `scale(${1.15 - 0.15 * Math.min(1, post / 10)})` }}>DROP</div>
+          <div style={{ fontFamily: DISPLAY, fontWeight: 200, fontSize: 210, letterSpacing: '0.12em', color: C.ice, transform: `scale(${1.15 - 0.15 * Math.min(1, post / 10)})` }}>DROP</div>
         </AbsoluteFill>
       )}
     </AbsoluteFill>

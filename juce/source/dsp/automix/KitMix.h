@@ -12,8 +12,12 @@ namespace fable::automix {
 class KitCapture {
 public:
     explicit KitCapture(double sr, int pads = 16) : sampleRate(sr), bands((size_t)pads, Bands{}) {}
-    /** `data` is one pad's block (a power-of-two length); `frames` the samples since capture began. */
-    void add(int pad, const float* data, int size, int frames);
+    /**
+     * `data` is one pad's block (a power-of-two length); `frames` the samples
+     * since capture began. Optional `hop` (< size) scales Parseval energy for
+     * COLA-compliant overlapping frames (e.g. 50% overlap hop = size / 2).
+     */
+    void add(int pad, const float* data, int size, int frames, int hop = 0);
     double seconds() const { return frames / sampleRate; }
     /** Mean band power per pad over the capture window. */
     std::vector<Bands> meanBands() const;
@@ -22,6 +26,11 @@ public:
     std::vector<Bands> bands;
     /** Samples since capture began, the averaging window for every pad. */
     int frames = 0;
+
+private:
+    // Reusable FFT work buffers (eliminates per-FFT heap allocations).
+    std::vector<double> fftRe_, fftIm_, fftWin_, fftPower_;
+    int fftSize_ = 0;
 };
 
 struct KitMixFit {

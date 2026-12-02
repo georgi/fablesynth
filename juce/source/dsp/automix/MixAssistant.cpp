@@ -7,6 +7,7 @@
 namespace fable::automix {
 
 namespace {
+constexpr double PI = 3.14159265358979323846;
 constexpr double INF = std::numeric_limits<double>::infinity();
 const auto db = powerDb;
 
@@ -73,9 +74,129 @@ double kWeightPower(double f) {
     return hp * shelf * shelf;
 }
 
-MixListener::MixListener(double sr, int size, int tracks)
-    : sampleRate(sr), fftSize(size), trackBlocks((size_t)tracks),
-      trackBandPower((size_t)tracks, Bands{}), trackPower((size_t)tracks, 0.0) {}
+// ---- ITU-R BS.1770-4 K-Weighting + 400 ms / 75%-overlap stereo gating ----
+Bs1770Meter::Bs1770Meter(double sampleRate) {
+    prepare(sampleRate);
+}
+
+void Bs1770Meter::prepare(double sampleRate) {
+    sampleRate_ = (std::isfinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
+
+    // Stage 1: Acoustic pre-filter high-shelf (ITU-R BS.1770-4 Annex 1, SR-generalised bilinear).
+    {
+        constexpr double f0 = 1681.974450955533;
+        constexpr double G = 3.999843853973347;
+        constexpr double Q = 0.7071752369554196;
+        const double K = std::tan(PI * f0 / sampleRate_);
+        const double Vh = std::pow(10.0, G / 20.0);
+        const double Vb = std::pow(Vh, 0.4996667741545416);
+        const double K2 = K * K;
+        const double a0 = 1.0 + K / Q + K2;
+        const double b0 = (Vh + Vb * K / Q + K2) / a0;
+        const double b1 = 2.0 * (K2 - Vh) / a0;
+        const double b2 = (Vh - Vb * K / Q + K2) / a0;
+        const double a1 = 2.0 * (K2 - 1.0) / a0;
+        const double a2 = (1.0 - K / Q + K2) / a0;
+        stage1L_ = {b0, b1, b2, a1, a2, 0, 0};
+        stage1R_ = {b0, b1, b2, a1, a2, 0, 0};
+    }
+
+    // Stage 2: Revised Low-frequency B-weighting (RLB) high-pass, unity passband gain.
+    {
+        constexpr double f0 = 38.13547087602444;
+        constexpr double Q = 0.5003270373238773;
+        const double K = std::tan(PI * f0 / sampleRate_);
+        const double K2 = K * K;
+        const double a0 = 1.0 + K / Q + K2;
+        const double b0 = 1.0 / a0;
+        const double b1 = -2.0 / a0;
+        const double b2 = 1.0 / a0;
+        const double a1 = 2.0 * (K2 - 1.0) / a0;
+        const double a2 = (1.0 - K / Q + K2) / a0;
+        stage2L_ = {b0, b1, b2, a1, a2, 0, 0};
+        stage2R_ = {b0, b1, b2, a1, a2, 0, 0};
+    }
+
+    hopSamples_ = std::max(1, (int)std::llround(sampleRate_ * 0.1)); // 100 ms hop (75% overlap of 400 ms block)
+    reset();
+}
+
+void Bs1770Meter::reset() {
+    stage1L_.reset(); stage1R_.reset();
+    stage2L_.reset(); stage2R_.reset();
+    hopCount_ = 0;
+    hopSumSq_ = 0.0;
+    subBlocks_.fill(0.0);
+    subWrite_ = 0;
+    subFilled_ = 0;
+    blockPowers_.clear();
+}
+
+void Bs1770Meter::process(const float* L, const float* R, int n) {
+    if (!L || n <= 0) return;
+    for (int i = 0; i < n; ++i) {
+        const double xl = (double)L[i];
+        const double xr = R ? (double)R[i] : xl;
+        const double yl = stage2L_.process(stage1L_.process(xl));
+        const double yr = stage2R_.process(stage1R_.process(xr));
+        // Stereo BS.1770 channel weights G_L = G_R = 1.0: z = mean(yL^2) + mean(yR^2).
+        hopSumSq_ += yl * yl + yr * yr;
+        if (++hopCount_ >= hopSamples_) {
+            subBlocks_[(size_t)subWrite_] = hopSumSq_ / (double)hopSamples_;
+            subWrite_ = (subWrite_ + 1) & 3;
+            if (subFilled_ < 4) ++subFilled_;
+            if (subFilled_ == 4) {
+                const double blockPower = 0.25 * (subBlocks_[0] + subBlocks_[1] + subBlocks_[2] + subBlocks_[3]);
+                blockPowers_.push_back(blockPower);
+            }
+            hopCount_ = 0;
+            hopSumSq_ = 0.0;
+        }
+    }
+}
+
+double Bs1770Meter::integratedLufs() const {
+    if (blockPowers_.empty()) return -INF;
+    // Stage 1 absolute gate: -70.0 LUFS -> z_j > 10^((-70 + 0.691) / 10).
+    const double absThresh = std::pow(10.0, (-70.0 + 0.691) / 10.0);
+    double absSum = 0.0;
+    size_t absCount = 0;
+    for (double z : blockPowers_) {
+        if (z > absThresh) {
+            absSum += z;
+            ++absCount;
+        }
+    }
+    if (absCount == 0) return -INF;
+    const double absMean = absSum / (double)absCount;
+    // Stage 2 relative gate: Gamma_r = L_abs - 10 LU -> z_j > absMean * 10^(-1) = 0.1 * absMean.
+    const double relThresh = absMean * 0.1;
+    double relSum = 0.0;
+    size_t relCount = 0;
+    for (double z : blockPowers_) {
+        if (z > absThresh && z > relThresh) {
+            relSum += z;
+            ++relCount;
+        }
+    }
+    const double finalMean = relCount > 0 ? (relSum / (double)relCount) : absMean;
+    return -0.691 + 10.0 * std::log10(std::max(finalMean, 1.0e-20));
+}
+
+MixListener::MixListener(double sr, int size, int tracks, int hop)
+    : sampleRate(sr), fftSize(size), hopSize(hop > 0 ? hop : size),
+      trackBlocks((size_t)tracks), trackBandPower((size_t)tracks, Bands{}),
+      trackPower((size_t)tracks, 0.0), inMeter(sr), outMeter(sr) {}
+
+void MixListener::feedLoudnessIn(const float* L, const float* R, int n) {
+    useBs1770_ = true;
+    inMeter.process(L, R, n);
+}
+
+void MixListener::feedLoudnessOut(const float* L, const float* R, int n) {
+    useBs1770_ = true;
+    outMeter.process(L, R, n);
+}
 
 bool MixListener::add(Samples spectrum, Samples input, Samples output, const std::vector<TrackFrame>* tracks) {
     const double inDb = rmsDb(input.data, input.size);
@@ -124,13 +245,16 @@ MixAnalysis analyse(const MixListener& l) {
     MixAnalysis a;
     a.kOffsetDb = kOffset(l.bandPower);
     for (double p : l.bandPower) a.spectrum.push_back(db(p / total));
-    const double blockSeconds = l.fftSize / l.sampleRate;
-    a.lufsIn = gatedLoudness(l.inBlocks, a.kOffsetDb);
+    const double blockSeconds = l.hopSize / l.sampleRate;
+    const bool useTrueBs1770 = l.hasBs1770() && l.inMeter.blockCount() > 0;
+    a.lufsIn = useTrueBs1770 ? l.inMeter.integratedLufs() : gatedLoudness(l.inBlocks, a.kOffsetDb);
     a.peakDb = 20 * std::log10(std::max(l.peak, 1e-10));
     double inSum = 0;
     for (double d : l.inBlocks) inSum += std::pow(10.0, d / 10);
     const double meanIn = db(inSum / std::max<double>(1, (double)l.inBlocks.size()));
-    a.lufsOut = gatedLoudness(l.outBlocks, a.kOffsetDb);
+    a.lufsOut = (useTrueBs1770 && l.outMeter.blockCount() > 0)
+        ? l.outMeter.integratedLufs()
+        : gatedLoudness(l.outBlocks, a.kOffsetDb);
     a.crestDb = a.peakDb - meanIn;
     a.loudDb = percentile(l.inBlocks, 0.9);
     // Each track is weighted by its own spectrum; without one it shares the

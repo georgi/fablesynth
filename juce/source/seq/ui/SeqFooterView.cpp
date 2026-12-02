@@ -156,21 +156,19 @@ void SeqFooterView::paint(juce::Graphics& g) {
 }
 
 void SeqFooterView::paintArtwork(juce::Graphics& g, const PaintState& state) {
-    // master: STOP ALL + live scene chips
+    // master: STOP ALL + live scene labels (Minimal flat surface + hairline)
     {
         auto rf = masterArea.toFloat();
-        g.setGradientFill(juce::ColourGradient(juce::Colour(0xff141824), rf.getX(), rf.getY(),
-                                               juce::Colour(0xff0c0f16), rf.getX(), rf.getBottom(), false));
+        g.setColour(col::bg);
         g.fillRoundedRectangle(rf, 10.0f);
         g.setColour(col::line);
         g.drawRoundedRectangle(rf.reduced(0.5f), 10.0f, 1.0f);
 
         auto bf = stopAllBtn.toFloat();
-        g.setColour(juce::Colour(0xff11141c));
+        g.setColour(col::bg);
         g.fillRoundedRectangle(bf, 6.0f);
-        g.setColour(juce::Colours::white.withAlpha(0.1f));
+        g.setColour(col::controlLine);
         g.drawRoundedRectangle(bf.reduced(0.5f), 6.0f, 1.0f);
-        // Web .sq-stopall: "■ STOP ALL" centered in the button.
         g.setColour(col::text);
         g.setFont(monoFont(8.5f));
         {
@@ -200,22 +198,14 @@ void SeqFooterView::paintArtwork(juce::Graphics& g, const PaintState& state) {
             g.setFont(monoFont(7.0f));
             juce::Rectangle<int> chip(x, cr.getY(), w, cr.getHeight());
             if (chip.getRight() > cr.getRight()) break;
-            g.setColour(juce::Colours::white.withAlpha(0.03f));
-            g.fillRoundedRectangle(chip.toFloat(), 3.0f);
-            g.setColour(juce::Colours::white.withAlpha(0.12f));
-            g.drawRoundedRectangle(chip.toFloat().reduced(0.5f), 3.0f, 1.0f);
-            g.setColour(col::text);
+            g.setColour(col::line);
+            g.drawRoundedRectangle(chip.toFloat().reduced(0.5f), 4.0f, 1.0f);
+            g.setColour(col::textHint);
             g.drawText(txt, chip, juce::Justification::centred);
             x = chip.getRight() + 4;
         }
         if (!state.anyLive) {
-            // Even the "nothing live" placeholder sits in a chip (web wraps
-            // the em-dash in .sq-live-chip).
             juce::Rectangle<int> chip(x, cr.getY(), 18, cr.getHeight());
-            g.setColour(juce::Colours::white.withAlpha(0.03f));
-            g.fillRoundedRectangle(chip.toFloat(), 3.0f);
-            g.setColour(juce::Colours::white.withAlpha(0.12f));
-            g.drawRoundedRectangle(chip.toFloat().reduced(0.5f), 3.0f, 1.0f);
             g.setColour(col::textDim);
             g.drawText(juce::String::fromUTF8("\xe2\x80\x94"), chip, juce::Justification::centred);
         }
@@ -223,58 +213,48 @@ void SeqFooterView::paintArtwork(juce::Graphics& g, const PaintState& state) {
 
     // per-track NOW cells
     for (int t = 0; t < state.tracks; ++t) {
-        const juce::Colour tc { state.colours[t] };
         auto rf = cellArea[t].toFloat();
-        g.setGradientFill(juce::ColourGradient(col::panelHi, rf.getX(), rf.getY(),
-                                               col::panelLo, rf.getX(), rf.getBottom(), false));
+        g.setColour(col::bg);
         g.fillRoundedRectangle(rf, 10.0f);
         g.setColour(col::line);
         g.drawRoundedRectangle(rf.reduced(0.5f), 10.0f, 1.0f);
 
         auto bf = cellStopBtn[t].toFloat();
-        g.setColour(juce::Colour(0xff11141c));
-        g.fillRoundedRectangle(bf, 5.0f);
-        g.setColour(col::line);
-        g.drawRoundedRectangle(bf.reduced(0.5f), 5.0f, 1.0f);
+        g.setColour(col::bg);
+        g.fillRoundedRectangle(bf, 6.0f);
+        g.setColour(col::controlLine);
+        g.drawRoundedRectangle(bf.reduced(0.5f), 6.0f, 1.0f);
         g.setColour(col::textDim);
         g.fillPath(iconStop(cellStopBtn[t].toFloat().withSizeKeepingCentre(7.0f, 7.0f)));
 
         const bool live = state.live[t];
         const bool audible = state.audible[t];
 
-        // The tag/owner pair centers vertically in the cell (web .sq-foot-now
-        // is a centered flex column), instead of hugging the top edge.
         auto na = nowArea[t].withSizeKeepingCentre(nowArea[t].getWidth(), 24);
-        // NOW label brightens to the hint tone while a clip owns the track, so
-        // "which scene is playing here" reads at a glance.
         g.setColour(live ? col::textHint : col::textDim);
         g.setFont(monoFont(7.0f));
         drawSpaced(g, "NOW", na.removeFromTop(10), 1.8f);
 
-        // A brighter, near-white-tinted owner label when audible so it stands
-        // out from an idle track (web parity: .sq-foot-owner.on color 92%).
-        g.setColour(audible ? tc.interpolatedWith(juce::Colours::white, 0.12f)
-                            : juce::Colour(0xff4a5266));
-        g.setFont(monoFont(9.0f, audible));
+        g.setColour(audible ? col::text : col::textDim);
+        g.setFont(monoFont(9.0f));
         g.drawText(state.labels[t], na, juce::Justification::centredLeft);
 
-        // VU
-        auto vf = vuArea[t].toFloat();
-        g.setColour(juce::Colour(0xff0a0d13));
-        g.fillRoundedRectangle(vf, 3.0f);
-        g.setColour(juce::Colours::white.withAlpha(0.06f));
-        g.drawRoundedRectangle(vf.reduced(0.5f), 3.0f, 1.0f);
+        // Minimal 1.5px hairline meter track
+        auto vf = vuArea[t].toFloat().withSizeKeepingCentre((float)vuArea[t].getWidth(), 2.0f);
+        g.setColour(juce::Colours::white.withAlpha(0.10f));
+        g.fillRect(vf);
     }
 }
 
 void SeqFooterView::paintMeters(juce::Graphics& g, const PaintState& state) {
     for (int t = 0; t < state.tracks; ++t) {
-        const auto vf = vuArea[t].toFloat();
-        const juce::Colour tc { state.colours[t] };
-        const float frac = juce::jlimit(0.03f, 1.0f, vuLevel_[t] * 3.2f);
-        auto lit = vf.withWidth(vf.getWidth() * frac);
-        g.setColour(tc);
-        g.fillRoundedRectangle(lit, 3.0f);
+        const auto vf = vuArea[t].toFloat().withSizeKeepingCentre((float)vuArea[t].getWidth(), 2.0f);
+        const juce::Colour tc = minimalTrackColour(state.colours[t]);
+        const float frac = juce::jlimit(0.0f, 1.0f, vuLevel_[t] * 3.2f);
+        if (frac > 0.01f) {
+            g.setColour(tc);
+            g.fillRect(vf.withWidth(vf.getWidth() * frac));
+        }
     }
 }
 

@@ -126,9 +126,9 @@ const camAt = (keys: Cam[], t: number) => {
   return { card: 0, ry: 0, ...k };
 };
 
-const Pointer: React.FC<{ down: boolean; color: string; scale: number }> = ({ down, color, scale }) => (
-  <svg width={34} height={40} viewBox="0 0 34 40" style={{ transform: `scale(${scale * (down ? 0.88 : 1)})`, transformOrigin: '3px 3px', overflow: 'visible', filter: `drop-shadow(0 4px 10px rgba(0,0,0,0.7)) drop-shadow(0 0 ${down ? 14 : 6}px ${color})` }}>
-    <path d="M3 3 L3 31 L10.5 24 L15.5 36 L20.5 34 L15.5 22.5 L26 22.5 Z" fill="#f4f7fc" stroke="#06070b" strokeWidth={2.2} strokeLinejoin="round" />
+const Pointer: React.FC<{ down: boolean; color: string; scale: number }> = ({ down, scale }) => (
+  <svg width={34} height={40} viewBox="0 0 34 40" style={{ transform: `scale(${scale * (down ? 0.88 : 1)})`, transformOrigin: '3px 3px', overflow: 'visible', filter: 'drop-shadow(0 2px 6px rgba(0,0,0,0.65))' }}>
+    <path d="M3 3 L3 31 L10.5 24 L15.5 36 L20.5 34 L15.5 22.5 L26 22.5 Z" fill="#f2f2f0" stroke="#0a0a0b" strokeWidth={2.2} strokeLinejoin="round" />
   </svg>
 );
 
@@ -160,9 +160,8 @@ const Presses: React.FC<{ name: TakeName; t: number; color: string; inv: number 
                 width: (20 + 120 * u) * inv,
                 height: (20 + 120 * u) * inv,
                 borderRadius: '50%',
-                border: `${3 * inv}px solid ${color}`,
+                border: `${2 * inv}px solid ${color}`,
                 opacity: 1 - u,
-                boxShadow: `0 0 ${20 * inv}px ${color}`,
               }}
             />
           </div>,
@@ -207,9 +206,9 @@ export const TakePlayer: React.FC<{
       <AbsoluteFill
         style={{
           transform: `translate(${sx}px, ${sy}px) scale(${cardScale}) rotateX(${7 * card}deg) rotateY(${(k.ry ?? 0) - 9 * card}deg)`,
-          borderRadius: 18 * card,
+          borderRadius: 12 * card,
           overflow: 'hidden',
-          boxShadow: card > 0.01 ? `0 0 0 1px ${accent}66, 0 50px 120px rgba(0,0,0,0.75), 0 0 90px ${accent}33` : undefined,
+          boxShadow: card > 0.01 ? '0 0 0 1px rgba(255,255,255,0.14)' : undefined,
           background: C.void,
         }}
       >
@@ -261,7 +260,7 @@ export const Spectrum: React.FC<{ name: TakeName; offsetMs: number; color: strin
           right: 0,
           bottom: 0,
           height: height + 60,
-          background: 'linear-gradient(to top, rgba(6,7,11,0.92), rgba(6,7,11,0))',
+          background: 'linear-gradient(to top, rgba(10,10,11,0.9), rgba(10,10,11,0))',
         }}
       />
       <svg width={1920} height={height} style={{ position: 'absolute', left: 0, bottom: 0, opacity }}>
@@ -307,21 +306,19 @@ export const Readout: React.FC<{ label: string; value: string | null; color: str
       textAlign: align,
       pointerEvents: 'none',
       padding: '20px 30px',
-      borderRadius: 16,
-      background: 'rgba(6,7,11,0.8)',
-      backdropFilter: 'blur(14px)',
-      border: '1px solid rgba(255,255,255,0.07)',
-      boxShadow: '0 20px 60px rgba(0,0,0,0.5)',
+      borderRadius: 10,
+      background: 'rgba(10,10,11,0.9)',
+      border: '1px solid rgba(255,255,255,0.12)',
     }}
   >
-    <div style={{ fontFamily: MONO, fontWeight: 600, fontSize: 22, letterSpacing: '0.35em', color }}>{label}</div>
+    <div style={{ fontFamily: MONO, fontWeight: 400, fontSize: 20, letterSpacing: '0.32em', color }}>{label}</div>
     <div
       style={{
         fontFamily: DISPLAY,
-        fontSize: 84,
+        fontWeight: 300,
+        fontSize: 80,
         letterSpacing: '0.04em',
         color: C.ice,
-        textShadow: `0 0 40px ${color}88, 0 4px 30px rgba(0,0,0,0.9)`,
         lineHeight: 1.05,
         fontVariantNumeric: 'tabular-nums',
       }}

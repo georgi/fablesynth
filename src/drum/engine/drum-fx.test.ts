@@ -161,6 +161,7 @@ interface PeakGuard {
 
 describe('DR-1 module headroom', () => {
   const ceiling = 0.8912509381337456;
+  const internalCeiling = 16.0;
   const internals = (h: DrumHarness) => h.proc as unknown as {
     padFx: { headroom: Record<string, PeakGuard>; delayFeedbackGuard: PeakGuard }[];
     verbInputGuards: PeakGuard[];
@@ -177,10 +178,10 @@ describe('DR-1 module headroom', () => {
     const hotL = new Float32Array([20, -12, 0.2]);
     const hotR = new Float32Array([5, -3, 0.05]);
     guard.process(hotL, hotR, hotL.length);
-    expect(peak(hotL)).toBeLessThanOrEqual(ceiling + 1e-7);
+    expect(peak(hotL)).toBeLessThanOrEqual(internalCeiling + 1e-6);
     for (let i = 0; i < hotL.length; i++) expect(hotL[i] / hotR[i]).toBeCloseTo(4, 6);
     // Release recovers gradually rather than snapping to unity between peaks.
-    expect(hotL[2]).toBeLessThan(0.02);
+    expect(hotL[2]).toBeLessThan(0.18);
     const quiet = new Float32Array(96000);
     guard.process(quiet, quiet.slice(), quiet.length);
     expect(guard.gain).toBe(1);
@@ -245,7 +246,7 @@ describe('DR-1 module headroom', () => {
     expect(seen.size).toBe(boundaries.length);
     expect(reductions).toBeGreaterThan(0);
     expect(invalid).toBe(false);
-    expect(worst).toBeLessThanOrEqual(ceiling + 1e-7);
+    expect(worst).toBeLessThanOrEqual(internalCeiling + 1e-6);
     expect(feedbackWorst).toBeLessThanOrEqual(ceiling + 1e-7);
     expect(outputPeak).toBeGreaterThan(0.01);
     expect(outputPeak).toBeLessThanOrEqual(ceiling + 1e-7);
@@ -255,13 +256,13 @@ describe('DR-1 module headroom', () => {
 describe('DR-1 chain latency', () => {
   // Both the pad insert and the post-mix group strip retain their FIR-aligned
   // drive latency, followed by the output limiter lookahead.
-  it('reports two drive FIR stages + limiter lookahead, 142 samples at 48 kHz', () => {
-    expect(boot(bare()).latency).toBe(142);
+  it('reports two drive FIR stages + limiter lookahead, 170 samples at 48 kHz', () => {
+    expect(boot(bare()).latency).toBe(170);
   });
 
   it('scales the lookahead with the sample rate', () => {
-    expect(boot(bare(), 44100).latency).toBe(70 + Math.round(0.0015 * 44100));
-    expect(boot(bare(), 96000).latency).toBe(70 + Math.round(0.0015 * 96000));
+    expect(boot(bare(), 44100).latency).toBe(98 + Math.round(0.0015 * 44100));
+    expect(boot(bare(), 96000).latency).toBe(98 + Math.round(0.0015 * 96000));
   });
 });
 

@@ -153,7 +153,7 @@ private:
         return a[kind_];
     }
     juce::Colour ink() const {
-        static const juce::uint32 c[] = {0xffff6b5d, 0xffb18cff, 0xff4de8ff, 0xff9dffb0, 0xffffa14d};
+        static const juce::uint32 c[] = {0xffff6b5d, 0xffc3a8ee, 0xff6fd0e6, 0xff9dffb0, 0xffe8c27e};
         return juce::Colour(c[kind_]);
     }
     float value(const char* field) const {

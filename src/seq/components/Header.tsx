@@ -14,6 +14,8 @@ import { TransportGlyph } from './TransportGlyph';
 export function Header() {
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const playing = useSeqStore((s) => s.playing);
+  const recording = useSeqStore((s) => s.recording);
+  const recordingSeconds = useSeqStore((s) => s.recordingSeconds);
   const powered = useSeqStore((s) => s.powered);
   const beat = useSeqStore((s) => s.beat);
   const bar = useSeqStore((s) => s.bar);
@@ -23,7 +25,8 @@ export function Header() {
   const masterVol = useSeqStore((s) => s.masterVol);
   const masterFxOpen = useSeqStore((s) => s.masterFxOpen);
   const sessionName = useSeqStore((s) => s.session.name);
-  const { toggleTransport, cycleQuant, setSwing, setMasterVol, loadSessionPreset, startTour, toggleMasterFx } = useSeqStore.getState();
+  const { toggleTransport, toggleRecording, cycleQuant, setSwing, setMasterVol, loadSessionPreset, startTour, toggleMasterFx } = useSeqStore.getState();
+  const recClock = `${pad2(Math.floor(recordingSeconds / 60))}:${pad2(recordingSeconds % 60)}`;
 
   return (
     <header className="sq-top">
@@ -42,6 +45,17 @@ export function Header() {
         >
           <TransportGlyph kind={playing ? 'stop' : 'play'} />
         </button>
+        <button
+          className={`sq-rec${recording ? ' on' : ''}`}
+          onClick={() => void toggleRecording()}
+          disabled={!powered}
+          title={recording ? 'Stop recording and save WAV' : 'Record live stereo WAV'}
+          aria-label={recording ? 'Stop recording' : 'Start recording'}
+          aria-pressed={recording}
+        >
+          <span className="sq-rec-dot" />
+          {recording && <span className="sq-rec-time">{recClock}</span>}
+        </button>
       </div>
 
       <label className="sq-session-preset">
@@ -53,11 +67,7 @@ export function Header() {
       </label>
 
       <button className="sq-sessions-open" onClick={() => setSessionsOpen(true)} title="Saved sessions">SESSIONS</button>
-      <button className={`sq-master-fx-toggle${masterFxOpen ? ' on' : ''}`} onClick={() => {
-        const st = useSeqStore.getState();
-        if (!st.masterFxOpen && st.focus) st.exitFocus();
-        toggleMasterFx();
-      }} aria-pressed={masterFxOpen} title="Show master effects">MASTER FX</button>
+      <button className={`sq-master-fx-toggle${masterFxOpen ? ' on' : ''}`} onClick={() => toggleMasterFx()} aria-pressed={masterFxOpen} title="Show master effects">MASTER FX</button>
       {sessionsOpen && <SessionLibraryBrowser onClose={() => setSessionsOpen(false)} />}
 
       <div className="sq-quant">

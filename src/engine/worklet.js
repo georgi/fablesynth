@@ -370,7 +370,7 @@ const FXREVERB_TYPE = PID['fx.reverb.type'], FXREVERB_DAMP = PID['fx.reverb.damp
 // PLATE wet trim, so a type switch keeps the wet level. At SIZE 0.8 the tank
 // is 2.6 dB louder than the ROOM network under a held sound and 4.6 dB louder
 // in the tail; the trim sits between the two. Mirrors Fx.cpp.
-const PLATE_GAIN = 0.66;
+const PLATE_GAIN = 0.62;
 const FXCOMP_ON = PID['fx.comp.on'], FXCOMP_THR = PID['fx.comp.thr'], FXCOMP_GAIN = PID['fx.comp.gain'];
 const FXOTT_ON = PID['fx.ott.on'], FXOTT_DEPTH = PID['fx.ott.depth'], FXOTT_TIME = PID['fx.ott.time'],
       FXOTT_UP = PID['fx.ott.up'], FXOTT_DOWN = PID['fx.ott.down'];
@@ -483,10 +483,11 @@ class Rng {
 }
 
 // CURVE envelope segment shapes (Engine.cpp envCurveExp/envRise/envFall):
-// c = 0.5 is linear and the exponent doubles every 12 % away from it.
-function envCurveExp(c) { return Math.pow(2, Math.abs(c - 0.5) * 100 / 12); }
-function envRise(x, c, p) { return c <= 0.5 ? Math.pow(x, p) : 1 - Math.pow(1 - x, p); }
-function envFall(x, c, p) { return c >= 0.5 ? Math.pow(1 - x, p) : 1 - Math.pow(x, p); }
+// c = 0.5 is linear (p === 1 fast path skips Math.pow) and the exponent
+// doubles every 12 % away from it.
+function envCurveExp(c) { return c === 0.5 ? 1 : Math.pow(2, Math.abs(c - 0.5) * 100 / 12); }
+function envRise(x, c, p) { return p === 1 ? x : (c <= 0.5 ? Math.pow(x, p) : 1 - Math.pow(1 - x, p)); }
+function envFall(x, c, p) { return p === 1 ? 1 - x : (c >= 0.5 ? Math.pow(1 - x, p) : 1 - Math.pow(x, p)); }
 
 // Minimum mod-envelope attack on a mono retrigger (Env.softAttack).
 const RETRIGGER_SOFT_SEC = 0.004;
@@ -595,7 +596,12 @@ class Env {
     }
     return this.level;
   }
-  processBlock(n) { for (let i = 0; i < n; i++) this.process(); return this.level; }
+  processBlock(n) {
+    if (this.state === 0) return this.level;
+    if (this.state === 3) { this.level = this.s; return this.level; }
+    for (let i = 0; i < n; i++) this.process();
+    return this.level;
+  }
 }
 
 class LFO {
@@ -651,17 +657,20 @@ function wrapOscPhase(phase, size) {
 
 const SUBSQ_MIP = { off: 0, offFine: 0, blend: 0 };
 
+// Crossfade length for discrete switches (3 ms, matching Engine::xfSamples).
+const XF_SAMPLES = Math.max(8, (0.003 * sampleRate) | 0);
+const ON_RAMP_STEP = 1 / Math.max(1, 0.003 * sampleRate);
+
 // Per-voice runtime state for one filter (both the persistent DSP state and the
 // block-rate coefficients). Kept allocation-free so coef updates never trigger GC.
-function makeFilterState() {
+function makeFilterCore() {
   return {
     svf: new Float64Array(8),   // SVF: 2 stages x 2 ch x (ic1, ic2)
     fmt: new Float64Array(12),  // formant: 2 ch x 3 bands x (s1, s2)
-    combL: new Float32Array(COMB_MAX),
-    combR: new Float32Array(COMB_MAX),
     combW: 0,
     cutSm: 0,
     osL: makeDriveOs(), osR: makeDriveOs(), adaaMix: 0, // drive oversampler + smoothed enable mix
+    drive: 0,
     ftype: 0, twoPole: false,
     k1: 0,                      // SVF damping, stage 1 (a1..a3 ramp per sub-block)
     k2: 0,                      // SVF damping, stage 2 (LP24 only; = k1 elsewhere)
@@ -672,11 +681,34 @@ function makeFilterState() {
   };
 }
 
-function resetFilterState(fs) {
-  fs.svf.fill(0); fs.fmt.fill(0);
-  fs.combL.fill(0); fs.combR.fill(0); fs.combW = 0;
-  fs.cutSm = 0; resetDriveOs(fs.osL); resetDriveOs(fs.osR); fs.adaaMix = 0;
+function makeFilterState() {
+  const fs = makeFilterCore();
+  fs.combL = new Float32Array(COMB_MAX);
+  fs.combR = new Float32Array(COMB_MAX);
+  return fs;
+}
+
+function copyFilterCore(dst, src) {
+  dst.svf.set(src.svf); dst.fmt.set(src.fmt);
+  dst.combW = src.combW; dst.cutSm = src.cutSm;
+  copyDriveOs(dst.osL, src.osL); copyDriveOs(dst.osR, src.osR);
+  dst.adaaMix = src.adaaMix; dst.drive = src.drive;
+  dst.ftype = src.ftype; dst.twoPole = src.twoPole;
+  dst.k1 = src.k1; dst.k2 = src.k2;
+  dst.cutTarget = src.cutTarget; dst.cutPrev = src.cutPrev;
+  dst.combLen = src.combLen; dst.combLenPrev = src.combLenPrev; dst.combFb = src.combFb;
+  dst.fc.set(src.fc); dst.famp.set(src.famp);
+}
+
+function resetFilterCore(fs) {
+  fs.svf.fill(0); fs.fmt.fill(0); fs.combW = 0;
+  fs.cutSm = 0; resetDriveOs(fs.osL); resetDriveOs(fs.osR); fs.adaaMix = 0; fs.drive = 0;
   fs.cutPrev = 0; fs.combLenPrev = 0;
+}
+
+function resetFilterState(fs) {
+  resetFilterCore(fs);
+  fs.combL.fill(0); fs.combR.fill(0);
 }
 
 function makeOscState() {
@@ -687,6 +719,7 @@ function makeOscState() {
     gr: new Float32Array(MAXUNI),
     uni: 1, off0: 0, off1: 0, off0b: 0, off1b: 0, mipBlend: 0,
     ft: 0, gain: 0, mask: 0, size: 0, data: null, posSm: -1,
+    tableIdx: -1, wasOn: false, warpSel: -1,
     // Previous chunk's targets — renderOsc ramps to this chunk's across n
     // samples so block-rate modulation has no staircase (finding W1).
     pIncs: new Float64Array(MAXUNI),
@@ -699,8 +732,24 @@ function makeOscState() {
     // Modulator role (the other oscillator's FM/AM/RM): a clean center voice
     // with its own phase. cinc is the undetuned increment; modOk marks the
     // table state as valid for this chunk.
-    cinc: 0, pCinc: -1, mph: 0, modOk: false,
+    cinc: 0, pCinc: -1, mph: 0, pModFt: 0, pModOff0: -1, modOk: false,
   };
+}
+
+function copyOscState(dst, src) {
+  dst.phases.set(src.phases); dst.incs.set(src.incs);
+  dst.gl.set(src.gl); dst.gr.set(src.gr);
+  dst.uni = src.uni; dst.off0 = src.off0; dst.off1 = src.off1;
+  dst.off0b = src.off0b; dst.off1b = src.off1b; dst.mipBlend = src.mipBlend;
+  dst.ft = src.ft; dst.gain = src.gain; dst.mask = src.mask; dst.size = src.size;
+  dst.data = src.data; dst.posSm = src.posSm;
+  dst.tableIdx = src.tableIdx; dst.wasOn = src.wasOn; dst.warpSel = src.warpSel;
+  dst.pIncs.set(src.pIncs); dst.pGl.set(src.pGl); dst.pGr.set(src.pGr);
+  dst.pFt = src.pFt; dst.pOff0 = src.pOff0; dst.pUni = src.pUni; dst.havePrev = src.havePrev;
+  dst.warp = src.warp; dst.warpW = src.warpW; dst.wf = src.wf;
+  dst.pWarp = src.pWarp; dst.pWarpW = src.pWarpW; dst.pWf = src.pWf;
+  dst.cinc = src.cinc; dst.pCinc = src.pCinc; dst.mph = src.mph;
+  dst.pModFt = src.pModFt; dst.pModOff0 = src.pModOff0; dst.modOk = src.modOk;
 }
 
 class Voice {
@@ -712,9 +761,17 @@ class Voice {
     this.lfo1 = new LFO(); this.lfo2 = new LFO(); this.lfo3 = new LFO(); this.lfo4 = new LFO();
     this.rand = 0; // RANDOM source: one unipolar draw per note
     this.oA = makeOscState(); this.oB = makeOscState();
+    this.oldA = makeOscState(); this.oldB = makeOscState();
+    this.aXfRemain = 0; this.aXfLen = 0; this.bXfRemain = 0; this.bXfLen = 0;
     this.subPhase = 0; this.subIncPrev = -1; this.ampFacPrev = -1;
+    this.subOnSm = -1; this.noiseOnSm = -1;
+    this.subShapePrev = -1; this.subShapeOld = -1; this.subXfRemain = 0; this.subXfLen = 0;
     this.pb = [0, 0, 0, 0, 0, 0, 0]; // pink noise filter state
     this.f1 = makeFilterState(); this.f2 = makeFilterState();
+    this.f1Old = makeFilterCore(); this.f2Old = makeFilterCore();
+    this.fHave = false; this.fRoute = -1; this.fOn1 = false; this.fOn2 = false;
+    this.oRoute = -1; this.oOn1 = false; this.oOn2 = false;
+    this.fXfRemain = 0; this.fXfLen = 0;
     this.dcxL = 0; this.dcxR = 0; this.dcyL = 0; this.dcyR = 0;
     this.ampSm = 0; // declick-slewed amp env level (AMP_SLEW_SEC)
     this.velSm = -1; // slewed velGain (VEL_SLEW_SEC); -1 = note from silence
@@ -738,11 +795,19 @@ class Voice {
       this.oB.phases[i] = phaseRandB ? rng.next() * 2048 : 0;
     }
     this.oA.mph = this.oB.mph = 0; this.oA.pCinc = this.oB.pCinc = -1;
+    this.oA.pModOff0 = this.oB.pModOff0 = -1;
+    this.oA.warpSel = this.oB.warpSel = -1;
+    this.oA.tableIdx = this.oB.tableIdx = -1; this.oA.wasOn = this.oB.wasOn = false;
     this.oA.posSm = -1; this.oB.posSm = -1;
     // A fresh note has no previous chunk to ramp from.
     this.oA.havePrev = false; this.oB.havePrev = false;
-    this.subPhase = 0; this.subIncPrev = -1; this.ampFacPrev = -1;
+    this.oA.data = this.oB.data = this.oldA.data = this.oldB.data = null;
+    this.subPhase = 0; this.subIncPrev = -1; this.subOnSm = -1; this.noiseOnSm = -1; this.ampFacPrev = -1;
+    this.subShapePrev = -1; this.subShapeOld = -1; this.subXfRemain = 0;
+    this.aXfRemain = 0; this.bXfRemain = 0;
+    this.fHave = false; this.fXfRemain = 0;
     resetFilterState(this.f1); resetFilterState(this.f2);
+    resetFilterCore(this.f1Old); resetFilterCore(this.f2Old);
     this.dcxL = this.dcxR = this.dcyL = this.dcyR = 0;
   }
   // Mono note change without legato (Engine.cpp Voice::retrigger): restart the
@@ -900,7 +965,7 @@ class HalfBandFir {
 // Oversampler and drive scratch. Module-level and grown on demand: the render
 // thread must never allocate. OS_X4 holds 4x the block length.
 let OS_IN = new Float64Array(128), OS_X2 = new Float64Array(256);
-let OS_X4 = new Float64Array(512), OS_Y2 = new Float64Array(256);
+let OS_X4 = new Float64Array(512), OS_X8 = new Float64Array(1024), OS_Y4 = new Float64Array(512), OS_Y2 = new Float64Array(256);
 let FX_EQL = new Float64Array(128), FX_EQR = new Float64Array(128);
 let FX_DRYL = new Float64Array(128), FX_DRYR = new Float64Array(128);
 let FX_WETL = new Float64Array(128), FX_WETR = new Float64Array(128);
@@ -912,7 +977,7 @@ function stereoEnergy(L, R, n) {
 function fxScratch(n) {
   if (OS_IN.length >= n) return;
   OS_IN = new Float64Array(n); OS_X2 = new Float64Array(2 * n);
-  OS_X4 = new Float64Array(4 * n); OS_Y2 = new Float64Array(2 * n);
+  OS_X4 = new Float64Array(4 * n); OS_X8 = new Float64Array(8 * n); OS_Y4 = new Float64Array(4 * n); OS_Y2 = new Float64Array(2 * n);
   FX_EQL = new Float64Array(n); FX_EQR = new Float64Array(n);
   FX_DRYL = new Float64Array(n); FX_DRYR = new Float64Array(n);
   FX_WETL = new Float64Array(n); FX_WETR = new Float64Array(n);
@@ -920,8 +985,8 @@ function fxScratch(n) {
 
 // 4x drive oversampler stages: 63-tap first half-band (2x), 17-tap second (4x).
 // Total up+shape+down group delay is an exact integer in base samples.
-const HB1_TAPS = 63, HB2_TAPS = 17;
-const DRIVE_LATENCY = ((HB1_TAPS - 1) / 2 + (HB2_TAPS - 1) / 4) | 0; // 35
+const HB1_TAPS = 79, HB2_TAPS = 33, HB3_TAPS = 17, HB_BETA = 8.5;
+const DRIVE_LATENCY = ((HB1_TAPS - 1) / 2 + (HB2_TAPS - 1) / 4 + (HB3_TAPS - 1) / 8) | 0; // 49
 
 // Classic Freeverb tuning, scaled to the device sample rate. The web build used
 // a ConvolverNode fed a random-noise impulse that was RE-RENDERED on every SIZE
@@ -937,9 +1002,9 @@ class Fx {
     const scale = sampleRate / 44100;
     this.headroom = {};
     for (const stage of ['input', 'eq', 'ott', 'comp', 'drive', 'lab', 'chorus', 'delay', 'reverb']) {
-      this.headroom[stage] = new globalThis.FablePeakGuard(sampleRate);
+      this.headroom[stage] = new globalThis.FablePeakGuard(sampleRate, 16.0);
     }
-    this.delayFeedbackGuard = new globalThis.FablePeakGuard(sampleRate);
+    this.delayFeedbackGuard = new globalThis.FablePeakGuard(sampleRate, 0.8912509381337456);
     // LAB stages between drive and chorus (lab-worklet.js, port of LabFx.h).
     this.lab = new globalThis.FableLabFx(sampleRate);
     this.labSettings = { ...this.lab.settings };
@@ -962,10 +1027,10 @@ class Fx {
 
     this.driveK = 1; this.drivePre = 1; this.driveNorm = 1;
     this.driveWet = new Smooth(); this.driveDry = new Smooth();
-    this.up1L = new HalfBandFir(HB1_TAPS, 6); this.up2L = new HalfBandFir(HB2_TAPS, 6);
-    this.dn2L = new HalfBandFir(HB2_TAPS, 6); this.dn1L = new HalfBandFir(HB1_TAPS, 6);
-    this.up1R = new HalfBandFir(HB1_TAPS, 6); this.up2R = new HalfBandFir(HB2_TAPS, 6);
-    this.dn2R = new HalfBandFir(HB2_TAPS, 6); this.dn1R = new HalfBandFir(HB1_TAPS, 6);
+    this.up1L = new HalfBandFir(HB1_TAPS, HB_BETA); this.up2L = new HalfBandFir(HB2_TAPS, HB_BETA); this.up3L = new HalfBandFir(HB3_TAPS, HB_BETA);
+    this.dn3L = new HalfBandFir(HB3_TAPS, HB_BETA); this.dn2L = new HalfBandFir(HB2_TAPS, HB_BETA); this.dn1L = new HalfBandFir(HB1_TAPS, HB_BETA);
+    this.up1R = new HalfBandFir(HB1_TAPS, HB_BETA); this.up2R = new HalfBandFir(HB2_TAPS, HB_BETA); this.up3R = new HalfBandFir(HB3_TAPS, HB_BETA);
+    this.dn3R = new HalfBandFir(HB3_TAPS, HB_BETA); this.dn2R = new HalfBandFir(HB2_TAPS, HB_BETA); this.dn1R = new HalfBandFir(HB1_TAPS, HB_BETA);
     this.dryL = new DelayLine(DRIVE_LATENCY + 4); this.dryR = new DelayLine(DRIVE_LATENCY + 4);
     this.driveSilenced = false;
     this.monoRun = false;
@@ -1142,16 +1207,15 @@ class Fx {
   // 2x then 4x, shape all 4n samples in one flat loop, then decimate back.
   // Stage at a time rather than six filter calls per sample; the decimators
   // keep the phase aligned with the integer DRIVE_LATENCY group delay.
-  driveBlock(u1, u2, d2, d1, out, n) {
+  driveBlock(u1, u2, u3, d3, d2, d1, out, n) {
     u1.interpBlock(OS_IN, OS_X2, n);
     u2.interpBlock(OS_X2, OS_X4, 2 * n);
-    // tanh is bounded — no pre-clamp (a hard clamp is its own nonsmooth
-    // nonlinearity). The old web path was a 513-point WaveShaper table read at
-    // 2x with linear interpolation between entries.
+    u3.interpBlock(OS_X4, OS_X8, 4 * n);
     const color = u1 === this.up1L ? this.driveColorL : this.driveColorR;
-    const K = this.driveK, norm = this.driveNorm, m = 4 * n;
-    for (let i = 0; i < m; i++) OS_X4[i] = color.shape(OS_X4[i], K, norm);
-    d2.decimBlock(OS_X4, OS_Y2, 2 * n);
+    const K = this.driveK, norm = this.driveNorm, m = 8 * n;
+    for (let i = 0; i < m; i++) OS_X8[i] = color.shapeAdaa(OS_X8[i], K, norm);
+    d3.decimBlock(OS_X8, OS_Y4, 4 * n);
+    d2.decimBlock(OS_Y4, OS_Y2, 2 * n);
     d1.decimBlock(OS_Y2, out, n);
   }
 
@@ -1160,8 +1224,8 @@ class Fx {
   // filters run, their state would be exactly this.
   syncRight() {
     this.driveColorR.copyShapeFrom(this.driveColorL);
-    this.up1R.copyFrom(this.up1L); this.up2R.copyFrom(this.up2L);
-    this.dn2R.copyFrom(this.dn2L); this.dn1R.copyFrom(this.dn1L);
+    this.up1R.copyFrom(this.up1L); this.up2R.copyFrom(this.up2L); this.up3R.copyFrom(this.up3L);
+    this.dn3R.copyFrom(this.dn3L); this.dn2R.copyFrom(this.dn2L); this.dn1R.copyFrom(this.dn1L);
     this.dryR.copyFrom(this.dryL);
     this.monoRun = false;
   }
@@ -1186,8 +1250,8 @@ class Fx {
       // path is exactly `1 * dry`, not `(1 - eps) * dry`.
       this.driveWet.snap(0); this.driveDry.snap(1);
       this.driveColorL.reset(); this.driveColorR.reset();
-      this.up1L.reset(); this.up2L.reset(); this.dn2L.reset(); this.dn1L.reset();
-      this.up1R.reset(); this.up2R.reset(); this.dn2R.reset(); this.dn1R.reset();
+      this.up1L.reset(); this.up2L.reset(); this.up3L.reset(); this.dn3L.reset(); this.dn2L.reset(); this.dn1L.reset();
+      this.up1R.reset(); this.up2R.reset(); this.up3R.reset(); this.dn3R.reset(); this.dn2R.reset(); this.dn1R.reset();
     }
     this.driveSilenced = driveSilent;
     if (chorusGate && !this.chorusGated) { this.chWet.snap(0); this.chDry.snap(1); this.chDl1.reset(); this.chDl2.reset(); }
@@ -1209,7 +1273,7 @@ class Fx {
 
     const combL = this.combL, combR = this.combR, apL = this.apL, apR = this.apR;
     fxScratch(n);
-    this.headroom.input.process(L, R, n);
+    this.headroom.input.process(L, R, n, offset);
 
     // ---- four-band EQ (first FX; shared smoothing/type-crossfade contract) ----
     // Into double scratch, not back into L/R: the whole chain stays in double
@@ -1258,10 +1322,10 @@ class Fx {
     } else {
       const pre = this.drivePre;
       for (let i = 0; i < n; i++) OS_IN[i] = pre * FX_EQL[i];
-      this.driveBlock(this.up1L, this.up2L, this.dn2L, this.dn1L, FX_WETL, n);
+      this.driveBlock(this.up1L, this.up2L, this.up3L, this.dn3L, this.dn2L, this.dn1L, FX_WETL, n);
       if (!mono) {
         for (let i = 0; i < n; i++) OS_IN[i] = pre * FX_EQR[i];
-        this.driveBlock(this.up1R, this.up2R, this.dn2R, this.dn1R, FX_WETR, n);
+        this.driveBlock(this.up1R, this.up2R, this.up3R, this.dn3R, this.dn2R, this.dn1R, FX_WETR, n);
       }
       for (let i = 0; i < n; i++) {
         const wet = this.driveWet.next(), dry = this.driveDry.next();
@@ -1393,6 +1457,8 @@ class FableProcessor extends AudioWorkletProcessor {
     // matches the 48 kHz reference. Mirrors Engine::prepare.
     const rr = 48000 / sampleRate;
     this.dcR = Math.pow(DC_R, rr);
+    this.slewK = 1 - Math.exp(-1 / (AMP_SLEW_SEC * sampleRate));
+    this.velK = 1 - Math.exp(-1 / (VEL_SLEW_SEC * sampleRate));
     this.pinkP = new Float64Array(6);
     this.pinkG = new Float64Array(6);
     for (let i = 0; i < 6; i++) {
@@ -1463,6 +1529,15 @@ class FableProcessor extends AudioWorkletProcessor {
     this.f1R = new Float32Array(128);
     this.f2L = new Float32Array(128);
     this.f2R = new Float32Array(128);
+    // Discrete-switch crossfade scratch (mirrors Engine.h g1_/g2_/x_).
+    this.g1L = new Float32Array(128);
+    this.g1R = new Float32Array(128);
+    this.g2L = new Float32Array(128);
+    this.g2R = new Float32Array(128);
+    this.xL = new Float32Array(128);
+    this.xR = new Float32Array(128);
+    this._filtOut = { oL: null, oR: null };
+    this._filtOldOut = { oL: null, oR: null };
     // Per-voice modulation scratch (reused per render — no per-call allocation).
     // _modAccum[i]: route sum for param i. _pm: a full copy of `p` with the
     // modulated params overwritten, so every read is a plain array index.
@@ -2137,7 +2212,7 @@ class FableProcessor extends AudioWorkletProcessor {
   setupOsc(o, base, wbase, obase, voice, pm, mPitch, mPan, n, wantMod) {
     const p = this.p;
     o.modOk = false;
-    if (!wantMod) o.pCinc = -1;
+    if (!wantMod) { o.pCinc = -1; o.pModOff0 = -1; }
     if (!p[base + O_ON]) return false;
     const table = this.tables[p[base + O_TABLE] | 0];
     if (!table) return false;
@@ -2185,7 +2260,9 @@ class FableProcessor extends AudioWorkletProcessor {
     o.warp = mode; o.warpW = w; o.wf = wf;
 
     const uni = Math.max(1, Math.min(MAXUNI, p[base + O_UNI] | 0));
-    const det = pm[base + O_DET];
+    let det = pm[base + O_DET];
+    if (!Number.isFinite(det)) det = 0;
+    else det = Math.max(0, Math.min(1, det));
     const spr = pm[base + O_SPR];
     const blend = Math.min(1, Math.max(0, pm[base + O_BLEND])); // clamp matches JUCE
     const basePan = Math.max(-1, Math.min(1, pm[base + O_PAN] + mPan));
@@ -2257,25 +2334,50 @@ class FableProcessor extends AudioWorkletProcessor {
   }
 
   // Render the oscillator's modulator signal for the other oscillator's
-  // FM/AM/RM warp: one undetuned, unwarped voice of its current table frame.
+  // FM/AM/RM warp: one undetuned, unwarped voice of its current table frame,
+  // with per-sample morph ramp and mip crossfade.
   renderMod(o, out, n) {
     const data = o.data, mask = o.mask, size = o.size;
-    const off0 = o.off0, off1 = o.off1, ft = o.ft;
-    const inc1 = o.cinc;
-    const inc0 = o.pCinc > 0 ? o.pCinc : inc1;
-    const dInc = (inc1 - inc0) / n;
+    const off0 = o.off0, off1 = o.off1;
+    const invN = 1 / n;
+    const ft1 = o.ft;
+    const ft0 = o.pModOff0 === off0 ? o.pModFt : ft1;
+    const dFt = (ft1 - ft0) * invN;
+    const blend = o.mipBlend, fine = blend >= 0.001;
+    const off0b = o.off0b, off1b = o.off1b;
+    const inc1 = Number.isFinite(o.cinc) && o.cinc >= 0 && o.cinc < size ? o.cinc : 0;
+    const inc0 = o.pCinc > 0 && Number.isFinite(o.pCinc) && o.pCinc < size ? o.pCinc : inc1;
+    const dInc = (inc1 - inc0) * invN;
     let ph = wrapOscPhase(o.mph, size);
-    for (let i = 0; i < n; i++) {
-      const idx = ph | 0;
-      const f = ph - idx;
-      const im1 = (idx - 1) & mask, i2 = (idx + 1) & mask, i3 = (idx + 2) & mask;
-      const s0 = rdH(data, off0, im1, idx, i2, i3, f);
-      out[i] = s0 + ft * (rdH(data, off1, im1, idx, i2, i3, f) - s0);
-      ph += inc0 + dInc * i;
-      if (ph >= size) ph -= size;
+    if (!fine) {
+      for (let i = 0; i < n; i++) {
+        const idx = ph | 0;
+        const f = ph - idx;
+        const im1 = (idx - 1) & mask, i2 = (idx + 1) & mask, i3 = (idx + 2) & mask;
+        const s0 = rdH(data, off0, im1, idx, i2, i3, f);
+        out[i] = s0 + (ft0 + dFt * i) * (rdH(data, off1, im1, idx, i2, i3, f) - s0);
+        ph += inc0 + dInc * i;
+        if (ph >= size) ph -= size;
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const idx = ph | 0;
+        const f = ph - idx;
+        const im1 = (idx - 1) & mask, i2 = (idx + 1) & mask, i3 = (idx + 2) & mask;
+        const ftN = ft0 + dFt * i;
+        const sc0 = rdH(data, off0, im1, idx, i2, i3, f);
+        const sc = sc0 + ftN * (rdH(data, off1, im1, idx, i2, i3, f) - sc0);
+        const sf0 = rdH(data, off0b, im1, idx, i2, i3, f);
+        const sf = sf0 + ftN * (rdH(data, off1b, im1, idx, i2, i3, f) - sf0);
+        out[i] = sc + blend * (sf - sc);
+        ph += inc0 + dInc * i;
+        if (ph >= size) ph -= size;
+      }
     }
     o.mph = wrapOscPhase(ph, size);
     o.pCinc = inc1;
+    o.pModFt = ft1;
+    o.pModOff0 = off0;
   }
 
   // One interpolated read of the oscillator's current frame pair at `ph`
@@ -2347,8 +2449,35 @@ class FableProcessor extends AudioWorkletProcessor {
             else { const x = 2 - 2 * pn; q = 1 - (0.5 * x) / (x + w * (1 - x)); }
             break;
           case WARP_ASYM: q = pn / (pn + w * (1 - pn)); break;
-          case WARP_PWM: q = pn < w ? pn / w : 1; break;
-          case WARP_MIRROR: q = pn < w ? pn / w : (1 - pn) / (1 - w); break;
+          case WARP_PWM: {
+            if (w >= 1 - 1e-9) { q = pn; break; }
+            const h = Math.min(1.5 * inc * invSize, 0.5 * Math.min(w, 1 - w));
+            if (h <= 1e-12) { q = pn < w ? pn / w : 1; break; }
+            const inv4hw = 1 / (4 * h * w);
+            if (pn < h) { const t = pn + h; q = t * t * inv4hw; }
+            else if (pn <= w - h) { q = pn / w; }
+            else if (pn < w + h) { const t = (w + h) - pn; q = 1 - t * t * inv4hw; }
+            else if (pn <= 1 - h) { q = 1; }
+            else { const t = pn - (1 - h); q = t * t * inv4hw; }
+            break;
+          }
+          case WARP_MIRROR: {
+            const h = Math.min(1.5 * inc * invSize, 0.5 * Math.min(w, 1 - w));
+            if (h <= 1e-12) { q = pn < w ? pn / w : (1 - pn) / (1 - w); break; }
+            const s1 = 1 / w, s2 = -1 / (1 - w), inv4h = 0.25 / h;
+            if (pn < h || pn > 1 - h) {
+              const t = pn > 1 - h ? (pn - (1 - h)) : (pn + h);
+              q = -h * s2 + (s2 + (s1 - s2) * t * inv4h) * t;
+            } else if (pn <= w - h) {
+              q = pn * s1;
+            } else if (pn < w + h) {
+              const t = pn - (w - h);
+              q = (w - h) * s1 + (s1 + (s2 - s1) * t * inv4h) * t;
+            } else {
+              q = (1 - pn) * (-s2);
+            }
+            break;
+          }
           case WARP_QUANT: q = Math.floor(pn * w) / w; break;
           case WARP_FM: q = pn + w * mod[i]; break;
           case WARP_AM: amp = 1 - 0.5 * w + 0.5 * w * mod[i]; break;
@@ -2460,6 +2589,8 @@ class FableProcessor extends AudioWorkletProcessor {
     const p = this.p;
     const ftype = p[base + F_TYPE] | 0;
     fs.ftype = ftype;
+    const reqDrive = pm[base + F_DRIVE];
+    fs.drive = Number.isFinite(reqDrive) ? Math.max(0, Math.min(1, reqDrive)) : 0;
 
     // The cutoff Log route is kept OUT of pm and passed as mCut here so the whole
     // exponent stays in a single Math.pow — bit-identical to the legacy
@@ -2519,24 +2650,26 @@ class FableProcessor extends AudioWorkletProcessor {
 
   // Apply one filter (optional ADAA drive + the selected type) to a stereo block,
   // reading in*, writing out*. Stage 1 saturates in -> out, stage 2 filters in place.
-  runFilter(fs, inL, inR, outL, outR, drive, n) {
+  runFilter(combHost, fs, writeComb, inL, inR, outL, outR, n, forceEngageOs = false) {
     // -- drive: 2x oversampled anti-aliased tanh (ADAA). The stage is in the path
-    // only while the saturator is active; at drive 0 it is a bit-exact copy. --
+    // only while the saturator is active (or while a parallel sibling is driven). --
+    const drive = fs.drive;
     const adaaTarget = Math.max(0, Math.min(1, drive / ADAA_FADE_WIDTH));
     const adaaStart = fs.adaaMix;
-    const active = adaaTarget > 0 || fs.adaaMix > 1e-6;
-    const dg = active ? 1 + drive * 7 : 1;
-    const dcomp = active ? 1 / Math.pow(dg, 0.55) : 1;
+    const satOn = adaaTarget > 0 || fs.adaaMix > 1e-6;
+    const engage = satOn || forceEngageOs;
+    const dg = satOn ? 1 + drive * 7 : 1;
+    const dcomp = satOn ? 1 / Math.pow(dg, 0.55) : 1;
     const kF = dcomp / dg;
     const osL = fs.osL, osR = fs.osR;
-    if (active) { osL.F = kF * lcosh(dg * osL.xp); osR.F = kF * lcosh(dg * osR.xp); }
+    if (satOn) { osL.F = kF * lcosh(dg * osL.xp); osR.F = kF * lcosh(dg * osR.xp); }
     const wStep = 1 / (DRIVE_OS_RAMP_SEC * sampleRate);
     for (let i = 0; i < n; i++) {
       const m = adaaStart + (adaaTarget - adaaStart) * ((i + 1) / n);
-      outL[i] = driveOsStep(osL, inL[i], active, active, m, wStep, dg, dcomp, kF);
-      outR[i] = driveOsStep(osR, inR[i], active, active, m, wStep, dg, dcomp, kF);
+      outL[i] = driveOsStep(osL, inL[i], engage, satOn, m, wStep, dg, dcomp, kF);
+      outR[i] = driveOsStep(osR, inR[i], engage, satOn, m, wStep, dg, dcomp, kF);
     }
-    fs.adaaMix = active ? adaaTarget : 0;
+    fs.adaaMix = satOn ? adaaTarget : 0;
 
     const ftype = fs.ftype;
     if (ftype <= 4) {
@@ -2603,7 +2736,7 @@ class FableProcessor extends AudioWorkletProcessor {
       const len0 = fs.combLenPrev > 0 ? fs.combLenPrev : len1;
       const dLen = (len1 - len0) / n;
       const fb = fs.combFb, g0 = 1 - fb;
-      const cl = fs.combL, cr = fs.combR;
+      const cl = combHost.combL, cr = combHost.combR;
       let w = fs.combW;
       for (let i = 0; i < n; i++) {
         const len = len0 + dLen * (i + 1);
@@ -2614,7 +2747,7 @@ class FableProcessor extends AudioWorkletProcessor {
         const i1 = i0 + 1 < COMB_MAX ? i0 + 1 : 0;
         const yL = g0 * outL[i] + fb * (cl[i0] + frac * (cl[i1] - cl[i0]));
         const yR = g0 * outR[i] + fb * (cr[i0] + frac * (cr[i1] - cr[i0]));
-        cl[w] = yL; cr[w] = yR;
+        if (writeComb) { cl[w] = yL; cr[w] = yR; }
         outL[i] = yL; outR[i] = yR;
         w = w + 1 < COMB_MAX ? w + 1 : 0;
       }
@@ -2640,6 +2773,37 @@ class FableProcessor extends AudioWorkletProcessor {
           buf[i] = acc * 0.8;
         }
       }
+    }
+  }
+
+  // One pass of the voice filter section (mirrors Engine::runFilterSection).
+  // Writes into s1*/s2* without mutating tmpL/tmpR/bL/bR so a frozen J2 fade
+  // pass can read the same oscillator mix.
+  runFilterSection(v, c1, c2, route, f1on, f2on, writeComb, s1L, s1R, s2L, s2R, out, n) {
+    const tmpL = this.tmpL, tmpR = this.tmpR, bL = this.bL, bR = this.bR;
+    if (route === 2) {
+      if (f1on) this.runFilter(v.f1, c1, writeComb, tmpL, tmpR, s1L, s1R, n);
+      if (f2on) this.runFilter(v.f2, c2, writeComb, bL, bR, s2L, s2R, n);
+      const aL = f1on ? s1L : tmpL, aR = f1on ? s1R : tmpR;
+      const sL = f2on ? s2L : bL, sR = f2on ? s2R : bR;
+      for (let i = 0; i < n; i++) { s1L[i] = aL[i] + sL[i]; s1R[i] = aR[i] + sR[i]; }
+      out.oL = s1L; out.oR = s1R;
+    } else if (route === 1) {
+      const parEngageOs = f1on && f2on
+        && (c1.adaaMix > 1e-6 || c1.drive > 0 || c2.adaaMix > 1e-6 || c2.drive > 0);
+      if (f1on) this.runFilter(v.f1, c1, writeComb, tmpL, tmpR, s1L, s1R, n, parEngageOs);
+      if (f2on) this.runFilter(v.f2, c2, writeComb, tmpL, tmpR, s2L, s2R, n, parEngageOs);
+      if (f1on && f2on) {
+        for (let i = 0; i < n; i++) { s1L[i] += s2L[i]; s1R[i] += s2R[i]; }
+        out.oL = s1L; out.oR = s1R;
+      } else if (f1on) { out.oL = s1L; out.oR = s1R; }
+      else if (f2on) { out.oL = s2L; out.oR = s2R; }
+      else { out.oL = tmpL; out.oR = tmpR; }
+    } else {
+      let cL = tmpL, cR = tmpR;
+      if (f1on) { this.runFilter(v.f1, c1, writeComb, cL, cR, s1L, s1R, n); cL = s1L; cR = s1R; }
+      if (f2on) { this.runFilter(v.f2, c2, writeComb, cL, cR, s2L, s2R, n); cL = s2L; cR = s2R; }
+      out.oL = cL; out.oR = cR;
     }
   }
 
@@ -2843,6 +3007,24 @@ class FableProcessor extends AudioWorkletProcessor {
     const bL = this.bL, bR = this.bR;
     if (split) { bL.fill(0, 0, n); bR.fill(0, 0, n); }
 
+    // 3 ms discrete-switch crossfade for oscillator table/on/warp changes (Engine.cpp J2).
+    const oscSwitch = (o, frozen, isA, base, wbase) => {
+      const ti = p[base + O_TABLE] | 0;
+      const on = !!p[base + O_ON];
+      const wsel = p[wbase] | 0;
+      const nextData = this.tables[ti] ? this.tables[ti].data : null;
+      if (o.tableIdx >= 0 && (ti !== o.tableIdx || on !== o.wasOn || wsel !== o.warpSel
+          || (on && o.data !== nextData))) {
+        copyOscState(frozen, o);
+        if (!o.wasOn || !o.havePrev || !o.data) frozen.data = null;
+        if (isA) { v.aXfRemain = v.aXfLen = XF_SAMPLES; }
+        else { v.bXfRemain = v.bXfLen = XF_SAMPLES; }
+      }
+      o.tableIdx = ti; o.wasOn = on; o.warpSel = wsel;
+    };
+    oscSwitch(v.oA, v.oldA, true, OSCA, WARPA);
+    oscSwitch(v.oB, v.oldB, false, OSCB, WARPB);
+
     const aOn = this.setupOsc(v.oA, OSCA, WARPA, OSCB, v, pm, mPitch, mPan, n, (p[WARPB] | 0) >= WARP_FM);
     const bOn = this.setupOsc(v.oB, OSCB, WARPB, OSCA, v, pm, mPitch, mPan, n, (p[WARPA] | 0) >= WARP_FM);
     // FM/AM/RM: each carrier reads the other oscillator's modulator signal.
@@ -2855,120 +3037,192 @@ class FableProcessor extends AudioWorkletProcessor {
     if (bOn && v.oB.warp >= WARP_FM) {
       if (v.oA.modOk) { this.renderMod(v.oA, this.modForB, n); modB = this.modForB; } else v.oB.warp = 0;
     }
-    if (aOn) this.renderOsc(v.oA, tmpL, tmpR, n, modA); else v.oA.havePrev = false;
-    if (bOn) this.renderOsc(v.oB, split ? bL : tmpL, split ? bR : tmpR, n, modB); else v.oB.havePrev = false;
-
-    // sub oscillator (band-limited table square or sine)
-    if (p[SUB_ON]) {
-      const subLvl = pm[SUB_LEVEL];
-      const lvl = subLvl * subLvl * 0.3;
-      if (lvl > 1e-6) {
-        const sf = 440 * Math.pow(2, (v.pitch + this.bend + p[SUB_OCT] * 12 + mPitch * 12 - 69) / 12);
-        const inc1 = sf / sampleRate;
-        if (inc1 > 0 && inc1 < 0.45) {
-          // Finding W1: ramp the sub increment across the chunk so glide /
-          // pitch modulation is staircase-free on the sub too.
-          const inc0 = v.subIncPrev > 0 && v.subIncPrev < 0.45 ? v.subIncPrev : inc1;
-          const dInc = (inc1 - inc0) / n;
-          let ph = v.subPhase;
-          const square = (p[SUB_SHAPE] | 0) === 1;
-          // Band-limited table read (mip from the larger chunk increment).
-          const sqTbl = square ? subSquareTable() : null;
-          const sqMip = square ? subSquareMip(SUBSQ_MIP, Math.max(inc0, inc1)) : null;
-          for (let i = 0; i < n; i++) {
-            const inc = inc0 + dInc * i;
-            let s;
-            if (square) {
-              s = subSquareRead(sqTbl, sqMip, ph) * 0.7;
-            } else {
-              s = Math.sin(2 * Math.PI * ph);
-            }
-            const o = s * lvl;
-            tmpL[i] += o; tmpR[i] += o;
-            ph += inc; if (ph >= 1) ph -= 1;
-          }
-          v.subPhase = ph;
-          v.subIncPrev = inc1;
-        } else v.subIncPrev = -1;
-      }
-    }
-
-    // noise
-    if (p[NOISE_ON]) {
-      const noiseLvl = pm[NOISE_LEVEL];
-      const lvl = noiseLvl * noiseLvl * 0.35;
-      if (lvl > 1e-6) {
-        const rng = this.rng;
-        if ((p[NOISE_TYPE] | 0) === 1) {
-          // Kellet pink filter with sample-rate-mapped poles/gains (finding W1;
-          // identical to the fixed literals at the 48 kHz reference).
-          const b = v.pb, pp = this.pinkP, pg = this.pinkG;
-          for (let i = 0; i < n; i++) {
-            const w = rng.next() * 2 - 1;
-            b[0] = pp[0] * b[0] + w * pg[0];
-            b[1] = pp[1] * b[1] + w * pg[1];
-            b[2] = pp[2] * b[2] + w * pg[2];
-            b[3] = pp[3] * b[3] + w * pg[3];
-            b[4] = pp[4] * b[4] + w * pg[4];
-            b[5] = -pp[5] * b[5] - w * pg[5];
-            const pink = (b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362) * 0.11;
-            b[6] = w * 0.115926;
-            const o = pink * lvl;
-            tmpL[i] += o; tmpR[i] += o;
-          }
-        } else {
-          for (let i = 0; i < n; i++) {
-            const o = (rng.next() * 2 - 1) * lvl;
-            tmpL[i] += o; tmpR[i] += o;
-          }
+    const xL = this.xL, xR = this.xR;
+    const fadeMix = (o, frozen, on, rem, len, dstL, dstR, mod) => {
+      const t0 = 1 - rem / len;
+      const t1 = Math.min(1, 1 - Math.max(0, rem - n) / len);
+      const addRamp = (a0, a1) => {
+        const d = (a1 - a0) / n;
+        for (let i = 0; i < n; i++) {
+          const g = a0 + d * i;
+          dstL[i] += xL[i] * g;
+          dstR[i] += xR[i] * g;
         }
+      };
+      if (on) {
+        xL.fill(0, 0, n); xR.fill(0, 0, n);
+        this.renderOsc(o, xL, xR, n, mod);
+        addRamp(Math.sin(t0 * Math.PI * 0.5), Math.sin(t1 * Math.PI * 0.5));
+      } else o.havePrev = false;
+      if (frozen.data) {
+        xL.fill(0, 0, n); xR.fill(0, 0, n);
+        if (frozen.warp >= WARP_FM && !mod) frozen.warp = 0;
+        this.renderOsc(frozen, xL, xR, n, mod);
+        addRamp(Math.cos(t0 * Math.PI * 0.5), Math.cos(t1 * Math.PI * 0.5));
+      }
+      const nextRem = Math.max(0, rem - n);
+      if (nextRem === 0) frozen.data = null;
+      return nextRem;
+    };
+    if (v.aXfRemain > 0) v.aXfRemain = fadeMix(v.oA, v.oldA, aOn, v.aXfRemain, v.aXfLen, tmpL, tmpR, modA);
+    else if (aOn) this.renderOsc(v.oA, tmpL, tmpR, n, modA);
+    else v.oA.havePrev = false;
+    if (v.bXfRemain > 0) v.bXfRemain = fadeMix(v.oB, v.oldB, bOn, v.bXfRemain, v.bXfLen, split ? bL : tmpL, split ? bR : tmpR, modB);
+    else if (bOn) this.renderOsc(v.oB, split ? bL : tmpL, split ? bR : tmpR, n, modB);
+    else v.oB.havePrev = false;
+
+    // sub oscillator (3 ms SUB_ON fade + 3 ms SUB_SHAPE crossfade)
+    {
+      const subOnTarget = p[SUB_ON] ? 1 : 0;
+      if (v.subOnSm < 0) v.subOnSm = subOnTarget;
+      if (subOnTarget || v.subOnSm > 1e-6) {
+        const subLvl = pm[SUB_LEVEL];
+        const lvl = subLvl * subLvl * 0.3;
+        if (lvl > 1e-6) {
+          const sf = 440 * Math.pow(2, (v.pitch + this.bend + p[SUB_OCT] * 12 + mPitch * 12 - 69) / 12);
+          const inc1 = sf / sampleRate;
+          if (inc1 > 0 && inc1 < 0.45) {
+            // Finding W1: ramp the sub increment across the chunk so glide /
+            // pitch modulation is staircase-free on the sub too.
+            const inc0 = v.subIncPrev > 0 && v.subIncPrev < 0.45 ? v.subIncPrev : inc1;
+            const dInc = (inc1 - inc0) / n;
+            let ph = v.subPhase;
+            const shape = p[SUB_SHAPE] | 0;
+            if (v.subShapePrev >= 0 && shape !== v.subShapePrev) {
+              v.subShapeOld = v.subShapePrev;
+              v.subXfRemain = v.subXfLen = XF_SAMPLES;
+            }
+            v.subShapePrev = shape;
+            const shapeOld = v.subShapeOld;
+            const fade = v.subXfRemain > 0 && shapeOld >= 0;
+            let gN = 1, gO = 0, dGN = 0, dGO = 0;
+            if (fade) {
+              const t0 = 1 - v.subXfRemain / v.subXfLen;
+              const t1 = Math.min(1, 1 - Math.max(0, v.subXfRemain - n) / v.subXfLen);
+              gN = Math.sin(t0 * Math.PI * 0.5); gO = Math.cos(t0 * Math.PI * 0.5);
+              dGN = (Math.sin(t1 * Math.PI * 0.5) - gN) / n;
+              dGO = (Math.cos(t1 * Math.PI * 0.5) - gO) / n;
+            }
+            const needSq = shape === 1 || (fade && shapeOld === 1);
+            const sqTbl = needSq ? subSquareTable() : null;
+            const sqMip = needSq ? subSquareMip(SUBSQ_MIP, Math.max(inc0, inc1)) : null;
+            let onG = v.subOnSm;
+            for (let i = 0; i < n; i++) {
+              if (onG < subOnTarget) onG = Math.min(subOnTarget, onG + ON_RAMP_STEP);
+              else if (onG > subOnTarget) onG = Math.max(subOnTarget, onG - ON_RAMP_STEP);
+              const inc = inc0 + dInc * i;
+              let s = shape === 1 ? subSquareRead(sqTbl, sqMip, ph) * 0.7 : Math.sin(TWO_PI * ph);
+              if (fade) {
+                const sOld = shapeOld === 1 ? subSquareRead(sqTbl, sqMip, ph) * 0.7 : Math.sin(TWO_PI * ph);
+                s = s * (gN + dGN * i) + sOld * (gO + dGO * i);
+              }
+              const o = s * lvl * onG;
+              tmpL[i] += o; tmpR[i] += o;
+              ph += inc; if (ph >= 1) ph -= 1;
+            }
+            v.subOnSm = onG;
+            if (fade) v.subXfRemain = Math.max(0, v.subXfRemain - n);
+            v.subPhase = ph;
+            v.subIncPrev = inc1;
+          } else { v.subIncPrev = -1; v.subOnSm = subOnTarget; }
+        } else v.subOnSm = subOnTarget;
       }
     }
 
-    // ---- per-voice filters with routing ----
+    // noise (3 ms NOISE_ON fade)
+    {
+      const noiseOnTarget = p[NOISE_ON] ? 1 : 0;
+      if (v.noiseOnSm < 0) v.noiseOnSm = noiseOnTarget;
+      if (noiseOnTarget || v.noiseOnSm > 1e-6) {
+        const noiseLvl = pm[NOISE_LEVEL];
+        const lvl = noiseLvl * noiseLvl * 0.35;
+        if (lvl > 1e-6) {
+          const rng = this.rng;
+          let onG = v.noiseOnSm;
+          if ((p[NOISE_TYPE] | 0) === 1) {
+            // Kellet pink filter with sample-rate-mapped poles/gains (finding W1;
+            // identical to the fixed literals at the 48 kHz reference).
+            const b = v.pb, pp = this.pinkP, pg = this.pinkG;
+            for (let i = 0; i < n; i++) {
+              if (onG < noiseOnTarget) onG = Math.min(noiseOnTarget, onG + ON_RAMP_STEP);
+              else if (onG > noiseOnTarget) onG = Math.max(noiseOnTarget, onG - ON_RAMP_STEP);
+              const w = rng.next() * 2 - 1;
+              b[0] = pp[0] * b[0] + w * pg[0];
+              b[1] = pp[1] * b[1] + w * pg[1];
+              b[2] = pp[2] * b[2] + w * pg[2];
+              b[3] = pp[3] * b[3] + w * pg[3];
+              b[4] = pp[4] * b[4] + w * pg[4];
+              b[5] = -pp[5] * b[5] - w * pg[5];
+              const pink = (b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362) * 0.11;
+              b[6] = w * 0.115926;
+              const o = pink * lvl * onG;
+              tmpL[i] += o; tmpR[i] += o;
+            }
+          } else {
+            for (let i = 0; i < n; i++) {
+              if (onG < noiseOnTarget) onG = Math.min(noiseOnTarget, onG + ON_RAMP_STEP);
+              else if (onG > noiseOnTarget) onG = Math.max(noiseOnTarget, onG - ON_RAMP_STEP);
+              const o = (rng.next() * 2 - 1) * lvl * onG;
+              tmpL[i] += o; tmpR[i] += o;
+            }
+          }
+          v.noiseOnSm = onG;
+        } else v.noiseOnSm = noiseOnTarget;
+      }
+    }
+
+    // ---- per-voice filters with routing + 3 ms discrete-switch crossfade ----
     const f1on = !!p[FLT1 + F_ON];
     const f2on = !!p[FLT2 + F_ON];
+    const ft1 = p[FLT1 + F_TYPE] | 0;
+    const ft2 = p[FLT2 + F_TYPE] | 0;
+    if (v.fHave && (route !== v.fRoute || f1on !== v.fOn1 || f2on !== v.fOn2
+        || ft1 !== v.f1.ftype || ft2 !== v.f2.ftype)) {
+      copyFilterCore(v.f1Old, v.f1);
+      copyFilterCore(v.f2Old, v.f2);
+      v.oRoute = v.fRoute; v.oOn1 = v.fOn1; v.oOn2 = v.fOn2;
+      v.fXfRemain = v.fXfLen = XF_SAMPLES;
+    }
+    v.fRoute = route; v.fOn1 = f1on; v.fOn2 = f2on; v.fHave = true;
+
     if (f1on) this.setupFilter(v.f1, FLT1, v, e2, accum[F1_CUT], pm, n);
     if (f2on) this.setupFilter(v.f2, FLT2, v, e2, accum[F2_CUT], pm, n);
 
-    const f1L = this.f1L, f1R = this.f1R, f2L = this.f2L, f2R = this.f2R;
-    const dr1 = pm[FLT1 + F_DRIVE], dr2 = pm[FLT2 + F_DRIVE];
-    let oL, oR; // routed output buffers feeding the DC blocker + amp
-
-    if (split) {
-      // osc A (+ sub/noise) -> F1, osc B -> F2, summed. Bypassed filters pass dry.
-      if (f1on) this.runFilter(v.f1, tmpL, tmpR, f1L, f1R, dr1, n);
-      if (f2on) this.runFilter(v.f2, bL, bR, f2L, f2R, dr2, n);
-      const aL = f1on ? f1L : tmpL, aR = f1on ? f1R : tmpR;
-      const sL = f2on ? f2L : bL, sR = f2on ? f2R : bR;
-      for (let i = 0; i < n; i++) { f1L[i] = aL[i] + sL[i]; f1R[i] = aR[i] + sR[i]; }
-      oL = f1L; oR = f1R;
-    } else if (route === 1) {
-      // parallel: both filters see the same signal, outputs summed
-      if (f1on) this.runFilter(v.f1, tmpL, tmpR, f1L, f1R, dr1, n);
-      if (f2on) this.runFilter(v.f2, tmpL, tmpR, f2L, f2R, dr2, n);
-      if (f1on && f2on) {
-        for (let i = 0; i < n; i++) { f1L[i] += f2L[i]; f1R[i] += f2R[i]; }
-        oL = f1L; oR = f1R;
-      } else if (f1on) { oL = f1L; oR = f1R; }
-      else if (f2on) { oL = f2L; oR = f2R; }
-      else { oL = tmpL; oR = tmpR; } // both bypassed -> dry
+    const outPair = this._filtOut;
+    if (v.fXfRemain > 0) {
+      const oldPair = this._filtOldOut;
+      this.runFilterSection(v, v.f1Old, v.f2Old, v.oRoute, v.oOn1, v.oOn2, false,
+        this.g1L, this.g1R, this.g2L, this.g2R, oldPair, n);
+      this.runFilterSection(v, v.f1, v.f2, route, f1on, f2on, true,
+        this.f1L, this.f1R, this.f2L, this.f2R, outPair, n);
+      const t0 = 1 - v.fXfRemain / v.fXfLen;
+      const t1 = Math.min(1, 1 - Math.max(0, v.fXfRemain - n) / v.fXfLen);
+      const gN0 = Math.sin(t0 * Math.PI * 0.5), gO0 = Math.cos(t0 * Math.PI * 0.5);
+      const dN = (Math.sin(t1 * Math.PI * 0.5) - gN0) / n;
+      const dO = (Math.cos(t1 * Math.PI * 0.5) - gO0) / n;
+      const pL = oldPair.oL, pR = oldPair.oR, nL = outPair.oL, nR = outPair.oR;
+      if (pL !== nL) {
+        for (let i = 0; i < n; i++) {
+          const gN = gN0 + dN * i, gO = gO0 + dO * i;
+          nL[i] = nL[i] * gN + pL[i] * gO;
+          nR[i] = nR[i] * gN + pR[i] * gO;
+        }
+      }
+      v.fXfRemain = Math.max(0, v.fXfRemain - n);
     } else {
-      // serial: F1 -> F2, each bypassed when off
-      let cL = tmpL, cR = tmpR;
-      if (f1on) { this.runFilter(v.f1, cL, cR, f1L, f1R, dr1, n); cL = f1L; cR = f1R; }
-      if (f2on) { this.runFilter(v.f2, cL, cR, f2L, f2R, dr2, n); cL = f2L; cR = f2R; }
-      oL = cL; oR = cR;
+      this.runFilterSection(v, v.f1, v.f2, route, f1on, f2on, true,
+        this.f1L, this.f1R, this.f2L, this.f2R, outPair, n);
     }
+    const oL = outPair.oL, oR = outPair.oR;
 
     // The AMP-mod factor ramps from the previous chunk's value (finding W1);
-    // the DC blocker pole is sample-rate-derived.
+    // the DC blocker pole and slew coefficients are cached in the constructor.
     const ampFactor = Math.min(2, Math.max(0, 1 + mAmp));
     const af0 = v.ampFacPrev >= 0 ? v.ampFacPrev : ampFactor;
     const dAf = (ampFactor - af0) / n;
     const dcR = this.dcR;
-    const slewK = 1 - Math.exp(-1 / (AMP_SLEW_SEC * sampleRate));
-    const velK = 1 - Math.exp(-1 / (VEL_SLEW_SEC * sampleRate));
+    const slewK = this.slewK;
+    const velK = this.velK;
     if (v.velSm < 0) v.velSm = v.velGain;
     for (let i = 0; i < n; i++) {
       const sl = oL[i], sr = oR[i];

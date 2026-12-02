@@ -39,21 +39,21 @@
 .sq-auto-chip {
   --lc: var(--ac-a);
   display: inline-flex; align-items: center; gap: 7px; height: 24px; padding: 0 8px 0 7px;
-  border: 1px solid var(--line); border-radius: 5px; background: #0d1017;
+  border: 1px solid var(--line); border-radius: 5px; background: #0e0e10;
   color: var(--text-dim); font-size: 8px; font-weight: 600; letter-spacing: 0.1em; white-space: nowrap; cursor: pointer;
   transition: border-color 0.15s, color 0.15s, background 0.15s;
 }
 .sq-auto-chip:hover { color: var(--text); }
 .sq-auto-chip.on {
   border-color: color-mix(in srgb, var(--lc) 50%, transparent);
-  background: color-mix(in srgb, var(--lc) 10%, #0d1017); color: var(--text);
+  background: color-mix(in srgb, var(--lc) 10%, #0e0e10); color: var(--text);
 }
 .sq-auto-chip.off { opacity: 0.5; }
 .sq-auto-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--lc); box-shadow: 0 0 5px color-mix(in srgb, var(--lc) 70%, transparent); }
-.sq-auto-chip.off .sq-auto-dot { background: #2a3140; box-shadow: none; }
+.sq-auto-chip.off .sq-auto-dot { background: #242428; box-shadow: none; }
 .sq-auto-spark { width: 40px; height: 14px; overflow: visible; }
 .sq-auto-spark path { fill: none; stroke: var(--lc); stroke-width: 1.3; stroke-linejoin: round; opacity: 0.85; }
-.sq-auto-spark line.empty { stroke: #2a3140; stroke-dasharray: 2 2; }
+.sq-auto-spark line.empty { stroke: #242428; stroke-dasharray: 2 2; }
 .sq-auto-add {
   height: 24px; padding: 0 9px; border: 1px dashed #2c3547; border-radius: 5px; background: none;
   color: var(--text-dim); font-size: 8px; font-weight: 600; letter-spacing: 0.12em; cursor: pointer;
@@ -65,24 +65,24 @@
 .sq-auto-seg-wrap { display: inline-flex; align-items: center; gap: 7px; }
 .sq-auto-seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
 .sq-auto-seg button {
-  height: 22px; padding: 0 9px; border: 0; background: #0d1017; color: var(--text-dim);
+  height: 22px; padding: 0 9px; border: 0; background: #0e0e10; color: var(--text-dim);
   font-size: 8px; font-weight: 600; letter-spacing: 0.1em; cursor: pointer; white-space: nowrap;
 }
 .sq-auto-seg button + button { border-left: 1px solid var(--line); }
 .sq-auto-seg button:hover { color: var(--text); }
-.sq-auto-seg button.on { background: color-mix(in srgb, var(--lc) 16%, #0d1017); color: var(--lc); }
+.sq-auto-seg button.on { background: color-mix(in srgb, var(--lc) 16%, #0e0e10); color: var(--lc); }
 
 .sq-auto-inspector {
   display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-  margin: 8px 0 7px; padding: 7px 8px; border-radius: 6px; background: #0a0d13;
+  margin: 8px 0 7px; padding: 7px 8px; border-radius: 6px; background: #0a0a0b;
 }
 .sq-auto-target { display: inline-flex; align-items: center; gap: 7px; }
 .sq-auto-target select {
   height: 24px; max-width: 190px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--lc) 35%, var(--line));
-  border-radius: 5px; background: #0d1017; color: var(--lc); font: 600 9px var(--font-mono); letter-spacing: 0.08em;
+  border-radius: 5px; background: #0e0e10; color: var(--lc); font: 600 9px var(--font-mono); letter-spacing: 0.08em;
 }
 .sq-auto-learn {
-  height: 24px; padding: 0 9px; border: 1px solid var(--line); border-radius: 5px; background: #0d1017;
+  height: 24px; padding: 0 9px; border: 1px solid var(--line); border-radius: 5px; background: #0e0e10;
   color: var(--text-dim); font-size: 8px; font-weight: 600; letter-spacing: 0.12em; cursor: pointer;
 }
 .sq-auto-learn.on { border-color: var(--lc); color: var(--lc); animation: sq-auto-pulse 1s ease-in-out infinite; }
@@ -90,18 +90,18 @@
 .sq-auto-stepper { display: inline-flex; align-items: center; gap: 0; }
 .sq-auto-stepper .sq-auto-label { margin-right: 7px; }
 .sq-auto-stepper button {
-  width: 20px; height: 24px; border: 1px solid var(--line); background: #0d1017; color: var(--text-dim); cursor: pointer;
+  width: 20px; height: 24px; border: 1px solid var(--line); background: #0e0e10; color: var(--text-dim); cursor: pointer;
 }
 .sq-auto-stepper button:first-of-type { border-radius: 5px 0 0 5px; }
 .sq-auto-stepper button:last-of-type { border-radius: 0 5px 5px 0; }
 .sq-auto-stepper input {
-  width: 30px; height: 24px; border: 1px solid var(--line); border-width: 1px 0; background: #07090e;
+  width: 30px; height: 24px; border: 1px solid var(--line); border-width: 1px 0; background: #070708;
   color: var(--text); font: 600 10px var(--font-mono); text-align: center;
 }
 .sq-auto-readout { color: color-mix(in srgb, var(--lc) 70%, var(--text-hint)); font-size: 8px; letter-spacing: 0.12em; white-space: nowrap; }
 .sq-auto-actions { display: inline-flex; gap: 6px; margin-left: auto; }
 .sq-auto-actions button {
-  height: 24px; padding: 0 9px; border: 1px solid var(--line); border-radius: 5px; background: #0d1017;
+  height: 24px; padding: 0 9px; border: 1px solid var(--line); border-radius: 5px; background: #0e0e10;
   color: var(--text-dim); font-size: 8px; font-weight: 600; letter-spacing: 0.12em; cursor: pointer;
 }
 .sq-auto-actions button:hover:not(:disabled) { color: var(--text); }
@@ -112,7 +112,7 @@
 .sq-auto-power.on .sq-auto-led { background: var(--lc); box-shadow: 0 0 6px var(--lc); }
 
 .sq-auto-editor {
-  position: relative; overflow: hidden; border-radius: 6px; background: #07090e;
+  position: relative; overflow: hidden; border-radius: 6px; background: #070708;
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.6); touch-action: none; user-select: none;
 }
 .sq-auto-editor svg { display: block; }
@@ -133,7 +133,7 @@
 .sq-auto-ghost { opacity: 0.28; }
 .sq-auto-ghost .sq-auto-line { filter: none; stroke-dasharray: 3 3; }
 .sq-auto-preview { stroke: var(--text); stroke-width: 1.5; stroke-dasharray: 5 3; }
-.sq-auto-point { fill: #07090e; stroke: var(--lc); stroke-width: 1.5; pointer-events: none; }
+.sq-auto-point { fill: #070708; stroke: var(--lc); stroke-width: 1.5; pointer-events: none; }
 .sq-auto-point.hold { fill: var(--lc); }
 .sq-auto-point.active { fill: var(--lc); r: 5; }
 .sq-auto-cross { stroke: rgba(223, 230, 243, 0.18); pointer-events: none; }

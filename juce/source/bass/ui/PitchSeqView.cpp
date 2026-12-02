@@ -950,7 +950,7 @@ static void drawSeqBtn(juce::Graphics& g, juce::Rectangle<int> b, const juce::St
     const auto bf = b.toFloat();
     const juce::Colour green = accentA();
     g.setColour(current ? green.withAlpha(0.20f)
-                        : active ? juce::Colour(0xff0e3122) : juce::Colour(0xff11141c));
+                        : active ? juce::Colour(0xff16241d) : juce::Colour(0xff111113));
     g.fillRoundedRectangle(bf, 5.0f);
     g.setColour(current ? green.withAlpha(0.9f) : active ? green.withAlpha(0.55f) : col::line);
     g.drawRoundedRectangle(bf.reduced(0.5f), 5.0f, 1.0f);
@@ -1160,7 +1160,7 @@ void PitchSeqView::paintArtwork(juce::Graphics& g, bool cursors, bool panel) {
                 g.setGradientFill(juce::ColourGradient(juce::Colour(0xff3ddc8c), b.getX(), b.getY(),
                                                        juce::Colour(0xff1a8f57), b.getX(), b.getBottom(), false));
             } else {
-                g.setColour(note == 0 ? juce::Colour(0xff0c1016) : juce::Colour(0xff0a0d13));
+                g.setColour(note == 0 ? juce::Colour(0xff0c1016) : juce::Colour(0xff0a0a0b));
             }
             g.fillRoundedRectangle(b, 2.0f);
             g.setColour(active ? green.withAlpha(0.5f) : juce::Colours::white.withAlpha(0.045f));
@@ -1178,8 +1178,8 @@ void PitchSeqView::paintArtwork(juce::Graphics& g, bool cursors, bool panel) {
         {
             const auto b = octBounds(s).toFloat();
             const bool set = st.oct != 0;
-            g.setColour(set ? juce::Colour(0xff0c0f16).interpolatedWith(col::acN, 0.18f)
-                            : juce::Colour(0xff0c0f16));
+            g.setColour(set ? juce::Colour(0xff0d0d0f).interpolatedWith(col::acN, 0.18f)
+                            : juce::Colour(0xff0d0d0f));
             g.fillRoundedRectangle(b, 4.0f);
             g.setColour(set ? col::acN.withAlpha(0.55f) : col::line);
             g.drawRoundedRectangle(b.reduced(0.5f), 4.0f, 1.0f);
@@ -1197,7 +1197,7 @@ void PitchSeqView::paintArtwork(juce::Graphics& g, bool cursors, bool panel) {
                                                        bot, b.getX(), b.getBottom(), false));
                 g.fillRoundedRectangle(b, 3.0f);
             } else {
-                g.setColour(juce::Colour(0xff0a0d13));
+                g.setColour(juce::Colour(0xff0a0a0b));
                 g.fillRoundedRectangle(b, 3.0f);
             }
             g.setColour(on ? top.withAlpha(0.6f) : col::line);

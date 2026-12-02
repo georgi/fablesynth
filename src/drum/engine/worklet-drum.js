@@ -85,8 +85,9 @@ const SINC_RES = 256; // table points per output sample
 const SINC_HALF = 11; // prototype half width, output samples
 const SINC_CUT = 0.47;
 const SINC_BETA = 7;
-const SINC_MAX_AST = 5.8; // wider kernels stop narrowing
+const SINC_MAX_AST = 24; // covers >4.5 octaves pitch-up without aliasing
 const SINC_BLEND = 1.05; // read rate where the Hermite read is fully replaced
+const SINC_MAX_IDX = SINC_HALF * SINC_RES;
 const SINC_TABLE = (() => {
   const i0 = (x) => {
     let sum = 1, term = 1;
@@ -138,6 +139,22 @@ function hermiteTable(d, base, idx, mask, f) {
   );
 }
 
+// Clamped-edge cubic Hermite sample read hoisted to module scope (zero closure GC).
+function readSampleHermite(data, last, position) {
+  const i0 = Math.floor(position);
+  const frac = position - i0;
+  const m1 = i0 - 1;
+  const p1 = i0 + 1;
+  const p2 = i0 + 2;
+  return hermite4(
+    data[m1 < 0 ? 0 : m1 > last ? last : m1],
+    data[i0 < 0 ? 0 : i0 > last ? last : i0],
+    data[p1 < 0 ? 0 : p1 > last ? last : p1],
+    data[p2 < 0 ? 0 : p2 > last ? last : p2],
+    frac,
+  );
+}
+
 // xorshift32, mirroring JUCE's Rng: seedable, so a noise-bearing render is
 // reproducible and comparable between the two engines.
 class Rng {
@@ -166,9 +183,9 @@ class Rng {
 
 const BUSES = 5; // OUT_NAMES.length in ../params.ts
 const FX_TAU = 0.02; // wet/dry and gain smoothing, matching setTargetAtTime(.., 0.02)
-const HB1_TAPS = 63, HB2_TAPS = 17, HB_BETA = 6;
-// 4x drive oversampler group delay in base samples: (63-1)/2 + (17-1)/4.
-const DRIVE_LATENCY = (HB1_TAPS - 1) / 2 + (HB2_TAPS - 1) / 4; // 35
+const HB1_TAPS = 79, HB2_TAPS = 33, HB3_TAPS = 17, HB_BETA = 8.5;
+// 8x drive oversampler group delay in base samples: (79-1)/2 + (33-1)/4 + (17-1)/8.
+const DRIVE_LATENCY = (HB1_TAPS - 1) / 2 + (HB2_TAPS - 1) / 4 + (HB3_TAPS - 1) / 8; // 49
 const LIM_THR = 0.398, LIM_RATIO = 14;
 
 
@@ -336,16 +353,19 @@ class HalfBandFir {
 
 const HB1 = designHalfBand(HB1_TAPS, HB_BETA);
 const HB2 = designHalfBand(HB2_TAPS, HB_BETA);
+const HB3 = designHalfBand(HB3_TAPS, HB_BETA);
 
 // Oversampler scratch, shared by every pad: the chains run one after another
 // on a single thread, so one set of buffers is enough.
-let OS_N = 0, OS_IN = null, OS_X2 = null, OS_X4 = null, OS_Y2 = null;
+let OS_N = 0, OS_IN = null, OS_X2 = null, OS_X4 = null, OS_X8 = null, OS_Y4 = null, OS_Y2 = null;
 function osScratch(n) {
   if (n <= OS_N) return;
   OS_N = n;
   OS_IN = new Float64Array(n);
   OS_X2 = new Float64Array(2 * n);
   OS_X4 = new Float64Array(4 * n);
+  OS_X8 = new Float64Array(8 * n);
+  OS_Y4 = new Float64Array(4 * n);
   OS_Y2 = new Float64Array(2 * n);
 }
 
@@ -381,11 +401,13 @@ class Freeverb {
     this.meterL = 0; this.meterR = 0; this.meterLR = 0;
   }
   // Coefficients follow the smoothed SIZE once per block: a knob move retunes
-  // the running network, it never restarts it.
+  // the running network, it never restarts it. Damping scales with sample rate
+  // so high-frequency decay time stays invariant across 44.1 / 48 / 96 kHz.
   update(n) {
     const s = this.size.nextN(n);
     this.fb = 0.7 + s * 0.28;
-    this.damp1 = 0.4 - s * 0.2;
+    const damp441 = 0.4 - s * 0.2;
+    this.damp1 = Math.pow(damp441, 44100 / this.sr);
     this.damp2 = 1 - this.damp1;
   }
   process(inL, inR, outL, outR, n) {
@@ -459,15 +481,26 @@ class PadFx {
     for (const stage of ['input', 'ott', 'comp', 'drive', 'chorus', 'delay']) {
       this.headroom[stage] = new StereoPeakGuard(sr);
     }
-    this.delayFeedbackGuard = new StereoPeakGuard(sr);
+    this.delayFeedbackGuard = new StereoPeakGuard(sr, 0.8912509381337456);
+    this.labEnabled = false;
+    this.labParams = {
+      crushOn: false, crushBits: 8, crushRate: 1, crushChaos: 0, crushMix: 0,
+      resoOn: false, resoNote: 48, resoChord: 0, resoDecay: 0.3, resoMix: 0,
+      shiftOn: false, shiftHz: 0, shiftFb: 0, shiftSpread: 0, shiftMix: 0,
+      sprayOn: false, sprayPitch: 0, sprayDensity: 0.5, sprayScatter: 0.5, sprayMix: 0,
+      glitchOn: false, glitchDiv: 2, glitchChance: 0.5, glitchDrift: 0, glitchMix: 0,
+    };
+    this._eqPv = null;
+    this._eqF = null;
+    this._eqGet = (k) => this._eqPv[this._eqF[EQ_FIELD_INDEX.get(k)]];
     // drive
     this.driveK = 1; this.drivePre = 1; this.driveNorm = 1;
     this.driveWet = new Smooth(sr, FX_TAU); this.driveDry = new Smooth(sr, FX_TAU);
     this.driveDry.snap(1);
-    this.u1L = new HalfBandFir(HB1); this.u2L = new HalfBandFir(HB2);
-    this.d2L = new HalfBandFir(HB2); this.d1L = new HalfBandFir(HB1);
-    this.u1R = new HalfBandFir(HB1); this.u2R = new HalfBandFir(HB2);
-    this.d2R = new HalfBandFir(HB2); this.d1R = new HalfBandFir(HB1);
+    this.u1L = new HalfBandFir(HB1); this.u2L = new HalfBandFir(HB2); this.u3L = new HalfBandFir(HB3);
+    this.d3L = new HalfBandFir(HB3); this.d2L = new HalfBandFir(HB2); this.d1L = new HalfBandFir(HB1);
+    this.u1R = new HalfBandFir(HB1); this.u2R = new HalfBandFir(HB2); this.u3R = new HalfBandFir(HB3);
+    this.d3R = new HalfBandFir(HB3); this.d2R = new HalfBandFir(HB2); this.d1R = new HalfBandFir(HB1);
     this.dryL = new IntDelay(DRIVE_LATENCY); this.dryR = new IntDelay(DRIVE_LATENCY);
     this.dbL = new Float32Array(128); this.dbR = new Float32Array(128);
     this.wetL = new Float64Array(128); this.wetR = new Float64Array(128);
@@ -482,8 +515,11 @@ class PadFx {
     this.comp = new globalThis.FableCompressor(sr);
     this.eq = new globalThis.FableParametricEq(sr);
     this.ott = new globalThis.FableOttCompressor(sr);
-    // chorus
-    this.chPhase = 0; this.chRate = 0.6; this.chDepth = 0.5;
+    // chorus (complex phasor LFO avoids per-sample Math.sin)
+    this.chRate = 0.6; this.chDepth = 0.5;
+    this.chCos = 1; this.chSin = 0;
+    const chW = 2 * Math.PI * this.chRate / sr;
+    this.chCosInc = Math.cos(chW); this.chSinInc = Math.sin(chW);
     this.chWet = new Smooth(sr, FX_TAU); this.chDry = new Smooth(sr, FX_TAU);
     this.chDry.snap(1);
     this.chDl1 = new DelayLine(0.05 * sr); this.chDl2 = new DelayLine(0.05 * sr);
@@ -509,21 +545,21 @@ class PadFx {
 
   syncRight() {
     this.driveColorR.copyShapeFrom(this.driveColorL);
-    this.u1R.copyFrom(this.u1L); this.u2R.copyFrom(this.u2L);
-    this.d2R.copyFrom(this.d2L); this.d1R.copyFrom(this.d1L);
+    this.u1R.copyFrom(this.u1L); this.u2R.copyFrom(this.u2L); this.u3R.copyFrom(this.u3L);
+    this.d3R.copyFrom(this.d3L); this.d2R.copyFrom(this.d2L); this.d1R.copyFrom(this.d1L);
     this.dryR.copyFrom(this.dryL);
     this.monoRun = false;
   }
 
   reset() {
-    this.u1L.reset(); this.u2L.reset(); this.d2L.reset(); this.d1L.reset();
+    this.u1L.reset(); this.u2L.reset(); this.u3L.reset(); this.d3L.reset(); this.d2L.reset(); this.d1L.reset();
     for (const guard of Object.values(this.headroom)) guard.reset();
     this.delayFeedbackGuard.reset();
-    this.u1R.reset(); this.u2R.reset(); this.d2R.reset(); this.d1R.reset();
+    this.u1R.reset(); this.u2R.reset(); this.u3R.reset(); this.d3R.reset(); this.d2R.reset(); this.d1R.reset();
     this.dryL.reset(); this.dryR.reset(); this.monoRun = false;
     this.chDl1.reset(); this.chDl2.reset();
     this.dlL.reset(); this.dlR.reset(); this.dlDamp.reset();
-    this.chPhase = 0;
+    this.chCos = 1; this.chSin = 0;
     this.driveColorL.reset(); this.driveColorR.reset(); this.comp.reset();
     this.ott.reset(); this.eq.reset(); this.lab.reset();
     this.meterInput = 0; this.meterOtt = 0; this.meterCompIn = 0; this.meterCompOut = 0;
@@ -531,36 +567,39 @@ class PadFx {
   }
 
   setParams(pv, f) {
-    this.eq.setParams(k => pv[f[fid(k)]]);
-    const lab = {};
-    lab.crushOn = pv[f[fid('fx.crush.on')]] > 0.5;
-    lab.crushBits = pv[f[fid('fx.crush.bits')]];
-    lab.crushRate = pv[f[fid('fx.crush.rate')]];
-    lab.crushChaos = pv[f[fid('fx.crush.chaos')]];
-    lab.crushMix = pv[f[fid('fx.crush.mix')]];
-    lab.resoOn = pv[f[fid('fx.reso.on')]] > 0.5;
-    lab.resoNote = pv[f[fid('fx.reso.note')]];
-    lab.resoChord = pv[f[fid('fx.reso.chord')]];
-    lab.resoDecay = pv[f[fid('fx.reso.decay')]];
-    lab.resoMix = pv[f[fid('fx.reso.mix')]];
-    lab.shiftOn = pv[f[fid('fx.shift.on')]] > 0.5;
-    lab.shiftHz = pv[f[fid('fx.shift.hz')]];
-    lab.shiftFb = pv[f[fid('fx.shift.fb')]];
-    lab.shiftSpread = pv[f[fid('fx.shift.spread')]];
-    lab.shiftMix = pv[f[fid('fx.shift.mix')]];
-    lab.sprayOn = pv[f[fid('fx.spray.on')]] > 0.5;
-    lab.sprayPitch = pv[f[fid('fx.spray.pitch')]];
-    lab.sprayDensity = pv[f[fid('fx.spray.density')]];
-    lab.sprayScatter = pv[f[fid('fx.spray.scatter')]];
-    lab.sprayMix = pv[f[fid('fx.spray.mix')]];
-    lab.glitchOn = pv[f[fid('fx.glitch.on')]] > 0.5;
-    lab.glitchDiv = pv[f[fid('fx.glitch.div')]];
-    lab.glitchChance = pv[f[fid('fx.glitch.chance')]];
-    lab.glitchDrift = pv[f[fid('fx.glitch.drift')]];
-    lab.glitchMix = pv[f[fid('fx.glitch.mix')]];
+    this._eqPv = pv;
+    this._eqF = f;
+    this.eq.setParams(this._eqGet);
+    const lab = this.labParams;
+    lab.crushOn = pv[f[P_FXCRUSH_ON]] > 0.5;
+    lab.crushBits = pv[f[P_FXCRUSH_BITS]];
+    lab.crushRate = pv[f[P_FXCRUSH_RATE]];
+    lab.crushChaos = pv[f[P_FXCRUSH_CHAOS]];
+    lab.crushMix = pv[f[P_FXCRUSH_MIX]];
+    lab.resoOn = pv[f[P_FXRESO_ON]] > 0.5;
+    lab.resoNote = pv[f[P_FXRESO_NOTE]];
+    lab.resoChord = pv[f[P_FXRESO_CHORD]];
+    lab.resoDecay = pv[f[P_FXRESO_DECAY]];
+    lab.resoMix = pv[f[P_FXRESO_MIX]];
+    lab.shiftOn = pv[f[P_FXSHIFT_ON]] > 0.5;
+    lab.shiftHz = pv[f[P_FXSHIFT_HZ]];
+    lab.shiftFb = pv[f[P_FXSHIFT_FB]];
+    lab.shiftSpread = pv[f[P_FXSHIFT_SPREAD]];
+    lab.shiftMix = pv[f[P_FXSHIFT_MIX]];
+    lab.sprayOn = pv[f[P_FXSPRAY_ON]] > 0.5;
+    lab.sprayPitch = pv[f[P_FXSPRAY_PITCH]];
+    lab.sprayDensity = pv[f[P_FXSPRAY_DENSITY]];
+    lab.sprayScatter = pv[f[P_FXSPRAY_SCATTER]];
+    lab.sprayMix = pv[f[P_FXSPRAY_MIX]];
+    lab.glitchOn = pv[f[P_FXGLITCH_ON]] > 0.5;
+    lab.glitchDiv = pv[f[P_FXGLITCH_DIV]];
+    lab.glitchChance = pv[f[P_FXGLITCH_CHANCE]];
+    lab.glitchDrift = pv[f[P_FXGLITCH_DRIFT]];
+    lab.glitchMix = pv[f[P_FXGLITCH_MIX]];
+    this.labEnabled = lab.crushOn || lab.resoOn || lab.shiftOn || lab.sprayOn || lab.glitchOn;
     this.lab.setParams(lab, pv[G_BPM] || 126);
-    this.driveColorL.setParams(pv[f[fid('fx.drive.type')]], pv[f[fid('fx.drive.tone')]]);
-    this.driveColorR.setParams(pv[f[fid('fx.drive.type')]], pv[f[fid('fx.drive.tone')]]);
+    this.driveColorL.setParams(pv[f[P_FXDRIVE_TYPE]], pv[f[P_FXDRIVE_TONE]]);
+    this.driveColorR.setParams(pv[f[P_FXDRIVE_TYPE]], pv[f[P_FXDRIVE_TONE]]);
     const amt = pv[f[P_FXDRIVE_AMT]];
     if (amt !== this.driveAmt) {
       this.driveAmt = amt;
@@ -574,15 +613,21 @@ class PadFx {
     this.driveDry.target = mixGate(dOn, pv[f[P_FXDRIVE_MIX]], false);
 
     // Legacy makeup is retained in saved/native patches, not applied on web.
-    this.comp.setParams(pv[f[P_FXCOMP_ON]] > 0.5, pv[f[P_FXCOMP_THR]], pv[f[fid('fx.comp.att')]], pv[f[fid('fx.comp.rel')]], pv[f[fid('fx.comp.ratio')]]);
+    this.comp.setParams(pv[f[P_FXCOMP_ON]] > 0.5, pv[f[P_FXCOMP_THR]], pv[f[P_FXCOMP_ATT]], pv[f[P_FXCOMP_REL]], pv[f[P_FXCOMP_RATIO]]);
     // Side-chain (src/engine/sidechain.ts DRUM_SC_SOURCES): 1..16 a pad of this
     // kit, 17..19 SQ-4 tracks 2..4. The processor hands in keyL/keyR per block.
-    this.keySource = Math.round(pv[f[fid('fx.comp.sc')]] || 0);
-    this.comp.setKey(this.keySource > 0, pv[f[fid('fx.comp.schp')]]);
+    this.keySource = Math.round(pv[f[P_FXCOMP_SC]] || 0);
+    this.comp.setKey(this.keySource > 0, pv[f[P_FXCOMP_SCHP]]);
     this.ott.setParams(pv[f[P_FXOTT_ON]] > 0.5, pv[f[P_FXOTT_DEPTH]],
       pv[f[P_FXOTT_TIME]], pv[f[P_FXOTT_UP]], pv[f[P_FXOTT_DOWN]]);
 
-    this.chRate = pv[f[P_FXCHORUS_RATE]];
+    const nextRate = pv[f[P_FXCHORUS_RATE]];
+    if (nextRate !== this.chRate) {
+      this.chRate = nextRate;
+      const w = 2 * Math.PI * nextRate / this.sr;
+      this.chCosInc = Math.cos(w);
+      this.chSinInc = Math.sin(w);
+    }
     this.chDepth = pv[f[P_FXCHORUS_DEPTH]];
     const cOn = pv[f[P_FXCHORUS_ON]] > 0.5;
     this.chorusOff = !cOn;
@@ -609,8 +654,7 @@ class PadFx {
   // Hold-off before the gate may close: one full delay round trip plus
   // GATE_HOLD, so an echo still in flight can never be cut.
   holdSamples() {
-    const extra = Math.max(this.delayOff ? 0 : this.dlTime.target,
-      Object.entries(this.lab.settings).some(([key, value]) => key.endsWith('On') && value) ? 4 : 0);
+    const extra = Math.max(this.delayOff ? 0 : this.dlTime.target, this.labEnabled ? 4 : 0);
     return (GATE_HOLD + extra) * this.sr;
   }
 
@@ -628,13 +672,15 @@ class PadFx {
   // If a drive coefficient is ever ramped INSIDE a block — a J1-style smoother
   // on the FX amounts would do it — this must be called once per coefficient
   // chunk instead. Ignoring that diverges by ~0.3 full scale, not by an epsilon.
-  driveBlock(u1, u2, d2, d1, out, n) {
+  driveBlock(u1, u2, u3, d3, d2, d1, out, n) {
     u1.interpBlock(OS_IN, OS_X2, n);
     u2.interpBlock(OS_X2, OS_X4, 2 * n);
+    u3.interpBlock(OS_X4, OS_X8, 4 * n);
     const color = u1 === this.u1L ? this.driveColorL : this.driveColorR;
-    const K = this.driveK, norm = this.driveNorm, m = 4 * n;
-    for (let i = 0; i < m; i++) OS_X4[i] = color.shape(OS_X4[i], K, norm);
-    d2.decimBlock(OS_X4, OS_Y2, 2 * n);
+    const K = this.driveK, norm = this.driveNorm, m = 8 * n;
+    for (let i = 0; i < m; i++) OS_X8[i] = color.shapeAdaa(OS_X8[i], K, norm);
+    d3.decimBlock(OS_X8, OS_Y4, 4 * n);
+    d2.decimBlock(OS_Y4, OS_Y2, 2 * n);
     d1.decimBlock(OS_Y2, out, n);
   }
 
@@ -665,8 +711,8 @@ class PadFx {
     if (driveGate && !this.driveGated) {
       this.driveWet.snap(0); this.driveDry.snap(1);
       this.driveColorL.reset(); this.driveColorR.reset();
-      this.u1L.reset(); this.u2L.reset(); this.d2L.reset(); this.d1L.reset();
-      this.u1R.reset(); this.u2R.reset(); this.d2R.reset(); this.d1R.reset();
+      this.u1L.reset(); this.u2L.reset(); this.u3L.reset(); this.d3L.reset(); this.d2L.reset(); this.d1L.reset();
+      this.u1R.reset(); this.u2R.reset(); this.u3R.reset(); this.d3R.reset(); this.d2R.reset(); this.d1R.reset();
     }
 
     if (chorusGate && !this.chorusGated) { this.chWet.snap(0); this.chDry.snap(1); this.chDl1.reset(); this.chDl2.reset(); }
@@ -706,10 +752,10 @@ class PadFx {
       osScratch(n);
       if (this.wetL.length < n) { this.wetL = new Float64Array(n); this.wetR = new Float64Array(n); }
       for (let i = 0; i < n; i++) OS_IN[i] = pre * L[i];
-      this.driveBlock(this.u1L, this.u2L, this.d2L, this.d1L, this.wetL, n);
+      this.driveBlock(this.u1L, this.u2L, this.u3L, this.d3L, this.d2L, this.d1L, this.wetL, n);
       if (!mono) {
         for (let i = 0; i < n; i++) OS_IN[i] = pre * R[i];
-        this.driveBlock(this.u1R, this.u2R, this.d2R, this.d1R, this.wetR, n);
+        this.driveBlock(this.u1R, this.u2R, this.u3R, this.d3R, this.d2R, this.d1R, this.wetR, n);
       }
       for (let i = 0; i < n; i++) {
         const wet = this.driveWet.next(), dry = this.driveDry.next();
@@ -725,24 +771,32 @@ class PadFx {
       L[i] = this.lab.out[0]; R[i] = this.lab.out[1];
     }
 
-    // ---- chorus (two modulated taps, stereo) ----
+    // ---- chorus (two modulated taps, stereo; read before write, phasor LFO) ----
     if (!this.chorusGated) {
-      const sr = this.sr, inc = this.chRate / sr;
+      const sr = this.sr;
       const depth = 0.0008 + this.chDepth * 0.0045;
-      let ph = this.chPhase;
+      const ci = this.chCosInc, si = this.chSinInc;
+      let cc = this.chCos, cs = this.chSin;
       for (let i = 0; i < n; i++) {
-        ph += inc;
-        if (ph >= 1) ph -= 1;
-        const lfo = Math.sin(2 * Math.PI * ph);
-        const mono = 0.5 * (L[i] + R[i]);
-        this.chDl1.write(mono); this.chDl2.write(mono);
+        const nc = cc * ci - cs * si;
+        cs = cs * ci + cc * si;
+        cc = nc;
+        const lfo = cs;
         const c1 = this.chDl1.readHermite((0.012 + depth * lfo) * sr);
         const c2 = this.chDl2.readHermite((0.017 - depth * 0.8 * lfo) * sr);
+        const mono = 0.5 * (L[i] + R[i]);
+        this.chDl1.write(mono); this.chDl2.write(mono);
         const wet = this.chWet.next(), dry = this.chDry.next();
         L[i] = dry * L[i] + wet * c1;
         R[i] = dry * R[i] + wet * c2;
       }
-      this.chPhase = ph;
+      const mag2 = cc * cc + cs * cs;
+      if (mag2 > 0) {
+        const inv = 1 / Math.sqrt(mag2);
+        this.chCos = cc * inv; this.chSin = cs * inv;
+      } else {
+        this.chCos = 1; this.chSin = 0;
+      }
     }
 
     this.headroom.chorus.process(L, R, n);
@@ -893,6 +947,15 @@ const P_FXCHORUS_DEPTH = fid('fx.chorus.depth'), P_FXCHORUS_MIX = fid('fx.chorus
 const P_FXDELAY_ON = fid('fx.delay.on'), P_FXDELAY_TIME = fid('fx.delay.time');
 const P_FXDELAY_FB = fid('fx.delay.fb'), P_FXDELAY_MIX = fid('fx.delay.mix');
 const P_FXREVERB_ON = fid('fx.reverb.on'), P_FXREVERB_SIZE = fid('fx.reverb.size'), P_FXREVERB_MIX = fid('fx.reverb.mix');
+const P_FXCOMP_ATT = fid('fx.comp.att'), P_FXCOMP_REL = fid('fx.comp.rel'), P_FXCOMP_RATIO = fid('fx.comp.ratio');
+const P_FXDRIVE_TONE = fid('fx.drive.tone'), P_FXDRIVE_TYPE = fid('fx.drive.type');
+const P_FXCOMP_SC = fid('fx.comp.sc'), P_FXCOMP_SCHP = fid('fx.comp.schp');
+const P_FXCRUSH_ON = fid('fx.crush.on'), P_FXCRUSH_BITS = fid('fx.crush.bits'), P_FXCRUSH_RATE = fid('fx.crush.rate'), P_FXCRUSH_CHAOS = fid('fx.crush.chaos'), P_FXCRUSH_MIX = fid('fx.crush.mix');
+const P_FXRESO_ON = fid('fx.reso.on'), P_FXRESO_NOTE = fid('fx.reso.note'), P_FXRESO_CHORD = fid('fx.reso.chord'), P_FXRESO_DECAY = fid('fx.reso.decay'), P_FXRESO_MIX = fid('fx.reso.mix');
+const P_FXSHIFT_ON = fid('fx.shift.on'), P_FXSHIFT_HZ = fid('fx.shift.hz'), P_FXSHIFT_FB = fid('fx.shift.fb'), P_FXSHIFT_SPREAD = fid('fx.shift.spread'), P_FXSHIFT_MIX = fid('fx.shift.mix');
+const P_FXSPRAY_ON = fid('fx.spray.on'), P_FXSPRAY_PITCH = fid('fx.spray.pitch'), P_FXSPRAY_DENSITY = fid('fx.spray.density'), P_FXSPRAY_SCATTER = fid('fx.spray.scatter'), P_FXSPRAY_MIX = fid('fx.spray.mix');
+const P_FXGLITCH_ON = fid('fx.glitch.on'), P_FXGLITCH_DIV = fid('fx.glitch.div'), P_FXGLITCH_CHANCE = fid('fx.glitch.chance'), P_FXGLITCH_DRIFT = fid('fx.glitch.drift'), P_FXGLITCH_MIX = fid('fx.glitch.mix');
+const EQ_FIELD_INDEX = new Map(globalThis.FableEqFields.map((k) => [k, fid(k)]));
 
 // Global FX controls are a second, post-mix chain. Their field order matches
 // the pad insert suffixes, letting PadFx be reused without sharing state.
@@ -922,19 +985,38 @@ function makeOscState() {
     pIncs: new Float64Array(MAXUNI),
     gl: new Float32Array(MAXUNI),
     gr: new Float32Array(MAXUNI),
-    uni: 1, pUni: 1, pData: null, havePrev: false,
+    uni: 1, pUni: 1, pData: null, havePrev: false, rampPrev: false,
     frame0: 0, frame1: 0, maxInc0: 0, maxInc1: 0, mips: 0,
     off0: 0, off1: 0, off0b: 0, off1b: 0,
     blend: 0, blendEnd: 0,
     ft: 0, ftEnd: 0,
     gain: 0, mask: 0, size: 0, data: null, posSm: -1,
+    phaseNorm: 0, phaseNeedsInit: false,
   };
+}
+
+function copyOscState(dst, src) {
+  dst.phases.set(src.phases);
+  dst.incs.set(src.incs);
+  dst.incsEnd.set(src.incsEnd);
+  dst.pIncs.set(src.pIncs);
+  dst.gl.set(src.gl);
+  dst.gr.set(src.gr);
+  dst.uni = src.uni; dst.pUni = src.pUni; dst.pData = src.pData;
+  dst.havePrev = src.havePrev; dst.rampPrev = src.rampPrev;
+  dst.frame0 = src.frame0; dst.frame1 = src.frame1;
+  dst.maxInc0 = src.maxInc0; dst.maxInc1 = src.maxInc1; dst.mips = src.mips;
+  dst.ft = src.ft; dst.ftEnd = src.ftEnd;
+  dst.gain = src.gain; dst.mask = src.mask; dst.size = src.size;
+  dst.data = src.data; dst.posSm = src.posSm;
+  dst.phaseNorm = src.phaseNorm; dst.phaseNeedsInit = src.phaseNeedsInit;
 }
 
 function makeSampleState() {
   return {
     pos: -1, index: -1, done: false,
     havePrev: false, pStep: 0,
+    xfIndex: -1, xfPos: 0, xfDone: true, xfLeft: 0, xfLen: 1,
   };
 }
 
@@ -946,10 +1028,12 @@ function makeFilterState() {
     svfOld: new Float64Array(8),
     ftypeOld: 0, twoPoleOld: false,
     xfLeft: 0, xfLen: 1,
-    cutSm: 0,
+    onPrev: false, hasOnPrev: false, onXfLeft: 0, onXfLen: 1,
+    cutSm: 0, cutLogSm: 0,
     osL: makeDriveOs(), osR: makeDriveOs(), adaaMix: 0,
     ftype: 0, twoPole: false,
-    a1: 0, a2: 0, a3: 0, k1: 0,
+    a1: 0, a2: 0, a3: 0, k1: 0, k1Prev: -1,
+    a1_2: 0, a2_2: 0, a3_2: 0,
   };
 }
 
@@ -959,7 +1043,9 @@ class PadVoice {
     this.vel = 1; this.rand = 0;
     this.t = 0;
     this.ampLevel = 0; this.choking = false; this.chokeSm = 0;
-    this.oA = makeOscState(); this.sample = makeSampleState();
+    this.oA = makeOscState(); this.oAx = makeOscState();
+    this.oAxLeft = 0; this.oAxLen = 1;
+    this.sample = makeSampleState();
     this.f = makeFilterState();
     this.noiseY = 0;
     this.ringPhase = 0.25;
@@ -973,9 +1059,17 @@ class PadVoice {
     this.oA.posSm = -1;
     this.oA.havePrev = false;
     this.oA.pData = null;
+    this.oA.data = null;
+    this.oA.phaseNeedsInit = false;
+    this.oAxLeft = 0;
+    this.oAx.data = null;
     this.sample.pos = -1; this.sample.index = -1; this.sample.done = false;
     this.sample.havePrev = false;
-    this.f.svf.fill(0); this.f.cutSm = 0; resetDriveOs(this.f.osL); resetDriveOs(this.f.osR); this.f.adaaMix = 0;
+    this.sample.xfIndex = -1; this.sample.xfDone = true; this.sample.xfLeft = 0;
+    this.f.svf.fill(0); this.f.svfOld.fill(0);
+    this.f.cutSm = 0; this.f.cutLogSm = 0; this.f.k1Prev = -1;
+    this.f.onPrev = false; this.f.hasOnPrev = false; this.f.onXfLeft = 0;
+    resetDriveOs(this.f.osL); resetDriveOs(this.f.osR); this.f.adaaMix = 0;
     this.f.xfLeft = 0;
     this.noiseY = 0;
     this.ringPhase = 0.25;
@@ -985,7 +1079,8 @@ class PadVoice {
   choke() { if (this.active && !this.choking) { this.choking = true; this.chokeSm = this.ampLevel; } }
   kill() {
     this.active = false; this.choking = false; this.ampLevel = 0;
-    this.oA.havePrev = false; this.oA.pData = null;
+    this.oA.havePrev = false; this.oA.pData = null; this.oA.data = null;
+    this.oAxLeft = 0; this.oAx.data = null;
   }
 }
 
@@ -1069,6 +1164,12 @@ class DrumProcessor extends AudioWorkletProcessor {
     // CAPTURE_LEN blocks with the frame count since capture started.
     this.keyIn = null;
     this.keyDryL = []; this.keyDryR = []; // sized in ensureCap
+    this.keyDryDlyL = []; this.keyDryDlyR = []; // 35-sample delayed key for groupFx
+    this.keyDlyL = []; this.keyDlyR = [];
+    for (let i = 0; i < NPADS; i++) {
+      this.keyDlyL.push(new IntDelay(DRIVE_LATENCY));
+      this.keyDlyR.push(new IntDelay(DRIVE_LATENCY));
+    }
     this.padCapture = false; this.capFrames = 0;
     this.capBuf = Array.from({ length: NPADS }, () => new Float32Array(CAPTURE_LEN));
     this.capLen = new Int32Array(NPADS);
@@ -1090,7 +1191,10 @@ class DrumProcessor extends AudioWorkletProcessor {
     if (n <= this.cap) return;
     this.cap = n;
     for (let i = 0; i < NPADS; i++) { this.padL[i] = new Float32Array(n); this.padR[i] = new Float32Array(n); }
-    for (let i = 0; i < NPADS; i++) { this.keyDryL[i] = new Float32Array(n); this.keyDryR[i] = new Float32Array(n); }
+    for (let i = 0; i < NPADS; i++) {
+      this.keyDryL[i] = new Float32Array(n); this.keyDryR[i] = new Float32Array(n);
+      this.keyDryDlyL[i] = new Float32Array(n); this.keyDryDlyR[i] = new Float32Array(n);
+    }
     for (let b = 0; b < BUSES; b++) {
       this.busL[b] = new Float32Array(n); this.busR[b] = new Float32Array(n);
       this.verbInL[b] = new Float32Array(n); this.verbInR[b] = new Float32Array(n);
@@ -1098,6 +1202,10 @@ class DrumProcessor extends AudioWorkletProcessor {
     this.tmpL = new Float32Array(n); this.tmpR = new Float32Array(n);
     this.fL = new Float32Array(n); this.fR = new Float32Array(n);
     this.xL = new Float32Array(n); this.xR = new Float32Array(n);
+    this.yL = new Float32Array(n); this.yR = new Float32Array(n);
+    this.oscCoarse = new Int32Array(n);
+    this.oscFine = new Int32Array(n);
+    this.oscBlend = new Float64Array(n);
   }
 
   setParam(k, v) {
@@ -1607,8 +1715,8 @@ class DrumProcessor extends AudioWorkletProcessor {
     const v = this.voices[padI];
     v.trigger(Math.max(0, Math.min(1, Number.isFinite(vel) ? vel : 1)), this.rng.uni());
     const f = this.padIds[padI];
-    const phaseA = (Math.max(0, Math.min(1, pv[f[OSC_A + A_PHASE]])) * 2048) % 2048;
-    for (let i = 0; i < MAXUNI; i++) v.oA.phases[i] = phaseA;
+    v.oA.phaseNorm = Math.max(0, Math.min(1, pv[f[OSC_A + A_PHASE]]));
+    v.oA.phaseNeedsInit = true;
   }
 
   // Modulation matrix evaluated at voice time `t`, written into `out` (no
@@ -1654,7 +1762,8 @@ class DrumProcessor extends AudioWorkletProcessor {
     if (!(level >= 1e-5)) return false;
 
     const uni = Math.max(1, Math.min(MAXUNI, pv[f[base + A_UNISON]] | 0));
-    const det = pv[f[base + A_DETUNE]];
+    const rawDet = pv[f[base + A_DETUNE]];
+    const det = Number.isFinite(rawDet) ? Math.max(0, Math.min(1, rawDet)) : 0;
     const spr = 0.6;
 
     const posT = Math.min(1, Math.max(0, pos1));
@@ -1670,13 +1779,18 @@ class DrumProcessor extends AudioWorkletProcessor {
     const f1 = Math.min(spanF, f0 + 1);
     // Ramp the morph fraction across the sub-block, but snap when the frame
     // pair changes — the two reads then address different frames (JUCE does
-    // the same, DrumEngine.cpp:334).
+    // the same, DrumEngine.cpp).
     o.ftEnd = posF1 - f0;
     o.ft = (posF0 | 0) === f0 ? posF0 - f0 : o.ftEnd;
 
+    if (o.phaseNeedsInit) {
+      const ph0 = (o.phaseNorm * table.size) % table.size;
+      for (let u = 0; u < MAXUNI; u++) o.phases[u] = ph0;
+      o.phaseNeedsInit = false;
+    }
+
     const cps0 = freq0 / sampleRate;
     const cps1 = fEnd / sampleRate;
-    const maxRatio = Math.pow(2, (Math.abs(det) * 50) / 1200);
     const prevValid = o.havePrev && o.pUni === uni && o.pData === table.data;
     let maxInc0 = 0, maxInc1 = 0;
     o.data = table.data;
@@ -1713,6 +1827,22 @@ class DrumProcessor extends AudioWorkletProcessor {
     const ft0 = o.ft, dFt = (o.ftEnd - ft0) * invN;
     const maxInc0 = o.maxInc0, maxInc1 = o.maxInc1;
     const frame0 = o.frame0, frame1 = o.frame1;
+    // Hoist mip Math.log2 calculation out of the unison loop (and collapse to
+    // 1 evaluation when maxInc is constant across the sub-block).
+    const coarse = this.oscCoarse, fine = this.oscFine, blendArr = this.oscBlend;
+    const mipSamples = maxInc0 === maxInc1 ? 1 : n;
+    for (let i = 0; i < mipSamples; i++) {
+      const maxInc = maxInc0 + (maxInc1 - maxInc0) * (i * invN);
+      const mipF = Math.log2(maxInc * 0.5 / 0.475);
+      const mip = mipF > 0 ? Math.min(o.mips - 1, Math.ceil(mipF)) : 0;
+      blendArr[i] = mip > 0 ? Math.max(0, Math.min(1, 1 - (mipF - (mip - 1)) / 0.07)) : 0;
+      coarse[i] = mip * size;
+      fine[i] = (mip > 0 ? mip - 1 : 0) * size;
+    }
+    if (mipSamples === 1) {
+      const c0 = coarse[0], f0 = fine[0], b0 = blendArr[0];
+      for (let i = 1; i < n; i++) { coarse[i] = c0; fine[i] = f0; blendArr[i] = b0; }
+    }
     for (let u = 0; u < o.uni; u++) {
       let ph = o.phases[u];
       const inc0 = o.rampPrev ? o.pIncs[u] : o.incs[u];
@@ -1722,20 +1852,16 @@ class DrumProcessor extends AudioWorkletProcessor {
         const idx = ph | 0;
         const frac = ph - idx;
         const ft = ft0 + dFt * i;
-        const maxInc = maxInc0 + (maxInc1 - maxInc0) * (i * invN);
-        const mipF = Math.log2(maxInc * 0.5 / 0.475);
-        const mip = mipF > 0 ? Math.min(o.mips - 1, Math.ceil(mipF)) : 0;
-        const fineMip = Math.max(0, mip - 1);
-        const blend = mip > 0 ? Math.max(0, Math.min(1, 1 - (mipF - (mip - 1)) / 0.07)) : 0;
-        const off0 = frame0 + mip * size, off1 = frame1 + mip * size;
-        const off0b = frame0 + fineMip * size, off1b = frame1 + fineMip * size;
-        const s0 = hermiteTable(data, off0, idx, mask, frac);
-        const s1 = hermiteTable(data, off1, idx, mask, frac);
+        const cm = coarse[i];
+        const s0 = hermiteTable(data, frame0 + cm, idx, mask, frac);
+        const s1 = hermiteTable(data, frame1 + cm, idx, mask, frac);
         let s = s0 + ft * (s1 - s0);
-        if (blend > 0) {
-          const t0 = hermiteTable(data, off0b, idx, mask, frac);
-          const t1 = hermiteTable(data, off1b, idx, mask, frac);
-          s += blend * (t0 + ft * (t1 - t0) - s);
+        const bl = blendArr[i];
+        if (bl > 0) {
+          const fm = fine[i];
+          const t0 = hermiteTable(data, frame0 + fm, idx, mask, frac);
+          const t1 = hermiteTable(data, frame1 + fm, idx, mask, frac);
+          s += bl * (t0 + ft * (t1 - t0) - s);
         }
         tmpL[off + i] += s * gl;
         tmpR[off + i] += s * gr;
@@ -1751,12 +1877,103 @@ class DrumProcessor extends AudioWorkletProcessor {
     o.havePrev = true;
   }
 
-  // One-shot sample layer. This deliberately mirrors DrumEngine.cpp's
-  // playback contract: Hermite reads, a band-limited sinc read above rate 1
-  // (blended in over the first 5%), a per-sample rate ramp, and edge fades
-  // measured in output time. A sample's natural attack is not faded in.
+  // J2 equal-power crossfade on OSC A table or unison switch (matches JUCE).
+  renderOscLayer(v, f, aP0, aP1, pos0, pos1, tmpL, tmpR, at, count) {
+    const pv = this.pv;
+    const nextTbl = this.tables[pv[f[OSC_A + A_TABLE]] | 0];
+    const nextUni = Math.max(1, Math.min(MAXUNI, pv[f[OSC_A + A_UNISON]] | 0));
+    const willSwitch = v.oA.havePrev && v.oA.data !== null && nextTbl
+      && (nextTbl.data !== v.oA.data || nextUni !== v.oA.uni);
+    if (willSwitch) copyOscState(v.oAx, v.oA);
+    const aOn = this.setupOsc(v.oA, f, OSC_A, aP0, aP1, pos0, pos1, count);
+    if (aOn && willSwitch) {
+      v.oAx.havePrev = false;
+      v.oAx.rampPrev = false;
+      v.oAxLen = Math.max(1, Math.round(TYPE_XFADE * sampleRate));
+      v.oAxLeft = v.oAxLen;
+      v.oA.havePrev = false;
+      v.oA.rampPrev = false;
+    }
+    if (v.oAxLeft <= 0) {
+      if (aOn) this.renderOsc(v.oA, tmpL, tmpR, at, count);
+      else { v.oA.havePrev = false; v.oA.data = null; }
+      return;
+    }
+    const xL = this.xL, xR = this.xR, yL = this.yL, yR = this.yR;
+    for (let i = 0; i < count; i++) { xL[i] = 0; xR[i] = 0; yL[i] = 0; yR[i] = 0; }
+    this.renderOsc(v.oAx, xL, xR, 0, count);
+    if (aOn) this.renderOsc(v.oA, yL, yR, 0, count);
+    else { v.oA.havePrev = false; v.oA.data = null; }
+    const invLen = 1 / v.oAxLen;
+    for (let i = 0; i < count; i++) {
+      const prog = Math.max(0, Math.min(1, 1 - (v.oAxLeft - i) * invLen));
+      const ang = prog * Math.PI * 0.5;
+      const wOut = Math.cos(ang), wIn = Math.sin(ang);
+      tmpL[at + i] += wOut * xL[i] + wIn * yL[i];
+      tmpR[at + i] += wOut * xR[i] + wIn * yR[i];
+    }
+    v.oAxLeft = Math.max(0, v.oAxLeft - count);
+    if (v.oAxLeft === 0) v.oAx.data = null;
+  }
+
+  // Render one sample instance (shared by main slot and J2 outgoing crossfade).
+  runSampleLayer(data, last, lo, hi, reverse, gain, step0, dStep, fadeInEdge, half,
+    pos, tmpL, tmpR, off, n, xfLeft, xfLen, fadeOut) {
+    let done = false;
+    const invXf = xfLen > 0 ? 1 / xfLen : 0;
+    for (let i = 0; i < n; i++) {
+      if ((!reverse && pos >= hi) || (reverse && pos <= lo)) {
+        done = true;
+        break;
+      }
+      const step = step0 + dStep * i;
+      const speed = Math.abs(step);
+      let value;
+      if (speed > 1) {
+        const sc = Math.min(speed, SINC_MAX_AST);
+        const inv = SINC_RES / sc;
+        const reach = SINC_HALF * sc;
+        const k0 = Math.ceil(pos - reach), k1 = Math.floor(pos + reach);
+        let acc = 0, wsum = 0;
+        for (let k = k0; k <= k1; k++) {
+          const u = Math.abs(k - pos) * inv;
+          const ti = Math.min(SINC_MAX_IDX, u | 0);
+          const w = SINC_TABLE[ti] + (u - ti) * (SINC_TABLE[ti + 1] - SINC_TABLE[ti]);
+          acc += w * data[k < 0 ? 0 : k > last ? last : k];
+          wsum += w;
+        }
+        const kern = Math.abs(wsum) > 1e-12 ? acc / wsum : readSampleHermite(data, last, pos);
+        const mix = Math.min((speed - 1) / (SINC_BLEND - 1), 1);
+        if (mix >= 1) value = kern;
+        else { const h = readSampleHermite(data, last, pos); value = h + (kern - h) * mix; }
+      } else {
+        value = readSampleHermite(data, last, pos);
+      }
+
+      const fadeSource = Math.min(Math.max(speed, 1) * EDGE_FADE * sampleRate, half);
+      const distanceIn = reverse ? hi - pos : pos - lo;
+      const distanceOut = reverse ? pos - lo : hi - pos;
+      let eg = Math.max(0, Math.min(1, distanceOut / fadeSource));
+      if (fadeInEdge) eg = Math.min(eg, Math.max(0, Math.min(1, distanceIn / fadeSource)));
+      if (xfLen > 0) {
+        const prog = Math.max(0, Math.min(1, 1 - (xfLeft - i) * invXf));
+        const ang = prog * Math.PI * 0.5;
+        eg *= fadeOut ? Math.cos(ang) : Math.sin(ang);
+      }
+      const s = value * gain * eg;
+      tmpL[off + i] += s;
+      tmpR[off + i] += s;
+      pos += step;
+    }
+    this._sampleOutPos = pos;
+    this._sampleOutDone = done;
+  }
+
+  // One-shot sample layer. Mirrors DrumEngine.cpp's playback contract:
+  // Hermite reads, band-limited sinc above rate 1, per-sample rate ramp,
+  // edge fades in output time, and J2 equal-power slot-switch crossfade.
   renderSample(st, f, base, pitch0, pitch1, start0, tmpL, tmpR, off, n) {
-    if (st.done) return false;
+    if (st.done && st.xfLeft <= 0) return false;
     const pv = this.pv;
     const index = Math.max(0, Math.min(this.samples.length - 1, pv[f[base + A_TABLE]] | 0));
     const sample = this.samples[index];
@@ -1764,13 +1981,20 @@ class DrumProcessor extends AudioWorkletProcessor {
 
     const level = Math.max(0, Math.min(1.2, pv[f[base + A_LEVEL]]));
     const gain = level * level * 0.75;
-    if (gain <= 1e-6) return false; // early-out: no loop at level 0 (D7)
+    if (gain <= 1e-6 && st.xfLeft <= 0) return false; // early-out: no loop at level 0 (D7)
 
     const data = sample.data;
     const last = data.length - 1;
     const start = Math.max(0, Math.min(0.999, start0));
     const end = Math.max(start + 1 / data.length, Math.min(1, pv[f[base + A_DETUNE]]));
     const reverse = pv[f[base + A_PHASE]] >= 0.5;
+    if (st.index >= 0 && st.index !== index && st.pos >= 0 && !st.done) {
+      st.xfIndex = st.index;
+      st.xfPos = st.pos;
+      st.xfDone = false;
+      st.xfLen = Math.max(1, Math.round(TYPE_XFADE * sampleRate));
+      st.xfLeft = st.xfLen;
+    }
     const lo = start * last;
     const hi = end * last;
     if (st.pos < 0 || st.index !== index) {
@@ -1780,62 +2004,37 @@ class DrumProcessor extends AudioWorkletProcessor {
     }
 
     const dir = reverse ? -1 : 1;
+    const pitchRatio = Math.pow(2, pitch1 / 12) * dir;
+    const xfLeft = st.xfLeft, xfLen = xfLeft > 0 ? st.xfLen : 0;
+    if (xfLeft > 0 && st.xfIndex >= 0 && !st.xfDone) {
+      const old = this.samples[st.xfIndex];
+      if (old && old.data.length >= 2) {
+        const oldLast = old.data.length - 1;
+        const oldLo = start * oldLast, oldHi = end * oldLast;
+        const oldFadeIn = reverse ? oldHi < oldLast - 1e-9 : oldLo > 1e-9;
+        const oldHalf = Math.max((oldHi - oldLo) * 0.5, 1);
+        const oldStep = (old.sampleRate / sampleRate) * pitchRatio;
+        this.runSampleLayer(old.data, oldLast, oldLo, oldHi, reverse, gain,
+          oldStep, 0, oldFadeIn, oldHalf, st.xfPos, tmpL, tmpR, off, n, xfLeft, xfLen, true);
+        st.xfPos = this._sampleOutPos;
+        st.xfDone = this._sampleOutDone;
+      } else {
+        st.xfDone = true;
+      }
+    }
+    if (xfLeft > 0) st.xfLeft = Math.max(0, xfLeft - n);
+
+    if (st.done || gain <= 1e-6) return true;
     const rate = sample.sampleRate / sampleRate;
-    const step1 = rate * Math.pow(2, pitch1 / 12) * dir;
+    const step1 = rate * pitchRatio;
     const step0 = st.havePrev ? st.pStep : step1;
     const dStep = n > 0 ? (step1 - step0) / n : 0;
     const fadeInEdge = reverse ? hi < last - 1e-9 : lo > 1e-9;
-    const half = Math.max((hi - lo) * .5, 1);
-    const read = (position) => {
-      const i0 = Math.floor(position), frac = position - i0;
-      const at = (i) => data[i < 0 ? 0 : i > last ? last : i];
-      return hermite4(at(i0 - 1), at(i0), at(i0 + 1), at(i0 + 2), frac);
-    };
-
-    let pos = st.pos;
-    for (let i = 0; i < n; i++) {
-      if ((!reverse && pos >= hi) || (reverse && pos <= lo)) {
-        st.done = true;
-        break;
-      }
-      const step = step0 + dStep * i;
-      const speed = Math.abs(step);
-      let value;
-      if (speed > 1) {
-        // Band-limited read, blended in over the first 5% above 1 source
-        // sample per output sample so a pitch envelope crossing it does not
-        // switch readers.
-        const sc = Math.min(speed, SINC_MAX_AST);
-        const inv = SINC_RES / sc;
-        const reach = SINC_HALF * sc;
-        const k0 = Math.ceil(pos - reach), k1 = Math.floor(pos + reach);
-        let acc = 0, wsum = 0;
-        for (let k = k0; k <= k1; k++) {
-          const u = Math.abs(k - pos) * inv;
-          const ti = u | 0;
-          const w = SINC_TABLE[ti] + (u - ti) * (SINC_TABLE[ti + 1] - SINC_TABLE[ti]);
-          acc += w * data[k < 0 ? 0 : k > last ? last : k];
-          wsum += w;
-        }
-        const kern = acc / wsum;
-        const mix = Math.min((speed - 1) / (SINC_BLEND - 1), 1);
-        if (mix >= 1) value = kern;
-        else { const h = read(pos); value = h + (kern - h) * mix; }
-      } else {
-        value = read(pos);
-      }
-
-      const fadeSource = Math.min(Math.max(speed, 1) * EDGE_FADE * sampleRate, half);
-      const distanceIn = reverse ? hi - pos : pos - lo;
-      const distanceOut = reverse ? pos - lo : hi - pos;
-      let eg = Math.max(0, Math.min(1, distanceOut / fadeSource));
-      if (fadeInEdge) eg = Math.min(eg, Math.max(0, Math.min(1, distanceIn / fadeSource)));
-      const s = value * gain * eg;
-      tmpL[off + i] += s;
-      tmpR[off + i] += s;
-      pos += step;
-    }
-    st.pos = pos;
+    const half = Math.max((hi - lo) * 0.5, 1);
+    this.runSampleLayer(data, last, lo, hi, reverse, gain,
+      step0, dStep, fadeInEdge, half, st.pos, tmpL, tmpR, off, n, xfLeft, xfLen, false);
+    st.pos = this._sampleOutPos;
+    st.done = this._sampleOutDone;
     st.pStep = step1; st.havePrev = true;
     return true;
   }
@@ -1843,31 +2042,44 @@ class DrumProcessor extends AudioWorkletProcessor {
   setupFilter(fs, f, mCut, mRes, count) {
     const pv = this.pv;
     const ftype = pv[f[P_FLT_TYPE]] | 0;
+    const nextTwoPole = ftype === 1;
     if (ftype !== fs.ftype && fs.cutSm > 0) {
-      // Hand the outgoing type its own copy of the state and fade it out over
-      // TYPE_XFADE; the switch used to step the output in one sample.
+      // Hand the outgoing type its own copy of the state and fade it out
+      // equal-power over TYPE_XFADE; clear stale stage-2 state on LP24 entry.
       fs.svfOld.set(fs.svf);
+      if (nextTwoPole && !fs.twoPole) {
+        fs.svf[4] = fs.svf[5] = fs.svf[6] = fs.svf[7] = 0;
+      }
       fs.ftypeOld = fs.ftype;
       fs.twoPoleOld = fs.twoPole;
-      fs.xfLen = Math.max(1, TYPE_XFADE * sampleRate);
+      fs.xfLen = Math.max(1, Math.round(TYPE_XFADE * sampleRate));
       fs.xfLeft = fs.xfLen;
     }
     fs.ftype = ftype;
     let fc = pv[f[P_FLT_CUT]] * Math.pow(2, mCut * MOD_LOG_D);
     if (!Number.isFinite(fc)) fc = 20;
     fc = Math.min(sampleRate * 0.45, Math.max(20, fc));
-    if (fs.cutSm <= 0) fs.cutSm = fc;
-    fs.cutSm += (fc - fs.cutSm) * smoothCoef(count, CUT_TAU * sampleRate);
+    const logFc = Math.log2(fc);
+    if (fs.cutSm <= 0) fs.cutLogSm = logFc;
+    else fs.cutLogSm += (logFc - fs.cutLogSm) * smoothCoef(count, CUT_TAU * sampleRate);
+    fs.cutSm = Math.pow(2, fs.cutLogSm);
     const cut = fs.cutSm;
     const res = Math.min(0.999, Math.max(0, pv[f[P_FLT_RES]] + mRes));
 
-    fs.twoPole = ftype === 1;
+    fs.twoPole = nextTwoPole;
     const g = Math.tan((Math.PI * cut) / sampleRate);
-    const k = 2 - 1.93 * res;
+    const kTarget = 2 - 1.93 * res;
+    const k = fs.k1Prev > 0 ? fs.k1Prev + (kTarget - fs.k1Prev) * smoothCoef(count, CUT_TAU * sampleRate) : kTarget;
+    fs.k1Prev = k;
     fs.k1 = k;
     fs.a1 = 1 / (1 + g * (g + k));
     fs.a2 = g * fs.a1;
     fs.a3 = g * fs.a2;
+    // Critically damped stage 2 (k2 = 2.0) for LP24 so res=0.999 never stacks
+    // two resonant peaks (+46 dB).
+    fs.a1_2 = 1 / (1 + g * (g + 2));
+    fs.a2_2 = g * fs.a1_2;
+    fs.a3_2 = g * fs.a2_2;
   }
 
   runFilter(fs, inL, inR, outL, outR, drive, off, n) {
@@ -1890,31 +2102,31 @@ class DrumProcessor extends AudioWorkletProcessor {
     fs.adaaMix = active ? adaaTarget : 0;
 
     // While a type switch is fading, the outgoing type runs on `svfOld` over a
-    // copy of the same input and the two are mixed sample by sample.
+    // copy of the same input and the two are mixed equal-power sample by sample.
     const fading = fs.xfLeft > 0;
     if (fading) {
-      this.xL.set(outL.subarray(off, off + n), off);
-      this.xR.set(outR.subarray(off, off + n), off);
+      const xL = this.xL, xR = this.xR;
+      for (let i = off; i < off + n; i++) { xL[i] = outL[i]; xR[i] = outR[i]; }
     }
 
     this.svfStage(fs, fs.svf, fs.ftype, fs.twoPole, outL, outR, off, n);
 
     if (fading) {
       this.svfStage(fs, fs.svfOld, fs.ftypeOld, fs.twoPoleOld, this.xL, this.xR, off, n);
-      const step = 1 / fs.xfLen;
-      let g = fs.xfLeft * step; // weight of the outgoing type, 1 → 0
-      for (let i = off; i < off + n; i++) {
-        if (g <= 0) { g = 0; break; }
-        outL[i] += g * (this.xL[i] - outL[i]);
-        outR[i] += g * (this.xR[i] - outR[i]);
-        g -= step;
+      const invLen = 1 / fs.xfLen;
+      for (let i = 0; i < n; i++) {
+        const prog = Math.max(0, Math.min(1, 1 - (fs.xfLeft - i) * invLen));
+        const ang = prog * Math.PI * 0.5;
+        const wOut = Math.cos(ang), wIn = Math.sin(ang);
+        outL[off + i] = wOut * this.xL[off + i] + wIn * outL[off + i];
+        outR[off + i] = wOut * this.xR[off + i] + wIn * outR[off + i];
       }
       fs.xfLeft = Math.max(0, fs.xfLeft - n);
     }
   }
 
-  // One SVF pass (plus the second pole for LP24) over `bufL/bufR`, using the
-  // state array `F` and the coefficients currently on `fs`.
+  // One SVF pass (plus the critically damped second stage for LP24) over
+  // `bufL/bufR`, using the state array `F` and coefficients currently on `fs`.
   svfStage(fs, F, ftype, twoPole, bufL, bufR, off, n) {
     const a1 = fs.a1, a2 = fs.a2, a3 = fs.a3, k1 = fs.k1;
     for (let ch = 0; ch < 2; ch++) {
@@ -1938,6 +2150,7 @@ class DrumProcessor extends AudioWorkletProcessor {
       F[o1] = ic1; F[o1 + 1] = ic2;
     }
     if (twoPole) {
+      const b1 = fs.a1_2, b2 = fs.a2_2, b3 = fs.a3_2;
       for (let ch = 0; ch < 2; ch++) {
         const buf = ch === 0 ? bufL : bufR;
         const o1 = 4 + ch * 2;
@@ -1945,8 +2158,8 @@ class DrumProcessor extends AudioWorkletProcessor {
         for (let i = off; i < off + n; i++) {
           const x = buf[i];
           const v3 = x - ic2;
-          const v1 = a1 * ic1 + a2 * v3;
-          const v2 = ic2 + a2 * ic1 + a3 * v3;
+          const v1 = b1 * ic1 + b2 * v3;
+          const v2 = ic2 + b2 * ic1 + b3 * v3;
           ic1 = 2 * v1 - ic1;
           ic2 = 2 * v2 - ic2;
           buf[i] = v2;
@@ -1979,9 +2192,8 @@ class DrumProcessor extends AudioWorkletProcessor {
       const pitch0 = this.mlerp(M_PITCH, u0), pitch1 = this.mlerp(M_PITCH, u1);
       const aP0 = BASE_NOTE + tuneA + (fineA + this.mlerp(M_FINEA, u0)) / 100 + pe0 + pitch0;
       const aP1 = BASE_NOTE + tuneA + (fineA + this.mlerp(M_FINEA, u1)) / 100 + pe1 + pitch1;
-      const aOn = this.setupOsc(v.oA, f, OSC_A, aP0, aP1,
-        posA + this.mlerp(M_POSA, u0), posA + this.mlerp(M_POSA, u1), count);
-      if (aOn) this.renderOsc(v.oA, tmpL, tmpR, at, count);
+      this.renderOscLayer(v, f, aP0, aP1,
+        posA + this.mlerp(M_POSA, u0), posA + this.mlerp(M_POSA, u1), tmpL, tmpR, at, count);
       const bP0 = tuneB + (fineB + this.mlerp(M_FINEB, u0)) / 100 + pe0 + pitch0;
       const bP1 = tuneB + (fineB + this.mlerp(M_FINEB, u1)) / 100 + pe1 + pitch1;
       this.renderSample(v.sample, f, OSC_B, bP0, bP1, posB + this.mlerp(M_POSB, u0),
@@ -2003,27 +2215,45 @@ class DrumProcessor extends AudioWorkletProcessor {
       v.noiseY = y;
     }
 
-    // Sine ring modulator. A fixed-Hz carrier deliberately breaks the
-    // oscillator's harmonic series into inharmonic sidebands—the useful bit
-    // for bells, struck metal and synthetic cymbals. MIX=0 is a true bypass.
+    // Sine ring modulator hoisted to complex phasor rotation.
     const ringMix = Math.min(1, Math.max(0, pv[f[P_RING_MIX]]));
     if (ringMix > 1e-6) {
       const ringFreq = Math.min(sampleRate * 0.45, Math.max(20, pv[f[P_RING_FREQ]]));
       const ringInc = ringFreq / sampleRate;
-      let phase = v.ringPhase;
+      const w = 2 * Math.PI * ringInc;
+      const cosInc = Math.cos(w), sinInc = Math.sin(w);
+      const theta0 = v.ringPhase * 2 * Math.PI;
+      let rc = Math.cos(theta0), rs = Math.sin(theta0);
       for (let i = 0; i < n; i++) {
-        const carrier = Math.sin(phase * Math.PI * 2) * Math.SQRT2;
+        const carrier = rs * Math.SQRT2;
         const gain = 1 + ringMix * (carrier - 1);
         tmpL[i] *= gain;
         tmpR[i] *= gain;
-        phase += ringInc;
-        if (phase >= 1) phase -= 1;
+        const nc = rc * cosInc - rs * sinInc;
+        rs = rs * cosInc + rc * sinInc;
+        rc = nc;
       }
-      v.ringPhase = phase;
+      v.ringPhase = (v.ringPhase + ringInc * n) % 1;
     }
 
+    // Pad filter with 3 ms equal-power crossfade on flt.on toggle.
+    const fltOn = !!pv[f[P_FLT_ON]];
+    if (!v.f.hasOnPrev) {
+      v.f.hasOnPrev = true;
+      v.f.onPrev = fltOn;
+      v.f.onXfLeft = 0;
+    } else if (fltOn !== v.f.onPrev) {
+      if (fltOn) {
+        v.f.svf.fill(0); v.f.svfOld.fill(0);
+        resetDriveOs(v.f.osL); resetDriveOs(v.f.osR); v.f.adaaMix = 0;
+        v.f.cutSm = 0; v.f.cutLogSm = 0; v.f.k1Prev = -1; v.f.xfLeft = 0;
+      }
+      v.f.onPrev = fltOn;
+      v.f.onXfLen = Math.max(1, Math.round(TYPE_XFADE * sampleRate));
+      v.f.onXfLeft = v.f.onXfLen;
+    }
     let srcL = tmpL, srcR = tmpR;
-    if (pv[f[P_FLT_ON]]) {
+    if (fltOn || v.f.onXfLeft > 0) {
       // 32-sample coefficient chunks on a smoothed cutoff, like JUCE: a
       // cutoff sweep no longer steps once per block.
       const drive = pv[f[P_FLT_DRIVE]];
@@ -2032,6 +2262,19 @@ class DrumProcessor extends AudioWorkletProcessor {
         const u = (at + count) * invN;
         this.setupFilter(v.f, f, this.mlerp(M_CUT, u), this.mlerp(M_RES, u), count);
         this.runFilter(v.f, tmpL, tmpR, this.fL, this.fR, drive, at, count);
+      }
+      if (v.f.onXfLeft > 0) {
+        const invLen = 1 / v.f.onXfLen;
+        for (let i = 0; i < n; i++) {
+          const prog = Math.max(0, Math.min(1, 1 - (v.f.onXfLeft - i) * invLen));
+          const ang = prog * Math.PI * 0.5;
+          const wOut = Math.cos(ang), wIn = Math.sin(ang);
+          const dryW = fltOn ? wOut : wIn;
+          const wetW = fltOn ? wIn : wOut;
+          this.fL[i] = dryW * tmpL[i] + wetW * this.fL[i];
+          this.fR[i] = dryW * tmpR[i] + wetW * this.fR[i];
+        }
+        v.f.onXfLeft = Math.max(0, v.f.onXfLeft - n);
       }
       srcL = this.fL; srcR = this.fR;
     }
@@ -2347,17 +2590,31 @@ class DrumProcessor extends AudioWorkletProcessor {
 
   // Pad FX chains -> bus sums (+ the shared reverb send) -> bus output stage.
   /** Points a pad or group strip at its side-chain key for this block. */
-  routeKey(fx, n) {
+  routeKey(fx, n, delayed = false) {
     const src = fx.keySource;
-    if (src >= 1 && src <= NPADS) { fx.keyL = this.keyDryL[src - 1]; fx.keyR = this.keyDryR[src - 1]; }
-    else if (src > NPADS) { const ext = this.keyIn?.[src - NPADS] ?? null; fx.keyL = fx.keyR = ext && ext.subarray(0, n); }
-    else fx.keyL = fx.keyR = null;
+    if (src >= 1 && src <= NPADS) {
+      fx.keyL = (delayed ? this.keyDryDlyL : this.keyDryL)[src - 1];
+      fx.keyR = (delayed ? this.keyDryDlyR : this.keyDryR)[src - 1];
+    } else if (src > NPADS) {
+      const ext = this.keyIn?.[src - NPADS] ?? null;
+      fx.keyL = fx.keyR = ext;
+    } else {
+      fx.keyL = fx.keyR = null;
+    }
   }
 
   renderFx(outputs, n) {
     // Dry pad copies for side-chain keys, taken before any pad FX run so every
-    // strip hears the same key whatever the pad order.
-    for (let i = 0; i < NPADS; i++) { this.keyDryL[i].set(this.padL[i].subarray(0, n)); this.keyDryR[i].set(this.padR[i].subarray(0, n)); }
+    // strip hears the same key whatever the pad order. Also delay by
+    // DRIVE_LATENCY (35 samples) so the post-padFX group compressor key aligns
+    // sample-accurately with the bus audio.
+    for (let i = 0; i < NPADS; i++) {
+      const sL = this.padL[i], sR = this.padR[i];
+      const dL = this.keyDryL[i], dR = this.keyDryR[i];
+      for (let k = 0; k < n; k++) { dL[k] = sL[k]; dR[k] = sR[k]; }
+      this.keyDlyL[i].block(dL, this.keyDryDlyL[i], n);
+      this.keyDlyR[i].block(dR, this.keyDryDlyR[i], n);
+    }
     // The extra output carries pad 01 (KICK) alone, mono, for SQ-4 keys, at
     // the kit's output gain so a KICK key is as strong as the kick in the mix.
     const kick = outputs[BUSES];
@@ -2454,7 +2711,7 @@ class DrumProcessor extends AudioWorkletProcessor {
       // send, so give this second layer its own final group reverb network.
       const group = this.groupFx[b];
       const bl = busL[b], br = busR[b];
-      this.routeKey(group, n);
+      this.routeKey(group, n, true);
       group.process(bl, br, n, true);
       const gvinL = vinL[b], gvinR = vinR[b];
       gvinL.fill(0, 0, n); gvinR.fill(0, 0, n);
@@ -2484,8 +2741,12 @@ class DrumProcessor extends AudioWorkletProcessor {
       if (!this.busOut[b].process(bl, br, n, pk)) continue;
       const out = outputs[b];
       if (!out) continue;
-      out[0].set(bl.subarray(0, n));
-      if (out.length > 1) out[1].set(br.subarray(0, n));
+      const o0 = out[0];
+      for (let k = 0; k < n; k++) o0[k] = bl[k];
+      if (out.length > 1) {
+        const o1 = out[1];
+        for (let k = 0; k < n; k++) o1[k] = br[k];
+      }
     }
     if (this.metering) this.meterSamples += n;
     if (this.padCapture) this.capFrames += n;

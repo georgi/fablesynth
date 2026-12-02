@@ -21,13 +21,13 @@ export const SCENES: Record<string, Scene> = {
 };
 export const DEMO_TOTAL = at(42);
 
-export const PLATE: React.CSSProperties = { padding: '22px 30px', borderRadius: 16, background: 'rgba(6,7,11,0.8)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.07)', boxShadow: '0 20px 60px rgba(0,0,0,0.5)' };
+export const PLATE: React.CSSProperties = { padding: '22px 30px', borderRadius: 10, background: 'rgba(10,10,11,0.9)', border: '1px solid rgba(255,255,255,0.12)' };
 
 export const Scrim: React.FC<{ strength?: number }> = ({ strength = 1 }) => (
   <AbsoluteFill
     style={{
       pointerEvents: 'none',
-      background: `radial-gradient(1100px 520px at 0% 0%, rgba(6,7,11,${0.88 * strength}), rgba(6,7,11,0) 70%)`,
+      background: `radial-gradient(1100px 520px at 0% 0%, rgba(10,10,11,${0.86 * strength}), rgba(10,10,11,0) 70%)`,
     }}
   />
 );
@@ -36,10 +36,10 @@ export const Caption: React.FC<{ kicker: string; title: string; color: string; s
   const f = useCurrentFrame();
   const o = (out !== undefined ? lerp(f, out, out + 10, 1, 0) : 1) * lerp(f, delay + 2, delay + 10, 0, 1);
   return (
-    <div style={{ position: 'absolute', left: 70, top: 56, display: 'flex', flexDirection: 'column', gap: 16, opacity: o, padding: '26px 34px 28px', borderRadius: 16, background: 'rgba(6,7,11,0.8)', backdropFilter: 'blur(14px)', border: '1px solid rgba(255,255,255,0.07)', boxShadow: '0 20px 60px rgba(0,0,0,0.5)' }}>
+    <div style={{ position: 'absolute', left: 70, top: 56, display: 'flex', flexDirection: 'column', gap: 16, opacity: o, padding: '26px 34px 28px', borderRadius: 10, background: 'rgba(10,10,11,0.9)', border: '1px solid rgba(255,255,255,0.12)' }}>
       <Kicker text={kicker} color={color} delay={delay} />
       <Headline text={title} size={64} delay={delay + 4} />
-      {sub && <Sub text={sub} delay={delay + 16} color={C.ice} size={24} />}
+      {sub && <Sub text={sub} delay={delay + 16} color={C.dim} size={22} />}
     </div>
   );
 };
@@ -75,7 +75,6 @@ export const PressLabels: React.FC<{ name: TakeName; offsetMs: number; labels: s
               background: color,
               padding: '6px 14px',
               borderRadius: 6,
-              boxShadow: `0 0 30px ${color}`,
               whiteSpace: 'nowrap',
             }}
           >
@@ -128,7 +127,7 @@ const Morph: React.FC = () => {
           <div style={{ position: 'absolute', top: 210, left: 260, opacity: 0.6 }}>
             <Terrain width={1400} height={520} draw={Math.min(1, lf / 20)} />
           </div>
-          <Headline text="FABLESYNTH" size={140} highlight={{ from: 5, color: C.cyan }} align="center" stagger={0.7} />
+          <Headline text="FABLESYNTH" size={140} highlight={{ from: 5, color: C.dim }} align="center" stagger={0.7} />
           <div style={{ marginTop: 26 }}>
             <Sub text="HEAR EVERY MOVE" color={C.ice} size={30} delay={8} />
           </div>
@@ -164,12 +163,12 @@ const Sweep: React.FC = () => {
 
 // ------------------------------------------------------------------ 3. WT-1 mod drag
 const MOD_CAM: Cam[] = [
-  { t: 1940, x: 380, y: 560, z: 2.3 },
-  { t: 3300, x: 370, y: 520, z: 2.3 },
-  { t: 4300, x: 380, y: 500, z: 2.1 },
-  { t: 5500, x: 900, y: 480, z: 1.35 },
-  { t: 6350, x: 1260, y: 470, z: 2.3 },
-  { t: 8700, x: 1240, y: 480, z: 2.2 },
+  { t: 1940, x: 420, y: 560, z: 2.0 },
+  { t: 3300, x: 420, y: 510, z: 2.1 },
+  { t: 4300, x: 440, y: 480, z: 2.0 },
+  { t: 5500, x: 960, y: 470, z: 1.35 },
+  { t: 6350, x: 1460, y: 470, z: 2.2 },
+  { t: 8700, x: 1460, y: 475, z: 2.1 },
   { t: 9560, x: 960, y: 480, z: 1.3 },
 ];
 const Mod: React.FC = () => {
@@ -185,7 +184,7 @@ const Mod: React.FC = () => {
       <Caption kicker="MOD MATRIX · DRAG & DROP" title={'DROP IT.\nHEAR IT MOVE.'} color={C.violet} />
       <div style={{ position: 'absolute', right: 70, top: 620, opacity: routeShow, transform: `scale(${0.9 + 0.1 * routeShow})`, textAlign: 'right', ...PLATE }}>
         <div style={{ fontFamily: MONO, fontWeight: 600, fontSize: 22, letterSpacing: '0.35em', color: C.violet }}>NEW ROUTE</div>
-        <div style={{ fontFamily: DISPLAY, fontSize: 74, color: C.ice, textShadow: `0 0 40px ${C.violet}88, 0 4px 30px #000` }}>
+        <div style={{ fontFamily: DISPLAY, fontWeight: 300, fontSize: 74, color: C.ice }}>
           <span style={{ color: C.cyan }}>LFO 1</span> → CUTOFF
         </div>
       </div>
@@ -218,12 +217,12 @@ const StateStack: React.FC<{ t: number; items: [string, number, string][] }> = (
             key={label}
             style={{
               fontFamily: DISPLAY,
+              fontWeight: 300,
               fontSize: 54,
               letterSpacing: '0.06em',
-              color: on ? (i === 0 && nextOn ? C.dim : C.ice) : 'transparent',
+              color: on ? (i === 0 && nextOn ? C.dim : i > 0 ? col : C.ice) : 'transparent',
               opacity: on ? 1 : 0,
               transform: `translateX(${(1 - s) * 60}px) scale(${1 + (on && age < 1.5 ? 0.12 * (1 - age / 1.5) : 0)})`,
-              textShadow: on && i > 0 ? `0 0 34px ${col}` : undefined,
               textDecoration: i === 0 && nextOn ? 'line-through' : undefined,
             }}
           >
@@ -252,12 +251,12 @@ const Fx: React.FC = () => {
 
 // ------------------------------------------------------------------ 5. LAB SHIFT
 const SHIFT_CAM: Cam[] = [
-  { t: 35, x: 960, y: 600, z: 1.25 },
-  { t: 1500, x: 852, y: 555, z: 2.0 },
-  { t: 4900, x: 850, y: 560, z: 2.05 },
-  { t: 5600, x: 846, y: 570, z: 2.12 },
-  { t: 10300, x: 846, y: 572, z: 2.16 },
-  { t: 11465, x: 900, y: 600, z: 1.5 },
+  { t: 35, x: 960, y: 310, z: 1.25 },
+  { t: 1500, x: 960, y: 275, z: 2.0 },
+  { t: 4900, x: 960, y: 280, z: 2.05 },
+  { t: 5600, x: 960, y: 285, z: 2.12 },
+  { t: 10300, x: 960, y: 285, z: 2.16 },
+  { t: 11465, x: 960, y: 310, z: 1.5 },
 ];
 const Shift: React.FC = () => {
   const s = SCENES.shift;
@@ -279,11 +278,11 @@ const Shift: React.FC = () => {
 
 // ------------------------------------------------------------------ 6. LAB GLITCH
 const GLITCH_CAM: Cam[] = [
-  { t: 35, x: 1300, y: 600, z: 1.3 },
-  { t: 1500, x: 1463, y: 555, z: 2.0 },
-  { t: 5800, x: 1462, y: 560, z: 2.05 },
-  { t: 6600, x: 1458, y: 570, z: 2.14 },
-  { t: 9560, x: 1458, y: 572, z: 2.18 },
+  { t: 35, x: 1320, y: 310, z: 1.3 },
+  { t: 1500, x: 1550, y: 275, z: 2.0 },
+  { t: 5800, x: 1550, y: 280, z: 2.05 },
+  { t: 6600, x: 1550, y: 285, z: 2.14 },
+  { t: 9560, x: 1550, y: 285, z: 2.18 },
 ];
 const Glitch: React.FC = () => {
   const s = SCENES.glitch;
@@ -311,13 +310,13 @@ const Glitch: React.FC = () => {
 
 // ------------------------------------------------------------------ 7. DR-1 beat build
 const BEAT_CAM: Cam[] = [
-  { t: 35, x: 1000, y: 820, z: 1.55 },
-  { t: 1700, x: 1000, y: 840, z: 1.6 },
-  { t: 2700, x: 1080, y: 770, z: 1.7 },
-  { t: 5200, x: 1080, y: 780, z: 1.65 },
-  { t: 7300, x: 1100, y: 780, z: 1.55 },
-  { t: 8400, x: 960, y: 560, z: 1, card: 0.55, ry: 4 },
-  { t: 9560, x: 960, y: 560, z: 1.02, card: 0.5, ry: 2 },
+  { t: 35, x: 960, y: 450, z: 1.45 },
+  { t: 1700, x: 960, y: 470, z: 1.55 },
+  { t: 2700, x: 1020, y: 420, z: 1.65 },
+  { t: 5200, x: 1020, y: 420, z: 1.6 },
+  { t: 7300, x: 1020, y: 410, z: 1.5 },
+  { t: 8400, x: 960, y: 400, z: 1, card: 0.45, ry: 4 },
+  { t: 9560, x: 960, y: 400, z: 1.02, card: 0.4, ry: 2 },
 ];
 const BEAT_LABELS = ['KICK', 'KICK', 'KICK', 'KICK', 'HAT', 'HAT', 'HAT', 'HAT', 'CLAP', 'CLAP', 'HAT', 'HAT', 'HAT', 'HAT', 'HAT', 'OPEN HAT', 'RIM', 'RIM'];
 const Beat: React.FC = () => {
@@ -331,7 +330,6 @@ const Beat: React.FC = () => {
       <Spectrum name={s.name} offsetMs={s.offsetMs} color={C.amber} />
       <Scrim />
       <Caption kicker="DR-1 · DRUM MACHINE" title={'BUILD THE BEAT.'} sub="CLICK A STEP — HEAR IT NEXT BAR" color={C.amber} />
-      <AbsoluteFill style={{ pointerEvents: 'none', boxShadow: `inset 0 0 ${Math.max(0, level + 40) * 6}px ${C.amber}55` }} />
     </AbsoluteFill>
   );
 };
@@ -357,7 +355,7 @@ const Auto: React.FC = () => {
       <Caption kicker="SQ-4 · CLIP AUTOMATION" title={'PAINT THE MOVE.'} sub="THE FILTER PLAYS YOUR CURVE" color={C.green} />
       <div style={{ position: 'absolute', right: 70, top: 56, opacity: fadeWindow(t, m.drawn + 300, 20000), textAlign: 'right', ...PLATE }}>
         <div style={{ fontFamily: MONO, fontWeight: 600, fontSize: 22, letterSpacing: '0.35em', color: C.green }}>AUTOMATING</div>
-        <div style={{ fontFamily: DISPLAY, fontSize: 64, color: C.ice, textShadow: `0 0 40px ${C.green}88, 0 4px 30px #000` }}>FILTER CUT</div>
+        <div style={{ fontFamily: DISPLAY, fontWeight: 300, fontSize: 64, color: C.ice }}>FILTER CUT</div>
       </div>
     </AbsoluteFill>
   );
@@ -404,7 +402,7 @@ const Launch: React.FC = () => {
       {queued && (
         <div style={{ position: 'absolute', right: 70, top: 600, textAlign: 'right', ...PLATE }}>
           <div style={{ fontFamily: MONO, fontWeight: 600, fontSize: 22, letterSpacing: '0.35em', color: C.orange }}>NEXT BAR IN</div>
-          <div style={{ fontFamily: DISPLAY, fontSize: 110, color: C.ice, textShadow: `0 0 40px ${C.orange}` }}>
+          <div style={{ fontFamily: DISPLAY, fontWeight: 300, fontSize: 110, color: C.ice }}>
             {Math.max(1, 4 - Math.floor(((t - (LAUNCH_DROP - 4 * (60000 / 126))) / (60000 / 126))))}
           </div>
         </div>
@@ -415,15 +413,15 @@ const Launch: React.FC = () => {
             <Terrain width={1400} height={520} draw={Math.min(1, of / 30)} t={of / 30 + 3} />
           </div>
           <div style={{ marginTop: -120 }}>
-            <Headline text="FABLESYNTH" size={140} highlight={{ from: 5, color: C.cyan }} align="center" stagger={0.7} />
+            <Headline text="FABLESYNTH" size={140} highlight={{ from: 5, color: C.dim }} align="center" stagger={0.7} />
           </div>
           <div style={{ display: 'flex', gap: 26, marginTop: 40 }}>
             {CHIPS.map(([id, name, col], i) => {
               const sp = spring({ frame: of - Math.round(BEAT * (2 + i)), fps, config: { damping: 14, stiffness: 160 } });
               return (
-                <div key={id} style={{ opacity: sp, transform: `translateY(${(1 - sp) * 40}px)`, border: `1px solid ${col}88`, background: `${col}14`, boxShadow: `0 0 30px ${col}33`, borderRadius: 10, padding: '14px 24px', minWidth: 200, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
-                  <div style={{ fontFamily: DISPLAY, fontSize: 32, color: col, letterSpacing: '0.12em' }}>{id}</div>
-                  <div style={{ fontFamily: MONO, fontSize: 15, fontWeight: 600, letterSpacing: '0.3em', color: C.ice }}>{name}</div>
+                <div key={id} style={{ opacity: sp, transform: `translateY(${(1 - sp) * 40}px)`, border: '1px solid rgba(255,255,255,0.12)', boxShadow: `inset 0 1px 0 ${col}`, background: C.panel, borderRadius: 10, padding: '14px 24px', minWidth: 200, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+                  <div style={{ fontFamily: DISPLAY, fontWeight: 300, fontSize: 32, color: col, letterSpacing: '0.12em' }}>{id}</div>
+                  <div style={{ fontFamily: MONO, fontSize: 14, fontWeight: 400, letterSpacing: '0.3em', color: C.ice }}>{name}</div>
                 </div>
               );
             })}

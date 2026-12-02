@@ -165,7 +165,7 @@ private:
     void stepper(juce::Graphics& g, juce::Rectangle<int> down, juce::Rectangle<int> up, int v, bool canDown, bool canUp) {
         const auto border = juce::Colour(0x4d8b95a8);
         const auto well = down.getUnion(up).toFloat();
-        g.setColour(juce::Colour(0xff0d1017)); g.fillRoundedRectangle(well, 4.0f);
+        g.setColour(juce::Colour(0xff0e0e10)); g.fillRoundedRectangle(well, 4.0f);
         g.setColour(border); g.drawRoundedRectangle(well.reduced(.5f), 4.0f, 1.0f);
         g.setFont(seqFont(10.0f));
         g.setColour(col::text.withMultipliedAlpha(canDown ? 1.0f : .4f));

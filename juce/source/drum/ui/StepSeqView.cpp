@@ -14,7 +14,7 @@ SelBarView::SelBarView(DrumUiModel& p) : proc(p) {
     lastPatchContextRevision_ = proc.patchContextRevision();
     setInterceptsMouseClicks(false, true);    // bar is display-only; buttons live
     auto styleBtn = [this](juce::TextButton& b, int dir) {   // kit-stepper styling
-        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
         b.setColour(juce::TextButton::textColourOffId, col::text);
         b.onClick = [this, dir] { stepPatch(dir); };
         addAndMakeVisible(b);
@@ -71,8 +71,8 @@ void SelBarView::paint(juce::Graphics& g) {
     // .dr-selbar: 7px radius, soft vertical gradient, hairline + top highlight
     const auto r = getLocalBounds().toFloat();
     g.setGradientFill(juce::ColourGradient(
-        juce::Colour(0xff181c26).withAlpha(0.82f), r.getX(), r.getY(),
-        juce::Colour(0xff0a0d13).withAlpha(0.88f), r.getX(), r.getBottom(), false));
+        juce::Colour(0xff141416).withAlpha(0.82f), r.getX(), r.getY(),
+        juce::Colour(0xff0a0a0b).withAlpha(0.88f), r.getX(), r.getBottom(), false));
     g.fillRoundedRectangle(r, 7.0f);
     g.setColour(juce::Colours::white.withAlpha(0.035f));
     g.drawHorizontalLine((int)r.getY() + 1, r.getX() + 7.0f, r.getRight() - 7.0f);
@@ -111,7 +111,7 @@ void SelBarView::paint(juce::Graphics& g) {
     drawSpaced(g, "PATCH",
                { prevBtn.getX() - 44, patchNameArea.getY(), 40, patchNameArea.getHeight() },
                1.3f, juce::Justification::centredRight);
-    g.setColour(juce::Colour(0xff0c0f16));
+    g.setColour(juce::Colour(0xff0d0d0f));
     g.fillRoundedRectangle(patchNameArea.toFloat(), 6.0f);
     g.setColour(col::line);
     g.drawRoundedRectangle(patchNameArea.toFloat().reduced(0.5f), 6.0f, 1.0f);
@@ -163,7 +163,7 @@ StepSeqView::StepSeqView(DrumAudioProcessor& p)
 void StepSeqView::setupPoly() {
     patternPreset_.setTextWhenNothingSelected("PATTERN PRESET");
     patternPreset_.setTooltip("Load a drum pattern preset without changing the kit or tempo");
-    patternPreset_.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff0d1017));
+    patternPreset_.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff0e0e10));
     patternPreset_.setColour(juce::ComboBox::textColourId, col::textDim);
     patternPreset_.setColour(juce::ComboBox::outlineColourId, col::line);
     const auto& patternPresets = fable::factoryPatternPresets();
@@ -978,7 +978,7 @@ static void drawSeqBtn(juce::Graphics& g, juce::Rectangle<int> b, const juce::St
                        bool active, float tracking, bool current = false, float fontSize = 8.0f) {
     if (!g.clipRegionIntersects(b)) return;
     const auto bf = b.toFloat();
-    g.setColour(juce::Colour(0xff0d1017));
+    g.setColour(juce::Colour(0xff0e0e10));
     g.fillRoundedRectangle(bf, 5.0f);
     if (active || current) {
         g.setColour(col::acA.withAlpha(current ? 0.20f : 0.07f));
@@ -1157,7 +1157,7 @@ void StepSeqView::paintArtwork(juce::Graphics& g, bool cursors, bool panel) {
         const int left = patternsBtn_.isVisible() ? patternsBtn_.getRight() + 16 : randButtonBounds().getRight() + 16;
         const auto hint = juce::Rectangle<int>(left, kHeadY, getWidth() - kPadX - left, kHeadH);
         if (hint.getWidth() >= 300) {
-            g.setColour(juce::Colour(0xff93a0b8));
+            g.setColour(juce::Colour(0xff8a8a90));
             g.setFont(seqFont(7.0f));
             drawSpaced(g, juce::String::fromUTF8(u8"TAP STEP · ON → ACCENT → OFF · SHIFT-DRAG TO SELECT"),
                        hint, 0.9f, juce::Justification::centredRight);
@@ -1289,7 +1289,7 @@ void StepSeqView::paintArtwork(juce::Graphics& g, bool cursors, bool panel) {
                     juce::Colour(0xff77f2ff).withAlpha(0.72f), b.getX(), b.getY(),
                     col::acA.withAlpha(0.3f), b.getX(), b.getBottom(), false));
             } else {
-                g.setColour(juce::Colour(0xff0a0d13));
+                g.setColour(juce::Colour(0xff0a0a0b));
             }
             g.fillRoundedRectangle(b, 2.0f);
             // Keep the cells in place and retain their notes, but distinguish

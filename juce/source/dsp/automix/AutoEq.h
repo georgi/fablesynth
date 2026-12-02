@@ -67,10 +67,11 @@ double rmsDb(const float* x, int n);
 /** Accumulates audible analyser frames into a long-term band spectrum. */
 class SpectrumCapture {
 public:
-    SpectrumCapture(double sr, int size) : sampleRate(sr), fftSize(size) {}
+    SpectrumCapture(double sr, int size, int hop = 0)
+        : sampleRate(sr), fftSize(size), hopSize(hop > 0 ? hop : size) {}
     /** `spectrumDb` has fftSize / 2 bins, `time` fftSize samples. */
     bool add(const float* spectrumDb, const float* time, int timeSize);
-    double seconds() const { return frames * fftSize / sampleRate; }
+    double seconds() const { return frames * (double)hopSize / sampleRate; }
     /** Band levels in dB relative to the total. */
     std::vector<double> levels() const;
 
@@ -78,6 +79,7 @@ public:
     int frames = 0;
     double sampleRate;
     int fftSize;
+    int hopSize;
 };
 
 struct Alignment { std::vector<bool> present; double offset = 0; };

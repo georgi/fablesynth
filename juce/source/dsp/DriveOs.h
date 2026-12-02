@@ -21,6 +21,12 @@
 
 namespace fable {
 
+#ifndef FABLE_FLUSH_DENORMAL_DEFINED
+#define FABLE_FLUSH_DENORMAL_DEFINED
+inline double flushDenormal(double x) noexcept { return (std::abs(x) < 1.0e-24) ? 0.0 : x; }
+inline float flushDenormalf(float x) noexcept { return (std::abs(x) < 1.0e-24f) ? 0.0f : x; }
+#endif
+
 constexpr double kDriveOsCoef[5] = {0.058131122888383423, 0.21191463147606193, 0.4170395803350932,
                                     0.63844438482644794, 0.87095859811277021};
 constexpr double kDriveOsInputLimit = 16.0;
@@ -28,9 +34,10 @@ constexpr double kDriveOsRampSec = 0.004;
 
 struct DriveOsAllpass {
     double x1 = 0, y1 = 0;
-    inline double process(double a, double x) {
-        const double y = a * (x - y1) + x1;
-        x1 = x; y1 = y;
+    inline double process(double a, double x) noexcept {
+        const double y = flushDenormal(a * (x - y1) + x1);
+        x1 = flushDenormal(x);
+        y1 = y;
         return y;
     }
 };
@@ -41,29 +48,29 @@ struct DriveOs2 {
     double xp = 0;                    // previous high-rate ADAA input
     double w = 0;                     // stage weight: 0 = bypass, 1 = stage
 
-    void reset() { *this = DriveOs2(); }
+    void reset() noexcept { *this = DriveOs2(); }
 
-    static inline double clampIn(double x) {
+    static inline double clampIn(double x) noexcept {
         return std::isfinite(x) ? std::clamp(x, -kDriveOsInputLimit, kDriveOsInputLimit) : 0.0;
     }
     // One base-rate sample in, two high-rate samples out.
-    inline void interpolate(double x, double& y0, double& y1) {
+    inline void interpolate(double x, double& y0, double& y1) noexcept {
         y0 = u0[2].process(kDriveOsCoef[4], u0[1].process(kDriveOsCoef[2], u0[0].process(kDriveOsCoef[0], x)));
         y1 = u1[1].process(kDriveOsCoef[3], u1[0].process(kDriveOsCoef[1], x));
     }
     // Two high-rate samples in, one base-rate sample out.
-    inline double decimate(double e, double o) {
+    inline double decimate(double e, double o) noexcept {
         const double a = d0[2].process(kDriveOsCoef[4], d0[1].process(kDriveOsCoef[2], d0[0].process(kDriveOsCoef[0], e)));
         const double b = d1[1].process(kDriveOsCoef[3], d1[0].process(kDriveOsCoef[1], o));
         const double out = 0.5 * (a + dprev);
-        dprev = b;
+        dprev = flushDenormal(b);
         return out;
     }
     // One base-rate sample. engage: the stage should be in the path (it fades
     // in or out over wStep per sample). satOn: the saturator runs, with dry/wet
     // mix m. sat(a, xpPrev) returns the ADAA tanh of a.
     template <class Sat>
-    inline double run(double x, bool engage, bool satOn, double m, double wStep, Sat&& sat) {
+    inline double run(double x, bool engage, bool satOn, double m, double wStep, Sat&& sat) noexcept {
         const double target = engage ? 1.0 : 0.0;
         if (w < target) w = std::min(target, w + wStep);
         else if (w > target) w = std::max(target, w - wStep);

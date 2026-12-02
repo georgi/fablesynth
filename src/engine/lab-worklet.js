@@ -8,10 +8,28 @@
 // Allocation-free after construction.
 
 const LAB_PI = 3.141592653589793;
+const LAB_LN2 = 0.6931471805599453;
 
 // C++ std::round: halves away from zero (Math.round rounds them up).
 const labRound = (x) => (x < 0 ? -Math.round(-x) : Math.round(x));
 const labClamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+const labFlush = (x) => (Math.abs(x) < 1e-24 ? 0 : x);
+function labLcosh(z) {
+  const a = Math.abs(z);
+  return a + Math.log1p(Math.exp(-2 * a)) - LAB_LN2;
+}
+class LabAdaaTanh {
+  constructor() { this.xPrev = 0; this.fPrev = 0; }
+  reset() { this.xPrev = 0; this.fPrev = 0; }
+  process(x) {
+    const z = Number.isFinite(x) ? labClamp(x, -100, 100) : 0;
+    const f = labLcosh(z);
+    const dx = z - this.xPrev;
+    const y = Math.abs(dx) > 1e-5 ? (f - this.fPrev) / dx : Math.tanh(0.5 * (z + this.xPrev));
+    this.xPrev = z; this.fPrev = f;
+    return y;
+  }
+}
 
 // RESO chord intervals (semitones above NOTE), in fx.reso.chord order.
 const LAB_RESO_CHORDS = [
@@ -40,15 +58,16 @@ class LabGlide {
 class LabBiquad {
   constructor() { this.b0 = 1; this.b1 = 0; this.b2 = 0; this.a1 = 0; this.a2 = 0; this.z1 = 0; this.z2 = 0; }
   set(high, hz, q, sr) {
-    const w = 2 * LAB_PI * hz / sr, c = Math.cos(w), al = Math.sin(w) / (2 * q), a0 = 1 + al;
+    const fc = labClamp(hz, 5, 0.49 * sr);
+    const w = 2 * LAB_PI * fc / sr, c = Math.cos(w), al = Math.sin(w) / (2 * q), a0 = 1 + al;
     const k = high ? (1 + c) / 2 : (1 - c) / 2;
     this.b0 = k / a0; this.b1 = (high ? -2 * k : 2 * k) / a0; this.b2 = k / a0;
     this.a1 = -2 * c / a0; this.a2 = (1 - al) / a0;
   }
   process(x) {
     const y = this.b0 * x + this.z1;
-    this.z1 = this.b1 * x - this.a1 * y + this.z2;
-    this.z2 = this.b2 * x - this.a2 * y;
+    this.z1 = labFlush(this.b1 * x - this.a1 * y + this.z2);
+    this.z2 = labFlush(this.b2 * x - this.a2 * y);
     return y;
   }
   reset() { this.z1 = this.z2 = 0; }
@@ -69,7 +88,7 @@ class LabRing {
     this.b = new Float32Array(n); this.mask = n - 1; this.w = 0;
   }
   clear() { this.b.fill(0); this.w = 0; }
-  write(x) { this.b[this.w & this.mask] = x; this.w++; }
+  write(x) { this.b[this.w & this.mask] = labFlush(x); this.w++; }
   at(i) { return this.b[i & this.mask]; }
   hermite(p) {
     const fl = Math.floor(p), t = p - fl;
@@ -110,7 +129,7 @@ function labSincRead(ring, p, fc) {
 // Loop delay for a damped comb that resonates exactly at hz (see LabFx.h).
 function labCombDelay(hz, sr, damp) {
   const w = 2 * LAB_PI * hz / sr, b = 1 - damp;
-  const tauLp = Math.atan2(b * Math.sin(w), 1 - b * Math.cos(w)) / w;
+  const tauLp = Math.atan2(b * Math.sin(w), 1 - b * Math.cos(w)) / w + 0.5;
   let d = sr / hz - tauLp;
   for (let it = 0; it < 4; it++) {
     const t = Math.ceil(d) - d; // Hermite fraction at the read position
@@ -132,8 +151,8 @@ class LabHilbert {
   static chain(k, xs, ys, x) {
     for (let i = 0; i < 4; i++) {
       const j = 2 * i;
-      const y = k[i] * (x + ys[j + 1]) - xs[j + 1];
-      xs[j + 1] = xs[j]; xs[j] = x;
+      const y = labFlush(k[i] * (x + ys[j + 1]) - xs[j + 1]);
+      xs[j + 1] = xs[j]; xs[j] = labFlush(x);
       ys[j + 1] = ys[j]; ys[j] = y;
       x = y;
     }
@@ -145,7 +164,7 @@ class LabHilbert {
   }
 }
 
-const LAB_DAMP = 0.65; // RESO loop damping (one-pole coefficient)
+const LAB_DAMP_48 = 0.65; // RESO loop damping at 48 kHz (SR-scaled in constructor)
 const LAB_COEF_CHUNK = 32;
 
 class LabWet {
@@ -163,14 +182,17 @@ class LabFx {
     this.wets = [this.crushWet, this.resoWet, this.shiftWet, this.sprayWet, this.glitchWet];
     this.crushBits = new LabGlide(); this.crushRate = new LabGlide(); this.resoFb = new LabGlide();
     this.shiftHz = new LabGlide(); this.shiftFb = new LabGlide(); this.shiftSpread = new LabGlide();
-    this.glides = [this.crushBits, this.crushRate, this.resoFb, this.shiftHz, this.shiftFb, this.shiftSpread];
+    this.sprayCutLog = new LabGlide();
+    this.glides = [this.crushBits, this.crushRate, this.resoFb, this.shiftHz, this.shiftFb, this.shiftSpread, this.sprayCutLog];
     const glide = 1 - Math.exp(-1 / (0.02 * sr));
     for (const w of this.wets) w.coef = glide;
     for (const g of this.glides) g.coef = glide;
-    this.combs = [0, 1, 2, 3].map(() => ({ ring: new LabRing(Math.trunc(sr / 30) + 8), lp: 0, d: 100, target: 100 }));
+    this.resoDelayCoef = 1 - Math.exp(-1 / (0.0139 * sr));
+    this.resoDamp = 1 - Math.pow(1 - LAB_DAMP_48, 48000 / sr);
+    this.combs = [0, 1, 2, 3].map(() => ({ ring: new LabRing(Math.trunc(sr / 30) + 8), sat: new LabAdaaTanh(), lp: 0, d: 100, target: 100 }));
     this.shiftCh = [0, 1].map(() => ({
       ring: new LabRing(Math.trunc(sr * 0.4) + 8), hilbert: new LabHilbert(),
-      lp: new LabButter(8), hp: new LabButter(8), phase: 0, dcX: 0, dcY: 0, hz: 1e9,
+      lp: new LabButter(8), hp: new LabButter(8), sat: new LabAdaaTanh(), phase: 0, dcX: 0, dcY: 0, hz: 1e9,
     }));
     this.spray = new LabRing(Math.trunc(sr * 2.5)); this.sprayLp = new LabButter(8);
     this.grains = Array.from({ length: 24 }, () => ({ on: false, pos: 0, inc: 1, gl: 1, gr: 1, len: 1, age: 0 }));
@@ -182,6 +204,8 @@ class LabFx {
     this.out = [0, 0];
     this.combOut = new Float64Array(4);
     this.sprayCut = -1;
+    this.sprayCutPrimed = false;
+    this.sprayTick = 0;
     this.crushRatio = 0;
     this.shiftDelay = 6000;
     this.settings = {
@@ -201,6 +225,8 @@ class LabFx {
     this.beat = 0;
     for (const g of this.glides) g.snap();
     for (const c of this.combs) c.d = c.target;
+    this.sprayCut = Math.pow(2, this.sprayCutLog.cur);
+    this.sprayLp.set(false, this.sprayCut, this.sr);
   }
 
   setParams(s, bpm) {
@@ -221,7 +247,7 @@ class LabFx {
     const maxDelay = this.combs[0].ring.b.length - 8;
     for (let i = 0; i < 4; i++) {
       const hz = 440 * Math.pow(2, (labClamp(s.resoNote, 24, 84) + chord[i] - 69) / 12);
-      this.combs[i].target = labClamp(labCombDelay(hz, sr, LAB_DAMP), 4, Math.max(4, maxDelay));
+      this.combs[i].target = labClamp(labCombDelay(hz, sr, this.resoDamp), 4, Math.max(4, maxDelay));
     }
     this.resoFb.target = 0.6 + 0.395 * labClamp(s.resoDecay, 0, 1);
 
@@ -236,8 +262,14 @@ class LabFx {
     this.sprayLen = labClamp(3 / density, 0.04, 0.3) * sr;
     this.sprayNorm = 1 / Math.sqrt(Math.max(1, density * this.sprayLen / sr));
     const maxRatio = this.sprayRatio * Math.pow(2, labClamp(s.sprayScatter, 0, 1) * 0.3 / 12);
-    const cut = Math.min(0.45, 0.45 / maxRatio) * sr;
-    if (Math.abs(cut - this.sprayCut) > 1e-6) { this.sprayCut = cut; this.sprayLp.set(false, cut, sr); }
+    const cut = labClamp(Math.min(0.45, 0.45 / maxRatio) * sr, 5, 0.49 * sr);
+    this.sprayCutLog.target = Math.log2(cut);
+    if (!this.sprayCutPrimed) {
+      this.sprayCutLog.snap();
+      this.sprayCut = cut;
+      this.sprayLp.set(false, cut, sr);
+      this.sprayCutPrimed = true;
+    }
   }
 
   setTransport(ppq, playing) { if (playing && Number.isFinite(ppq)) this.beat = ppq; }
@@ -323,16 +355,16 @@ class LabFx {
     const o = this.combOut;
     for (let i = 0; i < 4; i++) {
       const c = this.combs[i];
-      c.d += (c.target - c.d) * 0.0015;
+      c.d += (c.target - c.d) * this.resoDelayCoef;
       const y = c.ring.hermite(c.ring.w - c.d);
-      c.lp += LAB_DAMP * (y - c.lp);
-      c.ring.write(Math.tanh(x * excitation + g * c.lp));
+      c.lp = labFlush(c.lp + this.resoDamp * (y - c.lp));
+      c.ring.write(c.sat.process(x * excitation + g * c.lp));
       o[i] = y;
     }
     this.out[0] = 0.5 * (o[0] + o[2] + 0.5 * (o[1] + o[3]));
     this.out[1] = 0.5 * (o[1] + o[3] + 0.5 * (o[0] + o[2]));
   }
-  clearReso() { for (const c of this.combs) { c.ring.clear(); c.lp = 0; c.d = c.target; } }
+  clearReso() { for (const c of this.combs) { c.ring.clear(); c.sat.reset(); c.lp = 0; c.d = c.target; } }
 
   // ---- SHIFT ----
   tuneShift(c, hz) {
@@ -348,8 +380,8 @@ class LabFx {
     c.phase += hz / this.sr; c.phase -= Math.floor(c.phase);
     const a = 2 * LAB_PI * c.phase;
     const y = c.hilbert.re * Math.cos(a) + c.hilbert.im * Math.sin(a); // upper sideband: +hz shifts up
-    c.dcY = y - c.dcX + this.dcCoef * c.dcY; c.dcX = y; // DC-blocked, soft-clipped feedback
-    c.ring.write(Math.tanh(c.dcY));
+    c.dcY = labFlush(y - c.dcX + this.dcCoef * c.dcY); c.dcX = y; // DC-blocked, ADAA soft-clipped feedback
+    c.ring.write(c.sat.process(c.dcY));
     return y;
   }
   shift(l, r) {
@@ -365,7 +397,7 @@ class LabFx {
   }
   clearShift() {
     for (const c of this.shiftCh) {
-      c.ring.clear(); c.hilbert.reset(); c.lp.reset(); c.hp.reset();
+      c.ring.clear(); c.hilbert.reset(); c.lp.reset(); c.hp.reset(); c.sat.reset();
       c.phase = c.dcX = c.dcY = 0; c.hz = 1e9;
     }
     this.shiftTick = 0;
@@ -391,6 +423,15 @@ class LabFx {
     }
   }
   sprayStage(l, r) {
+    const cutLog = this.sprayCutLog.next();
+    if (--this.sprayTick <= 0) {
+      this.sprayTick = LAB_COEF_CHUNK;
+      const nextCut = Math.pow(2, cutLog);
+      if (Math.abs(nextCut - this.sprayCut) > 0.01) {
+        this.sprayCut = nextCut;
+        this.sprayLp.set(false, this.sprayCut, this.sr);
+      }
+    }
     this.spray.write(this.sprayLp.process(0.5 * (l + r)));
     if (--this.sprayCountdown <= 0) {
       this.spawnGrain();
@@ -411,12 +452,19 @@ class LabFx {
     this.spray.clear(); this.sprayLp.reset();
     for (const g of this.grains) g.on = false;
     this.sprayCountdown = 0;
+    this.sprayTick = 0;
   }
 
   // ---- GLITCH ----
   readHead(h, ch, dry) {
     if (h.live) return dry;
-    return labSincRead(this.glitchBuf[ch], h.pos, 0.94 * Math.min(1, 1 / h.rate));
+    const fc = 0.94 * Math.min(1, 1 / h.rate);
+    const half = Math.ceil(LAB_SINC_HALF / fc);
+    const ring = this.glitchBuf[ch];
+    const maxP = ring.w - 1 - half;
+    const minP = ring.w - ring.b.length + half;
+    const p = labClamp(h.pos, minP, maxP);
+    return labSincRead(ring, p, fc);
   }
   setHead(h, live, pos, rate) { h.live = live; h.pos = pos; h.rate = rate; }
   spliceTo(live, pos, rate) {

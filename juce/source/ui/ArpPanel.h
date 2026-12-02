@@ -17,12 +17,12 @@ class ArpPanel final : public juce::Component, private fui::VisualTimer {
 public:
     template<class Model>
     ArpPanel(Model& m, bool bass) : model(m), bass_(bass), octave_(bass ? 2 : 3),
-        live_(bass ? juce::Colour(0xff4dff9e) : col::acA),
+        live_(bass ? juce::Colour(0xff8edcae) : col::acA),
         playing([&m] { return m.sequencerPlaying(); }), current([&m] { return m.currentStep(); }),
         play([&m](bool b) { m.setSequencerPlaying(b); }),
         chainBars([&m] { return std::clamp((int)m.chain().size(), 1, 4); }),
-        chordTrack(bass ? juce::Colour(0xff4dff9e) : col::acA), progressions(bass ? juce::Colour(0xff4dff9e) : col::acA),
-        compPicker("comp pattern", bass ? juce::Colour(0xff4dff9e) : col::acA),
+        chordTrack(bass ? juce::Colour(0xff8edcae) : col::acA), progressions(bass ? juce::Colour(0xff8edcae) : col::acA),
+        compPicker("comp pattern", bass ? juce::Colour(0xff8edcae) : col::acA),
         gate("GATE", live_, 5, 95, 65), swing("SWING", live_, 0, 100, 0), strum("STRUM", live_, 0, fable::kStrumMaxMs, 0) {
         const bool hosted = m.capabilities().hosted;
         // Chord track.

@@ -256,7 +256,7 @@ describe('drum voice', () => {
     const bits = new Uint32Array(cat(...parts).buffer);
     let hsh = 0x811c9dc5;
     for (const b of bits) { hsh ^= b; hsh = Math.imul(hsh, 0x01000193) >>> 0; }
-    expect(hsh.toString(16)).toBe('8c54ac34');
+    expect(hsh.toString(16)).toBe('8f1e141f');
   });
 });
 

@@ -10,6 +10,16 @@ namespace fable {
 
 static constexpr double PI = 3.14159265358979323846;
 
+static inline double blFlushDenormal(double x) noexcept {
+    return std::fabs(x) < 1e-25 ? 0.0 : x;
+}
+static inline float blFlushDenormal(float x) noexcept {
+    return std::fabs(x) < 1e-25f ? 0.0f : x;
+}
+static inline bool exactlyEqualF(float a, float b) noexcept {
+    return !std::isless(a, b) && !std::isgreater(a, b) && !std::isunordered(a, b);
+}
+
 // Safety-limiter static curve: threshold -6 dB (~0.501), ratio 14 — the web
 // bass limiter's DynamicsCompressorNode settings (bass-synth.ts:198-203).
 static constexpr double kLimThr = 0.501, kLimRatio = 14.0;
@@ -58,17 +68,19 @@ void BassFx::prepare(double sampleRate) {
     dcR_.highpass(8, 0.707, sr_);
     // 4x drive oversampler: cascaded Kaiser half-band FIR pairs (>60 dB
     // rejection in the audible-alias region), designed once here.
-    up1L_.design(kHB1Taps, 6.0); up2L_.design(kHB2Taps, 6.0);
-    dn2L_.design(kHB2Taps, 6.0); dn1L_.design(kHB1Taps, 6.0);
-    up1R_.design(kHB1Taps, 6.0); up2R_.design(kHB2Taps, 6.0);
-    dn2R_.design(kHB2Taps, 6.0); dn1R_.design(kHB1Taps, 6.0);
+    up1L_.design(kHB1Taps, kHBBeta); up2L_.design(kHB2Taps, kHBBeta); up3L_.design(kHB3Taps, kHBBeta);
+    dn3L_.design(kHB3Taps, kHBBeta); dn2L_.design(kHB2Taps, kHBBeta); dn1L_.design(kHB1Taps, kHBBeta);
+    up1R_.design(kHB1Taps, kHBBeta); up2R_.design(kHB2Taps, kHBBeta); up3R_.design(kHB3Taps, kHBBeta);
+    dn3R_.design(kHB3Taps, kHBBeta); dn2R_.design(kHB2Taps, kHBBeta); dn1R_.design(kHB1Taps, kHBBeta);
     dryL_.prepare(kDriveLatency + 4);
     dryR_.prepare(kDriveLatency + 4);
     dlDamp_.lowpass(4500, 0.707, sr_);
     ott_.prepare(sr_); comp_.prepare(sr_);
+    // Inter-stage guards use internal headroom (+24 dBFS, PeakGuard::kInternalCeiling
+    // default); only the delay feedback loop is held at -1 dBFS (PeakGuard::kCeiling).
     headroomInput_.prepare(sr_); headroomOtt_.prepare(sr_); headroomComp_.prepare(sr_);
     headroomDrive_.prepare(sr_); headroomChorus_.prepare(sr_); headroomDelay_.prepare(sr_);
-    headroomReverb_.prepare(sr_); delayFeedbackGuard_.prepare(sr_);
+    headroomReverb_.prepare(sr_); delayFeedbackGuard_.prepare(sr_, PeakGuard::kCeiling);
 
     // WebAudio's DynamicsCompressor applies spec-defined makeup gain
     // ((1/c(1))^0.6, c = static curve at 0 dBFS). The web app's limiter IS that
@@ -80,7 +92,7 @@ void BassFx::prepare(double sampleRate) {
     reset(); // full state clear: re-prepare must never keep stale recursive state
 }
 
-void BassFx::reset() {
+void BassFx::reset() noexcept {
     meter_.reset();
     gate_.reset();
     eq_.reset();
@@ -94,11 +106,12 @@ void BassFx::reset() {
     ott_.reset(); driveColorL_.reset(); driveColorR_.reset(); comp_.reset();
     headroomInput_.reset(); headroomOtt_.reset(); headroomComp_.reset(); headroomDrive_.reset();
     headroomChorus_.reset(); headroomDelay_.reset(); headroomReverb_.reset(); delayFeedbackGuard_.reset();
-    up1L_.reset(); up2L_.reset(); dn2L_.reset(); dn1L_.reset();
-    up1R_.reset(); up2R_.reset(); dn2R_.reset(); dn1R_.reset();
+    up1L_.reset(); up2L_.reset(); up3L_.reset(); dn3L_.reset(); dn2L_.reset(); dn1L_.reset();
+    up1R_.reset(); up2R_.reset(); up3R_.reset(); dn3R_.reset(); dn2R_.reset(); dn1R_.reset();
     lim_.reset();
-    chPhase_ = 0;
+    chRe_ = 1.0; chIm_ = 0.0;
     chunkPos_ = 0;
+    driveMonoRun_ = 0; driveMonoSkipped_ = false;
     driveGated_ = chorusGated_ = delayGated_ = verbGated_ = false;
     compGated_ = false;
     // A re-prepare must not leave a ramp mid-flight.
@@ -114,12 +127,12 @@ void BassFx::reset() {
     masterGain_.snap(masterGain_.target);
 }
 
-static inline float mixGate(bool on, float amount, bool wet) {
+static inline float mixGate(bool on, float amount, bool wet) noexcept {
     if (wet) return on ? (float)std::sin(amount * PI / 2) : 0.0f;
     return on ? (float)std::cos(amount * PI / 2) : 1.0f;
 }
 
-void BassFx::setParams(const BassParamArray& p) {
+void BassFx::setParams(const BassParamArray& p) noexcept {
     eq_.setParams(p.data() + BL_FXEQ_ON);
     compOff_ = p[BL_FXCOMP_ON] <= 0.5f;
     driveColorL_.setParams(p[BL_FXDRIVE_TYPE], p[BL_FXDRIVE_TONE]);
@@ -166,7 +179,7 @@ void BassFx::setParams(const BassParamArray& p) {
 
 // Finding J1: rebuild every coefficient that derives from a ramped parameter.
 // Called once per kCoefChunk samples, and only while something is moving.
-void BassFx::updateCoefs(bool force) {
+void BassFx::updateCoefs(bool force) noexcept {
     bool moved = force;
     moved |= driveAmtR_.next();
     moved |= chRateR_.next();
@@ -179,20 +192,26 @@ void BassFx::updateCoefs(bool force) {
         driveNorm_ = 1.0f / (drivePre_ * std::tanh(driveK_));
         chRate_ = chRateR_.cur;
         chDepth_ = chDepthR_.cur;
+        const double w = 2.0 * PI * (double)chRate_ / sr_;
+        chCos_ = std::cos(w);
+        chSin_ = std::sin(w);
     }
     if (verbMoved || force) {
         const float size = verbSizeR_.cur;
         roomSize_ = 0.7f + size * 0.28f;
-        const float damp = 0.4f - size * 0.2f;
+        // Sample-rate-invariant Freeverb comb damping (44.1 kHz reference) so
+        // tail brightness stays consistent across 44.1-192 kHz.
+        const double damp441 = 0.4 - (double)size * 0.2;
+        const float damp = (float)std::pow(damp441, 44100.0 / sr_);
         for (size_t i = 0; i < 8; i++) {
             combL_[i].feedback = combR_[i].feedback = roomSize_;
             combL_[i].damp1 = combR_[i].damp1 = damp;
-            combL_[i].damp2 = combR_[i].damp2 = 1 - damp;
+            combL_[i].damp2 = combR_[i].damp2 = 1.0f - damp;
         }
     }
 }
 
-void BassFx::snapRamps() {
+void BassFx::snapRamps() noexcept {
     driveAmtR_.snapToTarget(); chRateR_.snapToTarget();
     chDepthR_.snapToTarget(); verbSizeR_.snapToTarget();
     updateCoefs(true);
@@ -206,21 +225,27 @@ void BassFx::snapRamps() {
 // filters, same group delay, same kDriveLatency. Each HalfBandFir here is
 // driven ONLY through interpolate/decimate (the two modes keep separate
 // histories and must never be mixed on one instance).
-float BassFx::driveChannel(HalfBandFir& u1, HalfBandFir& u2, HalfBandFir& d2, HalfBandFir& d1, double x, DriveColor& color) {
-    auto shape = [&](float v) { return (float)color.shape(v, driveK_, driveNorm_); };
+float BassFx::driveChannel(HalfBandFir& u1, HalfBandFir& u2, HalfBandFir& u3,
+                           HalfBandFir& d3, HalfBandFir& d2, HalfBandFir& d1,
+                           double x, DriveColor& color) noexcept {
+    auto shape = [&](double v) noexcept { return color.shapeAdaa(v, (double)driveK_, (double)driveNorm_); };
+    auto stage3 = [&](double b) noexcept {
+        double e0, e1;
+        u3.interpolate(b, e0, e1);
+        return d3.decimate(shape(e0), shape(e1));
+    };
     double a0, a1;
     u1.interpolate(x, a0, a1);                       // 2x
     double b00, b01, b10, b11;
     u2.interpolate(a0, b00, b01);                    // 4x
     u2.interpolate(a1, b10, b11);
-    const double s0a = shape((float)b00), s0b = shape((float)b01);
-    const double c0 = d2.decimate(s0a, s0b);
-    const double s1a = shape((float)b10), s1b = shape((float)b11);
-    const double c1 = d2.decimate(s1a, s1b);
+    const double c0 = d2.decimate(stage3(b00), stage3(b01));
+    const double c1 = d2.decimate(stage3(b10), stage3(b11));
     return (float)d1.decimate(c0, c1);
 }
 
-void BassFx::process(float* L, float* R, int n, const float* key) {
+void BassFx::process(float* L, float* R, int n, const float* key) noexcept {
+    if (n <= 0 || !L || !R) return;
     // Chain-level activity gate (see Fx::process): skip the frozen chain once
     // input, output and echo have been below kIdleLevel for the hold horizon.
     const double delayHorizon = delayGated_ ? 0.0 : (double)std::max(dlTime_.cur, dlTime_.target);
@@ -230,7 +255,13 @@ void BassFx::process(float* L, float* R, int n, const float* key) {
     if (skipped > 0) {
         // Free-running clocks keep their phase across the skipped span, so a
         // chain that wakes sounds as if it had run the whole time.
-        if (!chorusGated_) chPhase_ = std::fmod(chPhase_ + chRate_ / sr_ * skipped, 1.0);
+        if (!chorusGated_) {
+            const double ang = 2.0 * PI * std::fmod((double)chRate_ / sr_ * skipped, 1.0);
+            const double c = std::cos(ang), s = std::sin(ang);
+            const double nre = chRe_ * c - chIm_ * s;
+            chIm_ = chRe_ * s + chIm_ * c;
+            chRe_ = nre;
+        }
     }
     float outPk = 0, tailPk = 0;
 
@@ -245,6 +276,7 @@ void BassFx::process(float* L, float* R, int n, const float* key) {
         driveColorL_.reset(); driveColorR_.reset();
         up1L_.reset(); up2L_.reset(); dn2L_.reset(); dn1L_.reset();
         up1R_.reset(); up2R_.reset(); dn2R_.reset(); dn1R_.reset();
+        driveMonoRun_ = 0; driveMonoSkipped_ = false;
     }
     if (chorusGate && !chorusGated_) {
         chWet_.snap(0); chDry_.snap(1);
@@ -274,7 +306,13 @@ void BassFx::process(float* L, float* R, int n, const float* key) {
     eq_.process(L, R, n);
 
     for (int i = 0; i < n; i++) {
-        if (chunkPos_ == 0) updateCoefs(false);
+        if (chunkPos_ == 0) {
+            updateCoefs(false);
+            // Keep chorus phasor unit-length without trig or sqrt.
+            const double inv = 0.5 * (3.0 - (chRe_ * chRe_ + chIm_ * chIm_));
+            chRe_ *= inv;
+            chIm_ *= inv;
+        }
         if (++chunkPos_ >= kCoefChunk) chunkPos_ = 0;
         float l = L[i], r = R[i];
 
@@ -300,10 +338,36 @@ void BassFx::process(float* L, float* R, int n, const float* key) {
         float dlyR = dryR_.read((double)(kDriveLatency + 1));
         if (!driveGated_) {
             float wet = driveWet_.next(), dry = driveDry_.next();
-            float dl = driveChannel(up1L_, up2L_, dn2L_, dn1L_, (double)drivePre_ * l, driveColorL_);
-            float dr = driveChannel(up1R_, up2R_, dn2R_, dn1R_, (double)drivePre_ * r, driveColorR_);
-            l = dry * dlyL + wet * driveColorL_.processTone(dl);
-            r = dry * dlyR + wet * driveColorR_.processTone(dr);
+            if (exactlyEqualF(l, r)) {
+                if (driveMonoRun_ >= 64) {
+                    // Mono fast path (matching worklet-bass.js): after 64 identical
+                    // samples both oversampler histories are equal, so skip R.
+                    float dl = driveChannel(up1L_, up2L_, up3L_, dn3L_, dn2L_, dn1L_, (double)drivePre_ * l, driveColorL_);
+                    float tl = (float)driveColorL_.processTone(dl);
+                    l = dry * dlyL + wet * tl;
+                    r = dry * dlyR + wet * tl;
+                    driveMonoSkipped_ = true;
+                } else {
+                    ++driveMonoRun_;
+                    float dl = driveChannel(up1L_, up2L_, up3L_, dn3L_, dn2L_, dn1L_, (double)drivePre_ * l, driveColorL_);
+                    float dr = driveChannel(up1R_, up2R_, up3R_, dn3R_, dn2R_, dn1R_, (double)drivePre_ * r, driveColorR_);
+                    l = dry * dlyL + wet * (float)driveColorL_.processTone(dl);
+                    r = dry * dlyR + wet * (float)driveColorR_.processTone(dr);
+                }
+            } else {
+                if (driveMonoSkipped_) {
+                    // Re-sync skipped R oversampler + DriveColor from L (both
+                    // FIRs have identical pre-allocated vector capacities).
+                    up1R_ = up1L_; up2R_ = up2L_; up3R_ = up3L_; dn3R_ = dn3L_; dn2R_ = dn2L_; dn1R_ = dn1L_;
+                    driveColorR_ = driveColorL_;
+                    driveMonoSkipped_ = false;
+                }
+                driveMonoRun_ = 0;
+                float dl = driveChannel(up1L_, up2L_, up3L_, dn3L_, dn2L_, dn1L_, (double)drivePre_ * l, driveColorL_);
+                float dr = driveChannel(up1R_, up2R_, up3R_, dn3R_, dn2R_, dn1R_, (double)drivePre_ * r, driveColorR_);
+                l = dry * dlyL + wet * (float)driveColorL_.processTone(dl);
+                r = dry * dlyR + wet * (float)driveColorR_.processTone(dr);
+            }
         } else {
             l = dlyL; r = dlyR;
         }
@@ -311,17 +375,19 @@ void BassFx::process(float* L, float* R, int n, const float* key) {
 
         // ---- chorus (two modulated taps, stereo) ----
         if (!chorusGated_) {
-            chPhase_ += chRate_ / sr_;
-            if (chPhase_ >= 1) chPhase_ -= 1;
-            double lfo = std::sin(2 * PI * chPhase_);
+            const double nre = chRe_ * chCos_ - chIm_ * chSin_;
+            chIm_ = chRe_ * chSin_ + chIm_ * chCos_;
+            chRe_ = nre;
+            const double lfo = chIm_;
             double depth = 0.0008 + chDepth_ * 0.0045;
             float mono = 0.5f * (l + r);
             chDl1_.write(mono);
             chDl2_.write(mono);
+            // +1 compensates for write() advancing w_ before readHermite().
             double d1 = (0.012 + depth * lfo) * sr_;
             double d2 = (0.017 - depth * 0.8 * lfo) * sr_;
-            float c1 = chDl1_.readHermite(d1);
-            float c2 = chDl2_.readHermite(d2);
+            float c1 = chDl1_.readHermite(d1 + 1.0);
+            float c2 = chDl2_.readHermite(d2 + 1.0);
             float wet = chWet_.next(), dry = chDry_.next();
             l = dry * l + wet * c1;
             r = dry * r + wet * c2;
@@ -339,8 +405,8 @@ void BassFx::process(float* L, float* R, int n, const float* key) {
             float feedbackL = mono + fb * dR;
             float feedbackR = (float)dlDamp_.process(fb * dL);
             double gFb = delayFeedbackGuard_.gainFor(feedbackL, feedbackR);
-            dlL_.write(feedbackL * (float)gFb);
-            dlR_.write(feedbackR * (float)gFb);
+            dlL_.write(blFlushDenormal(feedbackL * (float)gFb));
+            dlR_.write(blFlushDenormal(feedbackR * (float)gFb));
             float wet = dlWet_.next(), dry = dlDry_.next();
             meter_.stereo(FxTelemetry::echoL, wet * dL, wet * dR);
                 l = dry * l + wet * dL;
@@ -377,6 +443,18 @@ void BassFx::process(float* L, float* R, int n, const float* key) {
 
         L[i] = l; R[i] = r;
         outPk = std::max(outPk, std::max(std::abs(l), std::abs(r)));
+    }
+
+    // Defensive denormal flush for recursive FX states (critical in WASM builds
+    // without hardware FTZ/DAZ).
+    dlDamp_.z1 = blFlushDenormal(dlDamp_.z1); dlDamp_.z2 = blFlushDenormal(dlDamp_.z2);
+    dcL_.z1 = blFlushDenormal(dcL_.z1); dcL_.z2 = blFlushDenormal(dcL_.z2);
+    dcR_.z1 = blFlushDenormal(dcR_.z1); dcR_.z2 = blFlushDenormal(dcR_.z2);
+    if (!verbGated_) {
+        for (size_t c = 0; c < 8; c++) {
+            combL_[c].filt = blFlushDenormal(combL_[c].filt);
+            combR_[c].filt = blFlushDenormal(combR_[c].filt);
+        }
     }
 
     gate_.end(inLoud, outPk, tailPk, n, delayHorizon, sr_);

@@ -207,12 +207,6 @@ void DrumEditor::fitWindowToPage() {
 
 void DrumEditor::paint(juce::Graphics& g) {
     g.fillAll(fui::col::bg);
-    // subtle top radial glow, like the web background
-    const float width = static_cast<float>(getWidth());
-    const float height = static_cast<float>(getHeight());
-    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff11141d), width * 0.5f, -120.0f,
-                                           fui::col::bg, width * 0.5f, height * 0.6f, true));
-    g.fillRect(getLocalBounds());
 }
 
 void DrumEditor::resized() {

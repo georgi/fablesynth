@@ -42,7 +42,7 @@ static void drawHeadTitle(juce::Graphics& g, juce::Rectangle<int> area,
 
 // .st-value-style readout well (e.g. the NOISE panel's "WHITE").
 static void drawValueWell(juce::Graphics& g, juce::Rectangle<int> r, const juce::String& s) {
-    g.setColour(juce::Colour(0xff0c0f16));
+    g.setColour(juce::Colour(0xff0d0d0f));
     g.fillRoundedRectangle(r.toFloat(), 5.0f);
     g.setColour(col::line);
     g.drawRoundedRectangle(r.toFloat().reduced(0.5f), 5.0f, 1.0f);
@@ -327,7 +327,7 @@ void DrumEnvView::paint(juce::Graphics& g) {
         g.strokePath(trace, juce::PathStrokeType(1.6f, juce::PathStrokeType::curved,
                                                  juce::PathStrokeType::rounded));
 
-        g.setColour(juce::Colour(0xff6b768c));
+        g.setColour(juce::Colour(0xff5c5c62));
         g.setFont(monoFont(7.0f));
         g.drawText((amt > 0 ? "+" : "") + juce::String((int)std::lround(amt)) + " ST",
                    (int)pad, 5, 60, 10, juce::Justification::centredLeft);

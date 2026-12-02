@@ -15,7 +15,7 @@ static const fable::ParamInfo* bassInfoLookup(const std::string& pid) {
 }
 static const bool g_bassThemeInstalled = [] {
     setParamInfoResolver(&bassInfoLookup);
-    accentA() = juce::Colour(0xff4dff9e);
+    accentA() = juce::Colour(0xff8edcae);
     return true;
 }();
 
@@ -127,7 +127,7 @@ void BassBpmReadout::paint(juce::Graphics& g) {
 
 void BassBpmReadout::paintReadout(juce::Graphics& g) {
     auto r = getLocalBounds().toFloat();
-    g.setColour(juce::Colour(0xff0c0f16));
+    g.setColour(juce::Colour(0xff0d0d0f));
     g.fillRoundedRectangle(r, 6.0f);
     g.setColour(col::line);
     g.drawRoundedRectangle(r.reduced(0.5f), 6.0f, 1.0f);
@@ -140,11 +140,11 @@ void BassBpmReadout::paintReadout(juce::Graphics& g) {
 BassHeader::BassHeader(BassUiModel& p)
     : proc(p), scope(p), bpm(p),
       transport([&p] { return p.sequencerPlaying(); }, [&p](bool on) { p.setSequencerPlaying(on); },
-                juce::Colour(0xff0e3122)),
+                juce::Colour(0xff16241d)),
       swing(p.parameters(), "master.swing", Knob::Md, Accent::N),
       vol(p.parameters(), "master.volume", Knob::Md, Accent::N) {
     auto styleBtn = [this](juce::TextButton& b, int dir) {
-        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
         b.setColour(juce::TextButton::textColourOffId, col::text);
         b.onClick = [this, dir] {
             const int n = proc.numPrograms();
@@ -232,7 +232,7 @@ void BassHeader::paintHeader(juce::Graphics& g) {
                1.3f, juce::Justification::centredRight);
 
     // patch name readout (.bl-patchname): dark well, green 10px, current program
-    g.setColour(juce::Colour(0xff0c0f16));
+    g.setColour(juce::Colour(0xff0d0d0f));
     g.fillRoundedRectangle(patchNameArea.toFloat(), 6.0f);
     g.setColour(col::line);
     g.drawRoundedRectangle(patchNameArea.toFloat().reduced(0.5f), 6.0f, 1.0f);
@@ -269,7 +269,7 @@ void BassHeader::paintHeader(juce::Graphics& g) {
     // MIDI activity LED (.bl-midi)
     auto midiRow = midiArea;
     auto led = midiRow.removeFromLeft(13).withSizeKeepingCentre(7, 7).toFloat();
-    g.setColour(cachedMidi_ ? accentA() : juce::Colour(0xff232936));
+    g.setColour(cachedMidi_ ? accentA() : juce::Colour(0xff1e1e22));
     g.fillEllipse(led);
     if (cachedMidi_) { g.setColour(accentA().withAlpha(0.5f)); g.fillEllipse(led.expanded(2)); }
     g.setColour(col::textDim);

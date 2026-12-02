@@ -66,11 +66,7 @@ export function HostedClipBar({ machine }: { machine: MachineId }) {
     st.toggleTrackFx();
   }}>TRACK FX</button> : null;
   // DR-1 has no MASTER FX tab: its FX tabs are PAD FX and GROUP FX.
-  const masterFxToggle = machine === 'DR1' ? null : <button className={`sq-master-fx-toggle${masterFxOpen ? ' on' : ''}`} aria-pressed={masterFxOpen} onClick={() => {
-    const st = useSeqStore.getState();
-    if (!st.masterFxOpen) st.exitFocus();
-    st.toggleMasterFx();
-  }}>MASTER FX</button>;
+  const masterFxToggle = machine === 'DR1' ? null : <button className={`sq-master-fx-toggle${masterFxOpen ? ' on' : ''}`} aria-pressed={masterFxOpen} onClick={() => useSeqStore.getState().toggleMasterFx()}>MASTER FX</button>;
 
   if (!clip) {
     return (

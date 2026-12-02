@@ -39,6 +39,7 @@ DeviceFocusView::DeviceFocusView(SeqAudioProcessor& proc)
       wt2Body_(wt2Model_, wtTransport(wt2Model_)),
       wt3Body_(wt3Model_, wtTransport(wt3Model_)) {
     drumBody_.setBounds(0, 0, kDrumWidth, kDrumHeight);
+    drumBody_.onPreferredHeightChanged = [this] { layoutBody(drumBody_, kDrumWidth, kDrumHeight, 103); };
     bassBody_.setBounds(0, 0, kBassWidth, kBassHeight);
     wt2Body_.setBounds(0, 0, WtDeviceBody::LW, WtDeviceBody::LH);
     wt3Body_.setBounds(0, 0, WtDeviceBody::LW, WtDeviceBody::LH);
@@ -67,8 +68,8 @@ DeviceFocusView::DeviceFocusView(SeqAudioProcessor& proc)
     addChildComponent(patchLabel_);
 
     auto addPatchButton = [this](juce::TextButton& button, int direction) {
-        button.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
-        button.setColour(juce::TextButton::textColourOffId, col::text);
+        button.setColour(juce::TextButton::buttonColourId, col::bg);
+        button.setColour(juce::TextButton::textColourOffId, col::textHint);
         button.onClick = [this, direction] { stepActiveProgram(direction); };
         addChildComponent(button);
     };
@@ -129,8 +130,8 @@ DeviceFocusView::DeviceFocusView(SeqAudioProcessor& proc)
     }
     clipTargetLabel_.setFont(monoFontMedium(9.0f));
     clipTargetLabel_.setColour(juce::Label::textColourId, col::text);
-    createClipButton_.setColour(juce::TextButton::buttonColourId, accentA().withAlpha(0.14f));
-    createClipButton_.setColour(juce::TextButton::textColourOffId, accentA());
+    createClipButton_.setColour(juce::TextButton::buttonColourId, col::panelHi);
+    createClipButton_.setColour(juce::TextButton::textColourOffId, col::text);
     previousPatchButton_.setColour(juce::TextButton::textColourOffId, col::textDim);
     nextPatchButton_.setColour(juce::TextButton::textColourOffId, col::textDim);
 
@@ -576,7 +577,7 @@ void DeviceFocusView::layoutWtBodies() {
     const bool panelOpen=automation_.isVisible() && automation_.expanded();
     for (auto* wt : {&wt2Body_, &wt3Body_}) {
         wt->setHostedPageBottom(panelOpen ? 0 : (int)((float)deviceViewport_.getHeight()/scale) - 14);
-        // Match the DR-1/BL-1 tab rows, which render on ~1297 px logical canvases.
+        // Match the DR-1/BL-1 tab rows, which render on 1460 px logical canvases.
         wt->setHostedChromeScale((float)WtDeviceBody::LW / (0.5f * (float)(kDrumWidth + kBassWidth)));
         layoutBody(*wt, WtDeviceBody::LW, wt->getHeight());
     }

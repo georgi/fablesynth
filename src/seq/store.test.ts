@@ -810,6 +810,31 @@ describe('focus', () => {
     st().enterFocus(1);
     expect(st().focus).toEqual({ track: 1, scene: 4 });
   });
+
+  it('master FX never interferes with session state and closes when switching to an instrument', () => {
+    st().setGridSelection({ s: 1, t: 0 }, { s: 2, t: 1 });
+    st().toggleMasterFx();
+    expect(st().masterFxOpen).toBe(true);
+    expect(st().focus).toBeNull();
+    // Toggling off restores session view with selection intact
+    st().toggleMasterFx();
+    expect(st().masterFxOpen).toBe(false);
+    expect(st().gridSel).toEqual({ anchor: { s: 1, t: 0 }, head: { s: 2, t: 1 } });
+    // Opening Master FX then switching to an instrument leaves Master FX
+    st().toggleMasterFx();
+    expect(st().masterFxOpen).toBe(true);
+    st().enterFocus(2);
+    expect(st().masterFxOpen).toBe(false);
+    expect(st().focus).toEqual({ track: 2, scene: 0 });
+    // Opening Master FX from an instrument exits focus cleanly
+    st().toggleMasterFx();
+    expect(st().masterFxOpen).toBe(true);
+    expect(st().focus).toBeNull();
+    // Exiting focus always leaves Master FX closed
+    st().exitFocus();
+    expect(st().masterFxOpen).toBe(false);
+    expect(st().focus).toBeNull();
+  });
 });
 
 

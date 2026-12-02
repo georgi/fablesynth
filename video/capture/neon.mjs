@@ -108,7 +108,9 @@ async function record(name, songBar, perform, watchList) {
 if (want('neon-intro')) {
   await session();
   await sq((t) => window.__fableSq.store.getState().enterFocus(t, 0), TRACK.PADS);
-  await page.waitForTimeout(900);
+  await page.waitForTimeout(500);
+  await sq(() => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'EDIT')?.click());
+  await page.waitForTimeout(600);
   await sq(() => window.__fableSq.wt.getState().setParam('oscA.pos', 0));
   await sq((t) => window.__fableSq.store.getState().toggleTrackMute(t), TRACK.DRUMS);
   // VSlider maps the pointer to its own track: value = 1 - (y - top) / height.

@@ -19,45 +19,52 @@ inline bool isVisibleInHierarchy(const juce::Component& component) {
 }
 
 namespace col {
-    const juce::Colour bg       {0xff06070b};
-    const juce::Colour panelHi  {0xff181c26};
-    const juce::Colour panelLo  {0xff0d1017};
-    const juce::Colour line     {juce::Colours::white.withAlpha(0.07f)};
-    const juce::Colour text     {0xffdfe6f3};
-    const juce::Colour textDim  {0xff6b768c};
-    // Lighter than textDim, reserved for tiny hint/legend copy that must still
-    // clear ~4.5:1 contrast on the panel background at 7-9px sizes (--text-hint).
-    const juce::Colour textHint {0xff93a0b8};
-    const juce::Colour acA      {0xff4de8ff}; // osc A  (cyan)
-    const juce::Colour acB      {0xffffa14d}; // osc B  (amber)
-    const juce::Colour acF      {0xffb18cff}; // filter (violet)
-    const juce::Colour acN      {0xff9fb4d8}; // neutral
-    const juce::Colour display  {0xff07090e}; // scope / view boxes
-    const juce::Colour knobBody {0xff161b25};
-    const juce::Colour ptr      {0xffe8edf7};
+    const juce::Colour bg          {0xff0a0a0b}; // flat near-black canvas
+    const juce::Colour panelHi     {0xff111113}; // raised / live surface
+    const juce::Colour panelLo     {0xff0e0e10}; // flat panel surface
+    const juce::Colour hover       {0xff141416}; // subtle hover surface
+    const juce::Colour line        {juce::Colours::white.withAlpha(0.08f)}; // hairline divider
+    const juce::Colour controlLine {juce::Colours::white.withAlpha(0.12f)}; // control border
+    const juce::Colour text        {0xfff2f2f0}; // primary ink
+    const juce::Colour textDim     {0xff5c5c62}; // low ink
+    const juce::Colour textHint    {0xff8a8a90}; // mid ink
+    // Refined equal-lightness desaturated studio track/signal accents.
+    const juce::Colour acA         {0xff6fd0e6}; // drums / osc A (ice cyan)
+    const juce::Colour acB         {0xffe8c27e}; // lead / osc B  (warm sand)
+    const juce::Colour acF         {0xffc3a8ee}; // pads / filter (soft lavender)
+    const juce::Colour acG         {0xff8edcae}; // bass / BL-1   (soft mint)
+    const juce::Colour acN         {0xff9a9aa0}; // neutral monochrome
+    const juce::Colour display     {0xff070708}; // scope / plot display box
+    const juce::Colour knobBody    {0xff111113};
+    const juce::Colour ptr         {0xfff2f2f0};
+}
+
+// Maps legacy neon track colours persisted in session JSON into the Minimal
+// skin's equal-lightness palette without altering stored session documents.
+inline juce::Colour minimalTrackColour(std::uint32_t argb) {
+    const std::uint32_t rgb = argb & 0x00ffffffu;
+    if (rgb == 0x4de8ffu) return col::acA;
+    if (rgb == 0x4dff9eu) return col::acG;
+    if (rgb == 0xffa14du) return col::acB;
+    if (rgb == 0xb18cffu) return col::acF;
+    return juce::Colour(argb);
 }
 
 enum class Accent { A, B, F, N };
 
 // Overridable primary accent — the web keys everything off --ac-a so one CSS
-// override re-themes a whole machine (BL-1 sets acid green). A binary that
-// wants a different accent A sets this from a static initialiser (same
-// pattern as Controls' setParamInfoResolver); WT-1/DR-1 never touch it, so
-// their cyan stays byte-identical.
+// override re-themes a whole machine (BL-1 sets soft mint #8edcae).
 inline juce::Colour& accentA() { static juce::Colour c = col::acA; return c; }
 
-// Navigation accent (the web's --nav): page tabs, back, view toggles, and
-// browser exits. It follows accent A unless a binary overrides it; SQ-4 sets
-// its logo amber so hosted devices navigate in one colour.
+// Navigation accent: monochrome ink in the Minimal skin (overridable if needed).
 inline juce::Colour& navAccentOverride() { static juce::Colour c; return c; }
-inline juce::Colour navAccent() { const auto& o = navAccentOverride(); return o.isTransparent() ? accentA() : o; }
-// Marks a TextButton as navigation: the look-and-feel rings it in navAccent().
-inline void styleNavButton(juce::TextButton& b, float onFill = 0.18f) {
-    const auto nav = navAccent();
-    b.setColour(juce::TextButton::buttonColourId, col::panelHi);
-    b.setColour(juce::TextButton::buttonOnColourId, nav.withAlpha(onFill));
-    b.setColour(juce::TextButton::textColourOffId, nav.interpolatedWith(col::textDim, 0.45f));
-    b.setColour(juce::TextButton::textColourOnId, nav);
+inline juce::Colour navAccent() { const auto& o = navAccentOverride(); return o.isTransparent() ? col::text : o; }
+// Marks a TextButton as navigation: Minimal hairline off, inverted ink on.
+inline void styleNavButton(juce::TextButton& b, float /*onFill*/ = 0.18f) {
+    b.setColour(juce::TextButton::buttonColourId, col::bg);
+    b.setColour(juce::TextButton::buttonOnColourId, col::text);
+    b.setColour(juce::TextButton::textColourOffId, col::textHint);
+    b.setColour(juce::TextButton::textColourOnId, col::bg);
     b.getProperties().set("nav", true);
 }
 
@@ -67,76 +74,36 @@ inline juce::Colour accentColour(Accent a) {
     return col::acN;
 }
 
-// Tint per MOD_SOURCES index — single home for the mod-source palette (mirrors
-// the web's SOURCE_COLORS in params.ts). Index 0 (the "—" no-source) is
-// transparent; LFO 1 cyan, LFO 2 amber, MOD ENV violet, VELO/NOTE slate.
-// Out-of-range indices fall back to transparent.
+// Tint per MOD_SOURCES index — refined equal-lightness pastels matching the
+// Minimal skin. Index 0 (no-source) is transparent.
 inline juce::Colour modSourceColour(int srcIndex) {
     switch (srcIndex) {
-        case 1:  return juce::Colour(0xff4de8ff);
-        case 2:  return juce::Colour(0xffffa14d);
-        case 3:  return juce::Colour(0xffb18cff);
-        case 4:  return juce::Colour(0xff9fb4d8);
-        case 5:  return juce::Colour(0xff9fb4d8);
-        case 6:  return juce::Colour(0xff6ff2a6);   // LFO 3
-        case 7:  return juce::Colour(0xffff7ab6);   // LFO 4
-        case 8:  return juce::Colour(0xffd58cff);   // MOD ENV 2
+        case 1:  return col::acA;
+        case 2:  return col::acB;
+        case 3:  return col::acF;
+        case 4:  return col::acN;
+        case 5:  return col::acN;
+        case 6:  return col::acG;                   // LFO 3
+        case 7:  return juce::Colour(0xffe69ab8);   // LFO 4
+        case 8:  return juce::Colour(0xffd2b6f4);   // MOD ENV 2
         case 9: case 10: case 11: case 12:
-                 return juce::Colour(0xffffd24d);   // MACRO 1-4
+                 return juce::Colour(0xffe6d28a);   // MACRO 1-4
         case 13: case 14: case 15:
-                 return juce::Colour(0xff9fb4d8);   // MOD WHL, AFTERTCH, RANDOM
+                 return col::acN;                   // MOD WHL, AFTERTCH, RANDOM
         default: return juce::Colours::transparentBlack;
     }
 }
 
-namespace detail {
-// Cached panel drop shadow. juce::DropShadow re-renders and Gaussian-blurs a
-// fresh image on every call, and panels repaint at up to 30 Hz with unchanged
-// geometry. The shadow is a plain rectangle at a fixed colour/blur/offset, so it
-// depends only on the integer size — drawPanel's corner radius never reaches
-// DropShadow. UI paints on the message thread only, so the static cache needs no
-// lock.
-constexpr int    shadowBlur     = 18;
-constexpr int    shadowOffsetY  = 8;
-constexpr int    shadowMargin   = shadowBlur + shadowOffsetY + 4; // covers blur + offset
-constexpr size_t shadowCacheMax = 32;
-
-struct ShadowEntry { int w, h; juce::Image img; };
-
-// The returned reference stays valid until the next call — blit it immediately.
-inline const juce::Image& panelShadow(int w, int h) {
-    static std::vector<ShadowEntry> cache;
-    for (auto& e : cache)
-        if (e.w == w && e.h == h) return e.img;
-    if (cache.size() >= shadowCacheMax) cache.clear(); // panels come in a few sizes
-    juce::Image img(juce::Image::ARGB, w + shadowMargin * 2, h + shadowMargin * 2, true);
-    {
-        juce::Graphics ig(img);
-        juce::DropShadow(juce::Colours::black.withAlpha(0.4f), shadowBlur, {0, shadowOffsetY})
-            .drawForRectangle(ig, juce::Rectangle<int>(shadowMargin, shadowMargin, w, h));
-    }
-    cache.push_back({ w, h, std::move(img) });
-    return cache.back().img;
-}
-} // namespace detail
-
-// Panel: rounded rect, vertical gradient + top inner highlight + drop shadow.
-inline void drawPanel(juce::Graphics& g, juce::Rectangle<float> r, float radius = 12.0f) {
-    const auto ri = r.toNearestInt(); // key and blit off one rect so the shadow lands as before
-    if (ri.getWidth() > 0 && ri.getHeight() > 0)
-        g.drawImageAt(detail::panelShadow(ri.getWidth(), ri.getHeight()),
-                      ri.getX() - detail::shadowMargin, ri.getY() - detail::shadowMargin);
-    g.setGradientFill(juce::ColourGradient(col::panelHi, r.getX(), r.getY(),
-                                           col::panelLo, r.getX(), r.getBottom(), false));
+// Panel: flat minimal surface + 1px hairline border, zero drop shadow.
+inline void drawPanel(juce::Graphics& g, juce::Rectangle<float> r, float radius = 10.0f) {
+    g.setColour(col::panelLo);
     g.fillRoundedRectangle(r, radius);
-    g.setColour(juce::Colours::white.withAlpha(0.05f));
-    g.drawHorizontalLine((int)r.getY() + 1, r.getX() + radius, r.getRight() - radius);
     g.setColour(col::line);
     g.drawRoundedRectangle(r.reduced(0.5f), radius, 1.0f);
 }
 
-// Inset display box (scope, wavetable, env/filter/lfo views).
-inline void drawDisplayBox(juce::Graphics& g, juce::Rectangle<float> r, float radius = 9.0f) {
+// Inset display box (scope, wavetable, env/filter/lfo views): flat neutral black + hairline.
+inline void drawDisplayBox(juce::Graphics& g, juce::Rectangle<float> r, float radius = 7.0f) {
     g.setColour(col::display);
     g.fillRoundedRectangle(r, radius);
     g.setColour(col::line);
@@ -189,10 +156,8 @@ inline void drawSpaced(juce::Graphics& g, const juce::String& s, juce::Rectangle
     it->second.glyphs.draw(g, at);
 }
 
-// Embedded typefaces (FableFonts binary data, visual-parity spec §1): the
-// web app's Michroma display face and IBM Plex Mono 400/500/600. Guarded by
-// __has_include so a target that doesn't link FableFonts still compiles and
-// falls back to the old system-font stand-ins.
+// Embedded typefaces (FableFonts binary data): Geist display + Geist Mono
+// (Minimal skin). Guarded by __has_include so targets without FableFonts fall back.
 #if __has_include("FableFonts.h")
 } // namespace fui  (BinaryData header must live outside our namespace)
 #include "FableFonts.h"
@@ -201,28 +166,30 @@ namespace detail {
 inline juce::Typeface::Ptr embedded(const void* data, int size) {
     return juce::Typeface::createSystemTypefaceFor(data, (size_t) size);
 }
-inline juce::Typeface::Ptr michroma()      { static auto t = embedded(fablefonts::MichromaRegular_ttf,     fablefonts::MichromaRegular_ttfSize);     return t; }
-inline juce::Typeface::Ptr plexRegular()   { static auto t = embedded(fablefonts::IBMPlexMonoRegular_ttf,  fablefonts::IBMPlexMonoRegular_ttfSize);  return t; }
-inline juce::Typeface::Ptr plexMedium()    { static auto t = embedded(fablefonts::IBMPlexMonoMedium_ttf,   fablefonts::IBMPlexMonoMedium_ttfSize);   return t; }
-inline juce::Typeface::Ptr plexSemiBold()  { static auto t = embedded(fablefonts::IBMPlexMonoSemiBold_ttf, fablefonts::IBMPlexMonoSemiBold_ttfSize); return t; }
+inline juce::Typeface::Ptr geistLight()     { static auto t = embedded(fablefonts::GeistLight_ttf,       fablefonts::GeistLight_ttfSize);       return t; }
+inline juce::Typeface::Ptr geistRegular()   { static auto t = embedded(fablefonts::GeistRegular_ttf,     fablefonts::GeistRegular_ttfSize);     return t; }
+inline juce::Typeface::Ptr geistMonoLight() { static auto t = embedded(fablefonts::GeistMonoLight_ttf,   fablefonts::GeistMonoLight_ttfSize);   return t; }
+inline juce::Typeface::Ptr geistMonoReg()   { static auto t = embedded(fablefonts::GeistMonoRegular_ttf, fablefonts::GeistMonoRegular_ttfSize); return t; }
+inline juce::Typeface::Ptr geistMonoMed()   { static auto t = embedded(fablefonts::GeistMonoMedium_ttf,  fablefonts::GeistMonoMedium_ttfSize);  return t; }
 } // namespace detail
 #else
 namespace detail {
-inline juce::Typeface::Ptr michroma()     { return nullptr; }
-inline juce::Typeface::Ptr plexRegular()  { return nullptr; }
-inline juce::Typeface::Ptr plexMedium()   { return nullptr; }
-inline juce::Typeface::Ptr plexSemiBold() { return nullptr; }
+inline juce::Typeface::Ptr geistLight()     { return nullptr; }
+inline juce::Typeface::Ptr geistRegular()   { return nullptr; }
+inline juce::Typeface::Ptr geistMonoLight() { return nullptr; }
+inline juce::Typeface::Ptr geistMonoReg()   { return nullptr; }
+inline juce::Typeface::Ptr geistMonoMed()   { return nullptr; }
 } // namespace detail
 #endif
 
 inline juce::Font monoFont(float h, bool bold = false) {
-    if (auto tf = bold ? detail::plexSemiBold() : detail::plexRegular())
+    if (auto tf = bold ? detail::geistMonoMed() : detail::geistMonoReg())
         return juce::Font(juce::FontOptions(tf).withPointHeight(h));
     return juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), h,
                                         bold ? juce::Font::bold : juce::Font::plain));
 }
 inline juce::Font monoFontMedium(float h) {
-    if (auto tf = detail::plexMedium())
+    if (auto tf = detail::geistMonoMed())
         return juce::Font(juce::FontOptions(tf).withPointHeight(h));
     return monoFont(h);
 }
@@ -231,9 +198,9 @@ inline juce::Font monoFontMedium(float h) {
 inline float seqText(float h) { return h < 12.0f ? h + 2.0f : h + 1.0f; }
 inline juce::Font seqFont(float h, bool bold = false) { return monoFont(seqText(h), bold); }
 inline juce::Font dispFont(float h) {
-    if (auto tf = detail::michroma())
+    if (auto tf = h >= 13.0f ? detail::geistLight() : detail::geistRegular())
         return juce::Font(juce::FontOptions(tf).withPointHeight(h));
-    return juce::Font(juce::FontOptions(h, juce::Font::bold));
+    return juce::Font(juce::FontOptions(h, juce::Font::plain));
 }
 
 // ---- Vector icons (visual-parity spec §2) -----------------------------------

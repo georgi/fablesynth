@@ -823,7 +823,7 @@ int main(int argc, char** argv) {
             buf.clear();
             proc.processBlock(buf, off);
         }
-        renderBlocks((int)(3.0 * sr / block)); // flush the release tail
+        renderBlocks((int)(4.5 * sr / block)); // flush the VELVET PAD 1.8 s release tail (~3.7 s to -80 dB)
         check(std::isnan(proc.getLiveMod(3)), "live-mod feed idles (NaN) after release", 0);
     }
 

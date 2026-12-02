@@ -352,36 +352,33 @@ void Knob::paint(juce::Graphics& g) {
 
     auto degToRad = [](double d) { return (float)(d * juce::MathConstants<double>::pi / 180.0); };
 
-    // body
+    // body (flat minimal dial, 1px hairline ring)
     g.setColour(col::knobBody);
     g.fillEllipse(cx - bodyR, cy - bodyR, bodyR * 2, bodyR * 2);
-    g.setColour(juce::Colours::white.withAlpha(0.10f));
-    g.drawEllipse(cx - bodyR, cy - bodyR, bodyR * 2, bodyR * 2, 1.5f * scale);
+    g.setColour(col::controlLine);
+    g.drawEllipse(cx - bodyR, cy - bodyR, bodyR * 2, bodyR * 2, 1.2f * scale);
 
     // track
     juce::Path track;
     track.addCentredArc(cx, cy, arcR, arcR, 0, degToRad(A0), degToRad(A1), true);
-    g.setColour(juce::Colours::white.withAlpha(0.09f));
-    g.strokePath(track, juce::PathStrokeType(5 * scale, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour(juce::Colours::white.withAlpha(0.10f));
+    g.strokePath(track, juce::PathStrokeType(3.6f * scale, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-    // value arc
+    // value arc (crisp, shadowless)
     double deg = A0 + (A1 - A0) * n;
     double from = bipolar ? A0 + (A1 - A0) * midNorm : A0;
     if (std::abs(deg - from) > 0.01) {
         juce::Path arc;
         arc.addCentredArc(cx, cy, arcR, arcR, 0, degToRad(from), degToRad(deg), true);
-        g.setColour(accent.withAlpha(0.35f));
-        g.strokePath(arc, juce::PathStrokeType(8 * scale, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         g.setColour(accent);
-        g.strokePath(arc, juce::PathStrokeType(5 * scale, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.strokePath(arc, juce::PathStrokeType(3.6f * scale, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
 
-    // pointer: always the stored base value. Modulation and automation only
-    // move their own overlays (rings, inner trace, live dot).
+    // pointer: always the stored base value.
     float rad = degToRad(A0 + (A1 - A0) * n);
     juce::Point<float> tip(cx + ptrLen * std::sin(rad), cy - ptrLen * std::cos(rad));
     g.setColour(col::ptr);
-    g.drawLine({ {cx, cy}, tip }, 4 * scale);
+    g.drawLine({ {cx, cy}, tip }, 3.0f * scale);
 
     // modulation rings: one arc per active slot whose dst == modDest, from the
     // current value angle to the angle at clamp(currentNorm + amt) (bipolar),
@@ -480,7 +477,7 @@ Stepper::Stepper(ParameterSource source, const juce::String& paramId, Accent ac)
     if (!choice)
         ranged = parameters.parameter(id);
     auto styleBtn = [this](juce::TextButton& b, int dir) {
-        b.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+        b.setColour(juce::TextButton::buttonColourId, col::bg);
         b.setColour(juce::TextButton::textColourOffId, col::textDim);
         b.onClick = [this, dir] { step(dir); };
         addAndMakeVisible(b);
@@ -542,11 +539,11 @@ void Stepper::resized() {
 }
 void Stepper::paint(juce::Graphics& g) {
     auto r = getLocalBounds().reduced(20, 0);
-    g.setColour(juce::Colour(0xff0a0d13));
-    g.fillRoundedRectangle(r.toFloat(), 4.0f);
-    g.setColour(col::line);
-    g.drawRoundedRectangle(r.toFloat().reduced(0.5f), 4.0f, 1.0f);
-    g.setColour(accent);
+    g.setColour(col::display);
+    g.fillRoundedRectangle(r.toFloat(), 5.0f);
+    g.setColour(col::controlLine);
+    g.drawRoundedRectangle(r.toFloat().reduced(0.5f), 5.0f, 1.0f);
+    g.setColour(col::text);
     g.setFont(monoFont(10.0f));
     drawSpaced(g, displayName(), r, 0.8f, juce::Justification::centred);
 }
@@ -576,21 +573,15 @@ void PowerButton::mouseDown(const juce::MouseEvent&) {
     repaint();
 }
 void PowerButton::paint(juce::Graphics& g) {
-    auto b = getLocalBounds().toFloat().withSizeKeepingCentre(15, 15);
+    auto b = getLocalBounds().toFloat().withSizeKeepingCentre(11, 11);
     if (isOn()) {
-        g.setColour(accent.withAlpha(0.5f));
-        g.fillEllipse(b.expanded(3));
-        g.setGradientFill(juce::ColourGradient(accent.brighter(0.5f), b.getCentreX(), b.getY(),
-                                               accent.darker(0.4f), b.getCentreX(), b.getBottom(), false));
+        g.setColour(accent);
         g.fillEllipse(b);
-        g.setColour(accent.withAlpha(0.6f));
-        g.drawEllipse(b, 1.0f);
     } else {
-        g.setGradientFill(juce::ColourGradient(juce::Colour(0xff2a3140), b.getCentreX(), b.getY(),
-                                               juce::Colour(0xff12151d), b.getCentreX(), b.getBottom(), false));
+        g.setColour(col::bg);
         g.fillEllipse(b);
-        g.setColour(juce::Colours::white.withAlpha(0.14f));
-        g.drawEllipse(b, 1.0f);
+        g.setColour(col::controlLine);
+        g.drawEllipse(b, 1.2f);
     }
 }
 
@@ -746,15 +737,15 @@ void VSlider::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDeta
 }
 void VSlider::paint(juce::Graphics& g) {
     auto t = trackArea();
-    g.setColour(juce::Colour(0xff0a0d13));
-    g.fillRoundedRectangle(t, 5.0f);
-    g.setColour(col::line);
-    g.drawRoundedRectangle(t.reduced(0.5f), 5.0f, 1.0f);
+    g.setColour(col::display);
+    g.fillRoundedRectangle(t, 4.0f);
+    g.setColour(col::controlLine);
+    g.drawRoundedRectangle(t.reduced(0.5f), 4.0f, 1.0f);
 
     float n = param ? param->getValue() : 0.0f;
     float fillTop = t.getBottom() - n * t.getHeight();
-    g.setColour(accent.withAlpha(0.55f));
-    g.fillRoundedRectangle({ t.getX(), fillTop, t.getWidth(), t.getBottom() - fillTop }, 4.0f);
+    g.setColour(accent.withAlpha(0.75f));
+    g.fillRoundedRectangle({ t.getX(), fillTop, t.getWidth(), t.getBottom() - fillTop }, 3.0f);
 
     // modulated ghost marker
     float gh = ghost ? ghost() : -1.0f;
@@ -764,15 +755,13 @@ void VSlider::paint(juce::Graphics& g) {
         g.fillRect(t.getX() - 4, gy - 1, t.getWidth() + 8, 2.0f);
     }
 
-    // handle: always the stored base value; the ghost and automation markers
-    // show the played value.
+    // handle: flat minimal thumb
     float hy = fillTop;
-    juce::Rectangle<float> handle(t.getCentreX() - 11, hy - 4.5f, 22, 9);
-    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff2b3344), handle.getCentreX(), handle.getY(),
-                                           juce::Colour(0xff161b25), handle.getCentreX(), handle.getBottom(), false));
+    juce::Rectangle<float> handle(t.getCentreX() - 11, hy - 4.0f, 22, 8);
+    g.setColour(col::panelHi);
     g.fillRoundedRectangle(handle, 3.0f);
-    g.setColour(accent.withAlpha(0.55f));
-    g.drawRoundedRectangle(handle, 3.0f, 1.0f);
+    g.setColour(col::text.withAlpha(0.55f));
+    g.drawRoundedRectangle(handle.reduced(0.5f), 3.0f, 1.0f);
 
     // Keep this marker inside the slider's left inset and above the handle.
     const float automated=automationNorm();

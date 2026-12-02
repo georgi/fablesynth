@@ -56,15 +56,15 @@ const EndCard: React.FC<{ of: number }> = ({ of }) => {
         <Terrain width={1400} height={520} draw={Math.min(1, of / 30)} t={of / 30 + 3} />
       </div>
       <div style={{ marginTop: -120 }}>
-        <Headline text="FABLESYNTH" size={140} highlight={{ from: 5, color: C.cyan }} align="center" stagger={0.7} />
+        <Headline text="FABLESYNTH" size={140} highlight={{ from: 5, color: C.dim }} align="center" stagger={0.7} />
       </div>
       <div style={{ display: 'flex', gap: 26, marginTop: 40 }}>
         {[['WT-1', 'WAVETABLE', C.cyan], ['DR-1', 'DRUMS', C.amber], ['BL-1', 'ACID BASS', C.green], ['SQ-4', 'SESSIONS', C.orange]].map(([id, name, col], i) => {
           const sp = spring({ frame: of - Math.round(beat * (2 + i)), fps, config: { damping: 14, stiffness: 160 } });
           return (
-            <div key={id} style={{ opacity: sp, transform: `translateY(${(1 - sp) * 40}px)`, border: `1px solid ${col}88`, background: `${col}14`, boxShadow: `0 0 30px ${col}33`, borderRadius: 10, padding: '14px 24px', minWidth: 200, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
-              <div style={{ fontFamily: DISPLAY, fontSize: 32, color: col, letterSpacing: '0.12em' }}>{id}</div>
-              <div style={{ fontFamily: MONO, fontSize: 15, fontWeight: 600, letterSpacing: '0.3em', color: C.ice }}>{name}</div>
+            <div key={id} style={{ opacity: sp, transform: `translateY(${(1 - sp) * 40}px)`, border: '1px solid rgba(255,255,255,0.12)', boxShadow: `inset 0 1px 0 ${col}`, background: C.panel, borderRadius: 10, padding: '14px 24px', minWidth: 200, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+              <div style={{ fontFamily: DISPLAY, fontWeight: 300, fontSize: 32, color: col, letterSpacing: '0.12em' }}>{id}</div>
+              <div style={{ fontFamily: MONO, fontSize: 14, fontWeight: 400, letterSpacing: '0.3em', color: C.ice }}>{name}</div>
             </div>
           );
         })}
@@ -96,7 +96,7 @@ export const Part5: React.FC = () => {
         {col >= 0 && col < 4 && (
           <div key={col} style={{ position: 'absolute', left: 70, top: 56, ...PLATE }}>
             <div style={{ fontFamily: MONO, fontWeight: 600, fontSize: 22, letterSpacing: '0.35em', color: COLS[col][2] }}>{COLS[col][0]}</div>
-            <div style={{ fontFamily: DISPLAY, fontSize: 84, color: C.ice, textShadow: `0 0 40px ${COLS[col][2]}` }}>{COLS[col][1]}</div>
+            <div style={{ fontFamily: DISPLAY, fontWeight: 300, fontSize: 84, color: C.ice }}>{COLS[col][1]}</div>
           </div>
         )}
         {f >= frameOf(5.1) && f < frameOf(8.2) && <Caption kicker="SQ-4 · NEON CHASE" title={'FOUR DEVICES.\nONE SESSION.'} sub="EVERYTHING YOU SAW, PLAYING TOGETHER" color={C.orange} delay={frameOf(5.1)} out={frameOf(8.05)} />}

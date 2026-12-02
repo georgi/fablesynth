@@ -20,12 +20,14 @@
 class FableAudioProcessor : public juce::AudioProcessor {
 public:
     FableAudioProcessor();
-    ~FableAudioProcessor() override = default;
+    ~FableAudioProcessor() override;
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override { agentOutputMeter_.reset(); }
+    void reset() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -58,15 +60,15 @@ public:
     void restoreSound(int program, const std::vector<float>& values, bool dirty);
     // Audition note on the lock-free command FIFO; bypasses the arp.
     void auditionNote(int note, bool on);
-    bool isHostPlaying() const { return hostPlaying.load(); }
+    bool isHostPlaying() const { return hostPlaying.load(std::memory_order_relaxed); }
     fable::FxTelemetry fxTelemetry() const { return fx.telemetry(); }
     const fable::DetectorTrace& compTrace() const { return fx.compTrace(); }
 
     // ---- wavetable visualization feed (read on the message thread) ----
     // The live modulated frame position per oscillator is published from the
     // audio thread via atomics (-1 = idle).
-    float getVizPos(int osc) const { return (osc == 0 ? vizPosA : vizPosB).load(); }
-    int getTablesGeneration() const { return tablesGen.load(); }
+    float getVizPos(int osc) const { return (osc == 0 ? vizPosA : vizPosB).load(std::memory_order_relaxed); }
+    int getTablesGeneration() const { return tablesGen.load(std::memory_order_relaxed); }
 
     // Live route sum for a MOD_DESTS index (engine vizMod, published per block).
     // NaN while idle / no routed voice — the knob live dots hide on NaN, so a
@@ -81,7 +83,7 @@ public:
     // Full transport snapshot for the LFO displays (tempo + position + running).
     // The synced-LFO dot tracks ppq while playing so it sits on the beat grid.
     HostTransport getTransport() const {
-        return { hostBpm.load(), hostPpq.load(), hostPlaying.load() };
+        return { hostBpm.load(std::memory_order_relaxed), hostPpq.load(std::memory_order_relaxed), hostPlaying.load(std::memory_order_relaxed) };
     }
 
     // ---- table addressing (procedural slots 0..5, then user tables) ----
@@ -112,9 +114,9 @@ public:
     const std::vector<fable::TablePtr>& factoryTables() const { return tables; }
 
     // ---- HUD feeds (scope / spectrum / voices / MIDI led) ----
-    int    getVoiceCount() const { return voiceCount.load(); }
-    bool   getMidiActive() const { return midiGlow.load() > 0; }
-    double getCurrentSr()  const { return currentSr.load(); }
+    int    getVoiceCount() const { return voiceCount.load(std::memory_order_relaxed); }
+    bool   getMidiActive() const { return midiGlow.load(std::memory_order_relaxed) > 0; }
+    double getCurrentSr()  const { return currentSr.load(std::memory_order_relaxed); }
     // Copy the most recent n post-FX mono samples (oldest -> newest) into dst.
     void   readScope(float* dst, int n) const;
     // Post-FX output (MAIN for DR-1) as a lock-free stereo stream for
@@ -141,16 +143,16 @@ public:
     }
     float liveAutomation(const juce::String& id) const { return automationTelemetry_.value(fable::idFromString(id.toStdString())); }
     double automationSteps() const { return automationSteps_.load(std::memory_order_relaxed); }
-    bool isSeqPlaying() const { return seqPlaying_.load(); }
-    bool isSeqEnabled() const { return seqEnabled_.load(); }
-    void setSeqEnabled(bool on) { seqEnabled_.store(on); }
-    int  getCurrentStep() const { return curStep_.load(); }      // -1 stopped
-    int  getCurrentPattern() const { return curPattern_.load(); }
-    bool isHostSynced() const { return hostSynced_.load(); }     // host reported a tempo
-    double getHostBpm() const { return hostSeqBpm_.load(); }
-    // Patterns / chain are owned by the message thread; every edit copies the
-    // whole array into a shared mirror the audio thread applies on its next
-    // block (try-lock there — never blocks the audio thread).
+    bool isSeqPlaying() const { return seqPlaying_.load(std::memory_order_relaxed); }
+    bool isSeqEnabled() const { return seqEnabled_.load(std::memory_order_relaxed); }
+    void setSeqEnabled(bool on) { seqEnabled_.store(on, std::memory_order_relaxed); }
+    int  getCurrentStep() const { return curStep_.load(std::memory_order_relaxed); }      // -1 stopped
+    int  getCurrentPattern() const { return curPattern_.load(std::memory_order_relaxed); }
+    bool isHostSynced() const { return hostSynced_.load(std::memory_order_relaxed); }     // host reported a tempo
+    double getHostBpm() const { return hostSeqBpm_.load(std::memory_order_relaxed); }
+    // Patterns / chain / rhythm / automation are owned by the message thread;
+    // every edit publishes a complete snapshot through a lock-free triple buffer
+    // that the audio thread acquires without locks or allocations.
     fable::NoteSeqStep getSeqStep(int pattern, int step) const;
     void setSeqStep(int pattern, int step, const fable::NoteSeqStep& s);
     const std::vector<int>& getChain() const { return chain_; }
@@ -162,11 +164,19 @@ public:
     void setEditPattern(int p);
 
 private:
+    static_assert(std::atomic<float>::is_always_lock_free);
+    static_assert(std::atomic<double>::is_always_lock_free);
+    static_assert(std::atomic<int>::is_always_lock_free);
+    static_assert(std::atomic<unsigned>::is_always_lock_free);
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+
     fable::AudioMeter agentOutputMeter_;
     std::unique_ptr<fable::FableAgent> agent_;
     std::atomic<std::uint64_t> agentStateGeneration_ { 0 };
     juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     void pushCmd(int type);
+    void publishSeqSnapshot();
     void shareSeqState(bool patterns, bool chain);
 
     // Rebuild the engine's table set from procedural + user tables (message thread).
@@ -174,6 +184,18 @@ private:
 
     fable::Engine engine;
     fable::Fx fx;
+    // Message-thread timer that drains retired wavetable sets once the audio
+    // thread has moved past their retirement epoch, then stops until needed.
+    struct RetiredTableReclaimer final : juce::Timer {
+        explicit RetiredTableReclaimer(fable::Engine& e) : engine_(e) {}
+        void timerCallback() override {
+            engine_.collectRetiredTables();
+            if (engine_.retiredTableSetCount() == 0) stopTimer();
+        }
+        fable::Engine& engine_;
+    };
+    RetiredTableReclaimer tableReclaimer_{engine};
+
     std::vector<fable::TablePtr> tables;         // procedural tables (+ viz frames)
     std::vector<fable::UserTable> userTables;    // imported / drawn tables
     std::atomic<int> tablesGen{0};
@@ -186,9 +208,26 @@ private:
     std::atomic<bool> hostPlaying{false};
     juce::AudioBuffer<float> scratchR; // mono-output downmix scratch
 
+    // Latency-preserving dry delay line + 7 ms linear bypass crossfade.
+    std::vector<float> bypassDelayL_, bypassDelayR_;
+    int bypassDelayLen_ = 0;
+    int bypassDelayW_ = 0;
+    float bypassWet_ = 1.0f;
+    float bypassStep_ = 1.0f / 336.0f;
+    juce::AudioBuffer<float> bypassDryScratch_;
+    inline void stepBypassDelay(float inL, float inR, float& outL, float& outR) noexcept {
+        if (bypassDelayLen_ <= 0) { outL = inL; outR = inR; return; }
+        const size_t w = (size_t)bypassDelayW_;
+        outL = bypassDelayL_[w];
+        outR = bypassDelayR_[w];
+        bypassDelayL_[w] = inL;
+        bypassDelayR_[w] = inR;
+        if (++bypassDelayW_ >= bypassDelayLen_) bypassDelayW_ = 0;
+    }
+
     // HUD feeds
     static constexpr int kScopeSize = 4096; // power of two
-    std::array<float, kScopeSize> scopeBuf{};
+    std::array<std::atomic<float>, kScopeSize> scopeBuf{};
     std::unique_ptr<fable::ProgramTap> outputTap_ = std::make_unique<fable::ProgramTap>();
     std::atomic<int> scopeW{0};
     std::atomic<int> voiceCount{0};
@@ -214,23 +253,38 @@ private:
     void applyArp() { engine.setArp(arpInput_.pattern(engine.seqChainLength())); engine.setSeqScale(arpInput_.settings.enabled ? fable::ScaleMap {} : fable::scaleMap(arpInput_.settings, engine.seqChainLength())); arpLiveMailbox_.publish(arpInput_.snapshot()); }
     // Audio thread: a MIDI performance controller sets its source parameter.
     void setPerformanceParam(int pid, float v) {
-        if (auto* raw = rawParams[(size_t)pid]) raw->store(v);
+        if (auto* raw = rawParams[(size_t)pid]) raw->store(v, std::memory_order_relaxed);
         engine.paramTargets()[(size_t)pid] = v;
     }
     juce::AbstractFifo cmdFifo_{64};
     std::array<int, 64> cmds_{};
 
-    // sequencer content — message-thread source of truth + audio-side mirror
+    // sequencer content — message-thread source of truth + lock-free triple buffer
     std::vector<uint8_t> patterns_ = fable::makeEmptySeqPatterns();
     std::vector<int> chain_{0};
-    mutable std::mutex shareMutex_;
-    std::vector<uint8_t> patternsShared_ = fable::makeEmptySeqPatterns();
-    std::vector<int> chainShared_{0};
-    bool patternsDirty_ = false, chainDirty_ = false, automationDirty_=false, rhythmDirty_ = false;
-    fable::SequenceRhythm seqRhythm_{}, seqRhythmShared_{};
+    fable::SequenceRhythm seqRhythm_{};
     std::vector<fable::AutoLane> automation_;
     fable::StepEditHistory<std::vector<fable::AutoLane>> automationHistory_{50};
-    std::unique_ptr<fable::AutoBank> automationShared_=std::make_unique<fable::AutoBank>();
+    std::shared_ptr<const fable::AutoBank> compiledAuto_;
+    uint64_t patternsRev_ = 0, chainRev_ = 0, rhythmRev_ = 0, autoRev_ = 0;
+    uint64_t appliedPatternsRev_ = 0, appliedChainRev_ = 0, appliedRhythmRev_ = 0, appliedAutoRev_ = 0;
+    // Single producer (message thread), single consumer (audio). Each owns one
+    // slot; acq_rel exchange hands off the middle slot. The audio thread only
+    // reads automation.get() and never touches the shared_ptr refcount, so all
+    // AutoBank deallocation happens strictly on the message thread.
+    struct SeqSnapshot {
+        std::array<uint8_t, fable::SEQ_PATTERN_BYTES> patterns{};
+        std::array<int, fable::SEQ_NPATTERNS> chain{0};
+        int chainSize = 1;
+        fable::SequenceRhythm rhythm{};
+        std::shared_ptr<const fable::AutoBank> automation;
+        uint64_t patternsRev = 0, chainRev = 0, rhythmRev = 0, autoRev = 0;
+    };
+    std::array<SeqSnapshot, 3> seqSnapshots_{};
+    static constexpr unsigned kSeqDirty = 4;
+    std::atomic<unsigned> seqMiddle_{1};
+    unsigned seqWrite_ = 2, seqRead_ = 0;
+
     void shareAutomation();
     std::atomic<double> automationSteps_{-1};
     fable::AutomationTelemetry<fable::NUM_PARAMS> automationTelemetry_;

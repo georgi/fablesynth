@@ -2,10 +2,9 @@
 #include "../ui/Controls.h"
 #include "../ui/EditorSize.h"
 
-// SQ-4 navigates in its logo amber (the web's seq.css --nav: var(--ac-b)),
-// including inside the hosted devices.
+// Minimal skin: SQ-4 navigation uses neutral monochrome ink.
 static const bool g_seqNavAccentInstalled = [] {
-    fui::navAccentOverride() = fui::col::acB;
+    fui::navAccentOverride() = fui::col::text;
     return true;
 }();
 
@@ -48,18 +47,30 @@ SeqRack::SeqRack(SeqAudioProcessor& p)
     sceneGrid.onSceneChords = [this](int s) { sceneChords.open(s); };
 }
 
-void SeqRack::toggleMasterFx() {
-    if (focusMode_) return;
-    masterFxMode_ = !masterFxMode_;
-    sceneGrid.setVisible(!masterFxMode_);
-    footer.setVisible(!masterFxMode_);
-    masterFx.setVisible(masterFxMode_);
+void SeqRack::syncViewVisibility() {
+    const bool inFocus = focusMode_;
+    const bool inMasterFx = masterFxMode_ && !focusMode_;
+    const bool inSession = !inFocus && !inMasterFx;
+    masterFx.setVisible(inMasterFx);
+    deviceFocus.setVisible(inFocus);
+    sceneGrid.setVisible(inSession || inFocus);
+    footer.setVisible(inSession);
+    hint.setVisible(true);
     applyLayout();
+}
+
+void SeqRack::setMasterFxOpen(bool open) {
+    if (focusMode_ && open) return;
+    masterFxMode_ = open;
+    syncViewVisibility();
+}
+
+void SeqRack::toggleMasterFx() {
+    setMasterFxOpen(!masterFxMode_);
 }
 
 void SeqRack::enterFocus(int track, int scene) {
     masterFxMode_ = false;
-    masterFx.setVisible(false);
     focusMode_ = true;
     focusTrack_ = track;
     // The heads row stays up in focus and becomes the instrument switcher —
@@ -67,21 +78,17 @@ void SeqRack::enterFocus(int track, int scene) {
     trackHeads.setFocusTrack(track);
     sceneGrid.setSingleRow(scene, track);
     deviceFocus.setTarget(scene, track);
-    footer.setVisible(false);
-    deviceFocus.setVisible(true);
-    applyLayout();
+    syncViewVisibility();
 }
 
 void SeqRack::exitFocus() {
+    masterFxMode_ = false;
     focusMode_ = false;
     focusTrack_ = -1;
     trackHeads.setFocusTrack(-1);
     sceneGrid.clearSingleRow();
     deviceFocus.setTarget(-1, -1);
-    footer.setVisible(true);
-    hint.setVisible(true);
-    deviceFocus.setVisible(false);
-    applyLayout();
+    syncViewVisibility();
 }
 
 void SeqRack::setFocusScene(int scene) {
@@ -145,15 +152,20 @@ SeqEditor::SeqEditor(SeqAudioProcessor& p)
     grid().onRailScene   = [this](int s) { focusScene(s); };
     header().onLibrarySessionChanged = [this] { deviceFocus().reloadPatchesFromSession(); };
     header().onMasterFxToggle = [this] {
-        if (focusTrack_ >= 0) exitFocus();
-        rack.toggleMasterFx();
+        const bool wantOpen = !rack.masterFxOpen();
+        if (wantOpen && focusTrack_ >= 0) exitFocus();
+        rack.setMasterFxOpen(wantOpen);
         header().repaint();
+        rack.getHint().repaint();
     };
     header().isMasterFxOpen = [this] { return rack.masterFxOpen(); };
 
-    // Hint copy mirrors SeqApp.tsx's two .sq-hint strings.
+    // Hint copy mirrors SeqApp.tsx's .sq-hint strings.
     rack.getHint().setProvider([this]() -> juce::String {
         const auto dot = juce::String::fromUTF8(" \xc2\xb7 ");
+        if (rack.masterFxOpen())
+            return "MASTER BUS" + dot + "POST-FADER EQ -> OTT -> COMP -> LIMITER"
+                 + dot + "CLICK MASTER FX OR ESC TO RETURN TO SESSION";
         if (focusTrack_ >= 0)
             return "SCENE CHIPS RETARGET THE EDITOR" + dot
                  + "1-4 SWITCH DEVICE" + dot + "ESC BACK TO SESSION";
@@ -194,6 +206,8 @@ void SeqEditor::enterFocus(int t, int s) {
     focusTrack_ = t;
     focusScene_ = scene;
     rack.enterFocus(t, scene);
+    header().repaint();
+    rack.getHint().repaint();
     // Only grab focus when we're actually on screen: grabbing keyboard focus on
     // a component with no peer (headless render, or before the editor is shown)
     // is a no-op that trips JUCE's isShowing()/isOnDesktop() assert in
@@ -206,6 +220,8 @@ void SeqEditor::exitFocus() {
     if (focusTrack_ >= 0) lastFocusScene_ = focusScene_;
     focusTrack_ = focusScene_ = -1;
     rack.exitFocus();
+    header().repaint();
+    rack.getHint().repaint();
 }
 
 void SeqEditor::focusScene(int s) {
@@ -225,10 +241,26 @@ bool SeqEditor::keyPressed(const juce::KeyPress& k) {
     if (code >= 'a' && code <= 'z') code -= 'a' - 'A';
 
     // Undo/redo (editing-concept: bounded snapshot stack over editing verbs)
-    // work in session AND focus mode.
+    // and live audio recording (Cmd+R) work in session AND focus mode.
     if (cmd && code == 'Z') {
         if (mods.isShiftDown()) proc_.redo(); else proc_.undo();
         return true;
+    }
+    if (cmd && code == 'R') {
+        header().recordClick();
+        return true;
+    }
+
+    if (rack.masterFxOpen()) {
+        if (k == juce::KeyPress::escapeKey) {
+            rack.setMasterFxOpen(false);
+            header().repaint();
+            rack.getHint().repaint();
+            return true;
+        }
+        const auto ch = k.getTextCharacter();
+        if (ch >= '1' && ch <= '4') { enterFocus((int)(ch - '1')); return true; }
+        return false;
     }
 
     if (k == juce::KeyPress::escapeKey) {
@@ -268,11 +300,6 @@ bool SeqEditor::keyPressed(const juce::KeyPress& k) {
 
 void SeqEditor::paint(juce::Graphics& g) {
     g.fillAll(fui::col::bg);
-    // subtle top radial glow, like the web background
-    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff11141d), static_cast<float>(getWidth()) * 0.5f, -120.0f,
-                                           fui::col::bg, static_cast<float>(getWidth()) * 0.5f,
-                                           static_cast<float>(getHeight()) * 0.6f, true));
-    g.fillRect(getLocalBounds());
 }
 
 void SeqEditor::resized() {

@@ -55,7 +55,7 @@ const Hits: React.FC<{ t: number }> = ({ t }) => {
         return (
           <div key={label} style={{ position: 'absolute', right: 70, top: 56, opacity: o, textAlign: 'right', ...PLATE }}>
             <div style={{ fontFamily: MONO, fontWeight: 600, fontSize: 22, letterSpacing: '0.35em', color: col }}>{label === 'FILL' ? 'BAR 23' : 'BAR 24'}</div>
-            <div style={{ fontFamily: DISPLAY, fontSize: 96, color: C.ice, textShadow: `0 0 40px ${col}` }}>{label}</div>
+            <div style={{ fontFamily: DISPLAY, fontWeight: 300, fontSize: 96, color: C.ice }}>{label}</div>
           </div>
         );
       })}

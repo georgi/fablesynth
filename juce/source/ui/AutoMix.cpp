@@ -2,7 +2,9 @@
 #include "Controls.h"
 #include "Theme.h"
 
+#include <atomic>
 #include <cmath>
+#include <cstring>
 
 namespace fui {
 namespace am = fable::automix;
@@ -60,10 +62,108 @@ void writeParam(const ParameterSource& source, const juce::String& id, float val
 }
 
 // ===================== AutoEqLearner =====================
+// Background worker: drains lock-free ProgramTap off the message thread,
+// computes 50%-overlapping FFTs and final EQ fit, then publishes atomically.
+class AutoEqLearner::Worker : public juce::Thread {
+public:
+    Worker(const fable::ProgramTap* tap, uint64_t startCursor, double sr,
+           bool removeColour, std::vector<am::EqBand> colour,
+           std::string refId, double amt, double startedMs)
+        : juce::Thread("FableAutoEq"),
+          tap_(tap), cursorLocal_(startCursor), sampleRate_(sr),
+          removeColour_(removeColour), colour_(std::move(colour)),
+          refId_(std::move(refId)), amount_(amt), startedMs_(startedMs),
+          capture_(sr, kFftSize, kHopSize),
+          pending_((size_t)kFftSize, 0.0f),
+          spectrum_((size_t)kFftSize / 2, 0.0f) {
+        cursor.store(startCursor, std::memory_order_relaxed);
+    }
+
+    std::atomic<double> progress { 0.0 };
+    std::atomic<uint64_t> cursor { 0 };
+    std::atomic<bool> finished { false };
+    std::atomic<bool> stopRequested { false };
+    std::atomic<bool> finishOnStop { true };
+    juce::WaitableEvent wakeEvent;
+    juce::WaitableEvent drainedEvent;
+
+    // Populated by worker before setting finished=true; read on message thread after join/acquire.
+    std::optional<std::vector<double>> resultLevels;
+    std::optional<am::EqFit> resultFit;
+    std::string fittedRef;
+    double fittedAmount = 0.0;
+
+private:
+    void drainOnce() {
+        for (;;) {
+            uint64_t dropped = 0;
+            const int got = tap_->pull(cursorLocal_, pending_.data() + filled_, nullptr, kFftSize - filled_, &dropped);
+            if (dropped > 0) filled_ = 0;
+            if (got <= 0) break;
+            filled_ += got;
+            if (filled_ < kFftSize) continue;
+            am::analyserSpectrumDb(pending_.data(), kFftSize, spectrum_.data());
+            capture_.add(spectrum_.data(), pending_.data(), kFftSize);
+            // 50% COLA overlap: slide second half into first half.
+            std::memmove(pending_.data(), pending_.data() + kHopSize, (size_t)kHopSize * sizeof(float));
+            filled_ = kHopSize;
+        }
+        cursor.store(cursorLocal_, std::memory_order_relaxed);
+    }
+
+    void finalize() {
+        if (capture_.seconds() >= 2.0) {
+            auto measured = capture_.levels();
+            resultLevels = removeColour_ ? am::removeEq(measured, colour_, sampleRate_) : std::move(measured);
+            fittedRef = refId_;
+            fittedAmount = amount_;
+            resultFit = am::fitEq(*resultLevels, am::referenceById(refId_), amount_, sampleRate_);
+        }
+    }
+
+    void run() override {
+        while (!threadShouldExit()) {
+            const bool stopping = stopRequested.load(std::memory_order_acquire);
+            if (stopping && !finishOnStop.load(std::memory_order_acquire)) {
+                finished.store(true, std::memory_order_release);
+                drainedEvent.signal();
+                return;
+            }
+            drainOnce();
+            const double sec = capture_.seconds();
+            progress.store(std::min(1.0, sec / kLearnSeconds), std::memory_order_relaxed);
+            drainedEvent.signal();
+
+            if (sec >= kLearnSeconds || nowMs() - startedMs_ > kTimeoutSeconds * 1000.0 || stopping) {
+                finalize();
+                finished.store(true, std::memory_order_release);
+                drainedEvent.signal();
+                return;
+            }
+            wakeEvent.wait(15);
+        }
+    }
+
+    const fable::ProgramTap* tap_;
+    uint64_t cursorLocal_ = 0;
+    double sampleRate_;
+    bool removeColour_;
+    std::vector<am::EqBand> colour_;
+    std::string refId_;
+    double amount_;
+    double startedMs_;
+    am::SpectrumCapture capture_;
+    std::vector<float> pending_, spectrum_;
+    int filled_ = 0;
+};
+
 AutoEqLearner::AutoEqLearner(AutoEqSource source, ParameterSource params, juce::String prefix, double sampleRate)
     : source_(std::move(source)), params_(std::move(params)), prefix_(std::move(prefix)),
       sampleRate_(sampleRate > 0 ? sampleRate : 48000), reference_(source_.reference) {}
-AutoEqLearner::~AutoEqLearner() = default;
+
+AutoEqLearner::~AutoEqLearner() {
+    stopInternal(false);
+}
 
 juce::StringArray AutoEqLearner::eqKeys() {
     juce::StringArray keys;
@@ -74,15 +174,10 @@ juce::StringArray AutoEqLearner::eqKeys() {
 void AutoEqLearner::learn() {
     if (learning_) { stop(); return; }
     if (!source_.tap) return;
-    capture_ = std::make_unique<am::SpectrumCapture>(sampleRate_, kFftSize);
-    pending_.assign((size_t)kFftSize, 0.0f);
-    spectrum_.assign((size_t)kFftSize / 2, 0.0f);
-    filled_ = 0;
-    cursor_ = source_.tap->frames();
     // The measurement is coloured by the EQ that was active while it ran.
-    removeColour_ = !source_.preEq && readParam(params_, id("fx.eq.on")) > 0.5f;
-    colour_.clear();
-    if (removeColour_) {
+    const bool removeColour = !source_.preEq && readParam(params_, id("fx.eq.on")) > 0.5f;
+    std::vector<am::EqBand> colour;
+    if (removeColour) {
         const char* bands[4][5] = {{"lfreq", "low", "lq", "ltype", "lon"}, {"mfreq", "mid", "mq", "mtype", "mon"},
                                    {"m2freq", "mid2", "m2q", "m2type", "m2on"}, {"hfreq", "high", "hq", "htype", "hon"}};
         for (auto& b : bands) {
@@ -92,42 +187,69 @@ void AutoEqLearner::learn() {
             band.q = readParam(params_, id(juce::String("fx.eq.") + b[2]));
             band.type = (int)std::lround(readParam(params_, id(juce::String("fx.eq.") + b[3])));
             band.on = readParam(params_, id(juce::String("fx.eq.") + b[4])) > 0.5f;
-            colour_.push_back(band);
+            colour.push_back(band);
         }
     }
-    started_ = nowMs();
     progress_ = 0;
     learning_ = true;
+    worker_ = std::make_unique<Worker>(source_.tap, source_.tap->frames(), sampleRate_,
+                                       removeColour, std::move(colour),
+                                       reference_, amount_, nowMs());
+    worker_->startThread();
+}
+
+void AutoEqLearner::adoptWorkerResult() {
+    if (!worker_) return;
+    if (worker_->resultLevels) {
+        levels_ = std::move(worker_->resultLevels);
+        if (worker_->resultFit && worker_->fittedRef == reference_ && std::abs(worker_->fittedAmount - amount_) < 1e-12)
+            fit_ = std::move(worker_->resultFit);
+        else
+            refit();
+    }
 }
 
 void AutoEqLearner::poll() {
-    if (!learning_ || !source_.tap) return;
-    for (;;) {
-        uint64_t dropped = 0;
-        const int got = source_.tap->pull(cursor_, pending_.data() + filled_, nullptr, kFftSize - filled_, &dropped);
-        // A gap breaks the frame; start a new one from here.
-        if (dropped > 0) filled_ = 0;
-        if (got <= 0) break;
-        filled_ += got;
-        if (filled_ < kFftSize) continue;
-        am::analyserSpectrumDb(pending_.data(), kFftSize, spectrum_.data());
-        capture_->add(spectrum_.data(), pending_.data(), kFftSize);
-        filled_ = 0;
+    if (!learning_ || !worker_ || !source_.tap) return;
+    worker_->wakeEvent.signal();
+    // Offline fast-render backpressure: never blocks in real-time 30 Hz UI
+    // (~1600 samples/tick << 8192), only paces tight offline test loops so the
+    // tap ring never drops frames before the worker drains them.
+    constexpr uint64_t kBackpressure = (uint64_t)fable::ProgramTap::kCapacity / 4;
+    while (!worker_->finished.load(std::memory_order_acquire)) {
+        const uint64_t head = source_.tap->frames();
+        const uint64_t cur = worker_->cursor.load(std::memory_order_relaxed);
+        if (head <= cur || head - cur < kBackpressure) break;
+        worker_->wakeEvent.signal();
+        worker_->drainedEvent.wait(25);
     }
-    progress_ = std::min(1.0, capture_->seconds() / kLearnSeconds);
-    if (capture_->seconds() >= kLearnSeconds || nowMs() - started_ > kTimeoutSeconds * 1000) stop();
+    progress_ = worker_->progress.load(std::memory_order_relaxed);
+    if (worker_->finished.load(std::memory_order_acquire)) {
+        if (!worker_->waitForThreadToExit(2000)) worker_->stopThread(1000);
+        learning_ = false;
+        progress_ = 0;
+        adoptWorkerResult();
+        worker_.reset();
+    }
 }
 
 void AutoEqLearner::stop() {
-    if (!learning_) return;
+    stopInternal(true);
+}
+
+void AutoEqLearner::stopInternal(bool finish) {
+    if (!learning_ && !worker_) return;
     learning_ = false;
     progress_ = 0;
-    if (capture_ && capture_->seconds() >= 2) {
-        auto measured = capture_->levels();
-        levels_ = removeColour_ ? am::removeEq(measured, colour_, sampleRate_) : measured;
-        refit();
+    if (worker_) {
+        worker_->finishOnStop.store(finish, std::memory_order_release);
+        worker_->stopRequested.store(true, std::memory_order_release);
+        worker_->wakeEvent.signal();
+        if (!worker_->waitForThreadToExit(5000))
+            worker_->stopThread(1000);
+        if (finish) adoptWorkerResult();
+        worker_.reset();
     }
-    capture_.reset();
 }
 
 void AutoEqLearner::setReference(const std::string& r) { reference_ = r; refit(); }
@@ -192,11 +314,11 @@ void AutoCompLearner::poll() {
     if (!learning_ || !source_.trace) return;
     // ~33 ms blocks: the RMS of the detector input and its per-sample trace.
     const int n = (int)am::jsRound(sampleRate_ / am::BLOCK_RATE);
-    std::vector<float> chunk(4096);
+    if (chunk_.size() < 4096) chunk_.resize(4096);
     for (;;) {
-        const int got = source_.trace->pull(cursor_, chunk.data(), nullptr, (int)chunk.size());
+        const int got = source_.trace->pull(cursor_, chunk_.data(), nullptr, (int)chunk_.size());
         if (got <= 0) break;
-        pending_.insert(pending_.end(), chunk.begin(), chunk.begin() + got);
+        pending_.insert(pending_.end(), chunk_.begin(), chunk_.begin() + got);
     }
     size_t at = 0;
     const double elapsed = (nowMs() - started_) / 1000;

@@ -38,11 +38,14 @@ constexpr double DR_DC_R       = 0.9998;
 constexpr double DR_CHOKE_SLEW = 0.0003;
 constexpr int    DR_MOD_LOG_D  = 5;      // CUTOFF mod: +/-5 octaves
 constexpr int    DR_BASE_NOTE  = 60;
-// Finding J1: how many per-pad fields carry an automation smoother, and the
-// total smoother count (all pads plus master volume). The field list itself
-// lives in DrumEngine.cpp's drumSmoothPlan().
-constexpr int    DR_NSMOOTH_FIELDS = 44;
-constexpr int    DR_NSMOOTH        = DR_NSMOOTH_FIELDS * DR_NPADS + 1;
+// Finding J1: how many per-pad fields carry an automation smoother, plus
+// master volume and the continuous global group FX strip fields. The field
+// lists live in DrumEngine.cpp's drumSmoothPlan().
+constexpr int    DR_NSMOOTH_FIELDS   = 44;
+constexpr int    DR_NSMOOTH_GROUP_FX = 33;
+constexpr int    DR_NSMOOTH          = DR_NSMOOTH_FIELDS * DR_NPADS + 1 + DR_NSMOOTH_GROUP_FX;
+// Fixed-time automation smoothing ramp (seconds), block-size-independent.
+constexpr double DR_PARAM_RAMP_SEC   = 0.025;
 
 // Engine table view — mirrors the worklet's {frames,mips,size,mask,data}.
 // Identical shape to Engine.h's EngineTable: shares the source table's
@@ -57,7 +60,8 @@ struct DrumTable {
 class DrumEngine {
 public:
     void prepare(double sampleRate);
-    void enablePadFx(bool on) { padFxEnabled_ = on; }
+    void reset() noexcept;
+    void enablePadFx(bool on) noexcept { padFxEnabled_ = on; }
     FxTelemetry fxTelemetry(int pad, int bus) const {
         if (pad < 0)
             return groupFx_[(size_t)std::clamp(bus, 0, DR_NBUSES - 1)].telemetry();
@@ -73,15 +77,15 @@ public:
     // channels of n samples each (a null array or channel is silent). Pad and
     // group strips keyed by TRACK 2..4 read channels 1..3. Standalone DR-1
     // never sets it, so only pad keys work there.
-    void setSidechainInput(const float* const* channels) {
+    void setSidechainInput(const float* const* channels) noexcept {
         for (int c = 0; c < KEY_CHANNELS; ++c) extKey_[(size_t)c] = channels ? channels[c] : nullptr;
     }
     // Receives pad 01's dry signal, mono (L + R) / 2 before pad FX, times the
     // kit output gain (master.volume^2 * 1.6), for the next render() call
     // (n samples): the SQ-4 KICK key channel.
-    void setKickKeyOutput(float* dst) { kickKeyOut_ = dst; }
+    void setKickKeyOutput(float* dst) noexcept { kickKeyOut_ = dst; }
     // True when a pad or group strip is keyed by an SQ-4 track.
-    bool wantsSidechainInput() const {
+    bool wantsSidechainInput() const noexcept {
         for (const auto& fx : padFx_) if (fx.keySource() > DR_NPADS) return true;
         for (const auto& fx : groupFx_) if (fx.keySource() > DR_NPADS) return true;
         return false;
@@ -91,8 +95,8 @@ public:
     // KIT MIX capture: while on, every pad's post-FX insert output (mono,
     // (L + R) / 2, before the shared reverb) is written each block, silent
     // pads included, so all sixteen taps share one frame count.
-    void setPadCapture(bool on) { padCaptureOn_.store(on, std::memory_order_relaxed); }
-    bool padCaptureEnabled() const { return padCaptureOn_.load(std::memory_order_relaxed); }
+    void setPadCapture(bool on) noexcept { padCaptureOn_.store(on, std::memory_order_relaxed); }
+    bool padCaptureEnabled() const noexcept { return padCaptureOn_.load(std::memory_order_relaxed); }
     const PadCaptureTap& padCapture(int pad) const { return (*padCapture_)[(size_t)std::clamp(pad, 0, DR_NPADS - 1)]; }
     // Detector trace of a pad strip (pad >= 0) or of the group strip on bus.
     const DetectorTrace& compTrace(int pad, int bus) const {
@@ -100,69 +104,69 @@ public:
         return padFx_[(size_t)std::clamp(pad, 0, DR_NPADS - 1)].compTrace();
     }
 
-    int latencySamples() const {
+    int latencySamples() const noexcept {
         return padFxEnabled_ ? padFx_[0].latencySamples() + groupFx_[0].latencySamples()
                              + busOut_[0].latencySamples() : 0;
     }
     void setTables(std::vector<TablePtr> tables);   // lock-free publish + retire (Finding J3)
+    void drainRetiredTables();                      // message thread only
     // ---- parameters (Finding J1) ------------------------------------------
     // p_ is the TARGET array; ps_ is the array the DSP actually reads, advanced
-    // toward p_ once per <=128-sample render chunk. The plugin writes automation
-    // into params() once per host block, so an automated knob used to step once
-    // per block (21 ms at a 1024-sample buffer) — a staircase the engine's own
-    // intra-chunk ramps only softened the edges of. setParam/setParams SNAP the
-    // smoothers instead: the direct API is a "set" (kit load, preset, patch,
-    // headless test), not an automation move, and must land immediately.
-    void setParam(int id, float v) { if (autoPlayer_.hold(id, v)) return; p_[(size_t)id] = v; snapSmoother(id); }
-    void setParams(const DrumParamArray& p) { p_ = autoPlayer_.protect(p, p_); ps_ = p_; snapSmoothers(); }
-    float automationValue(int id) const { return autoPlayer_.isHeld(id) ? p_[(size_t)id] : std::numeric_limits<float>::quiet_NaN(); }
-    bool holdAutomatedParam(int id, float value) { return autoPlayer_.hold(id, value); }
-    bool hasClipAutomation() const { return autoPlayer_.active(); }
+    // toward p_ once per <=128-sample render chunk over a fixed time ramp
+    // (DR_PARAM_RAMP_SEC). setParam/setParams SNAP the smoothers instead: the
+    // direct API is a "set" (kit load, preset, patch, headless test), not an
+    // automation move, and must land immediately.
+    void setParam(int id, float v) noexcept { if (autoPlayer_.hold(id, v)) return; p_[(size_t)id] = v; snapSmoother(id); }
+    void setParams(const DrumParamArray& p) noexcept { p_ = autoPlayer_.protect(p, p_); ps_ = p_; snapSmoothers(); }
+    float automationValue(int id) const noexcept { return autoPlayer_.isHeld(id) ? p_[(size_t)id] : std::numeric_limits<float>::quiet_NaN(); }
+    bool holdAutomatedParam(int id, float value) noexcept { return autoPlayer_.hold(id, value); }
+    bool hasClipAutomation() const noexcept { return autoPlayer_.active(); }
     // Standalone sequence automation (web DrumAutomation.tsx): lanes span the
     // chain and play on the DR-1 transport (internal clock or host ppq). The
     // bank is copied on the audio thread; prepare() owns the allocation.
-    void setSequenceAutomation(const AutoBank* bank) {
+    void setSequenceAutomation(const AutoBank* bank) noexcept {
         if (!sequenceAuto_) return;
         if (bank) *sequenceAuto_ = *bank; else sequenceAuto_->count = 0;
         if (sequenceAutoRunning_) autoPlayer_.update(sequenceAuto_.get(), false);
     }
-    bool hasSequenceAutomation() const { return sequenceAuto_ && sequenceAuto_->count > 0; }
+    bool hasSequenceAutomation() const noexcept { return sequenceAuto_ && sequenceAuto_->count > 0; }
     // Elapsed 1/16 steps of the standalone transport, or -1 while stopped.
-    double sequenceAutomationSteps() const { return sequenceAutoSteps_; }
-    bool takeAutomationFxDirty() { const bool dirty = autoFxDirty_; autoFxDirty_ = false; return dirty; }
-    void setAutomationTrace(AutoPlayer::Trace trace, void* context) { autoPlayer_.setTrace(trace, context); }
-    size_t automationCapacity() const { return autoPlayer_.capacity(); }
-    DrumParamArray& params() { return p_; }             // automation target
+    double sequenceAutomationSteps() const noexcept { return sequenceAutoSteps_; }
+    bool takeAutomationFxDirty() noexcept { const bool dirty = autoFxDirty_; autoFxDirty_ = false; return dirty; }
+    void setAutomationTrace(AutoPlayer::Trace trace, void* context) noexcept { autoPlayer_.setTrace(trace, context); }
+    size_t automationCapacity() const noexcept { return autoPlayer_.capacity(); }
+    DrumParamArray& params() noexcept { return p_; }             // automation target
 
-    void trigger(int pad, float vel);               // worklet trigger() incl. choke + phase reset
-    void panic();
-    void selectPad(int i);                          // viz target
+    void trigger(int pad, float vel) noexcept;      // worklet trigger() incl. choke + phase reset
+    void releaseAll() noexcept;                     // CC 123: smooth choke fade on sounding pads
+    void panic() noexcept;                          // CC 120: immediate kill
+    void selectPad(int i) noexcept;                 // viz target
 
     // ---- sequencer (worklet onMsg 'play'/'stop'/'pats'/'chain' + fireStep) ----
-    void play();                                    // step=-1, chainPos=0, samplesToNext=0
-    void stop();
-    bool isPlaying() const { return playing_ || hostPlaying_; }
-    void setPatterns(const uint8_t* data, int n);   // n must be 4*16*16; copies
-    void setChain(const int* list, int n);          // ignores empty; clamps entries + chainPos
-    void setDrumRhythm(const DrumRhythm* rhythm);
-    int lanePosition(int i) const {
+    void play() noexcept;                           // step=-1, chainPos=0, samplesToNext=0
+    void stop() noexcept;
+    bool isPlaying() const noexcept { return playing_ || hostPlaying_; }
+    void setPatterns(const uint8_t* data, int n) noexcept;   // n must be 4*16*16; copies
+    void setChain(const int* list, int n) noexcept;          // ignores empty; clamps entries + chainPos
+    void setDrumRhythm(const DrumRhythm* rhythm) noexcept;
+    int lanePosition(int i) const noexcept {
         if (i < 0 || i >= 16) return -1;
         if (hostClipMode_) return clipHost_.isPlaying() && clipHasRhythm_ && clipRhythm_.lanes[(size_t)i].scheduled()
             ? lanePositions_[(size_t)i] - 1 : -1;
         return isPlaying() && polyLaneEnabled(i) ? lanePositions_[(size_t)i] - 1 : -1;
     }
-    void setBpmOverride(double bpm);                // host tempo; <= 0 clears the override
-    int  currentStep() const { return step_; }      // -1 when stopped
-    int  currentPattern() const { return chain_[(size_t)chainPos_]; }
+    void setBpmOverride(double bpm) noexcept;                // host tempo; <= 0 clears the override
+    int  currentStep() const noexcept { return step_; }      // -1 when stopped
+    int  currentPattern() const noexcept { return chain_[(size_t)chainPos_]; }
 
     // ---- host transport lock (the standard JUCE AudioPlayHead behavior) ----
     // Call once per block, before render(). While playing, the sequencer is
     // slaved to song position: absolute 16th k fires at
     //   p(k) = k*0.25 + (k odd ? swing*DR_SWING_MAX*0.25 : 0) ppq,
-    // the pattern is chain[(k/16) % chain.size()], and k < 0 (host pre-roll)
+    // the pattern is chain[(k/16) % chainLen], and k < 0 (host pre-roll)
     // never fires. Jumps/loops resync from ppq. Host playing suppresses the
     // internal play()/stop() transport; host stop leaves the sequencer stopped.
-    void setHostTransport(double ppq, double bpm, bool playing);
+    void setHostTransport(double ppq, double bpm, bool playing) noexcept;
 
     // ---- SQ-4 hosted-clip mode (docs/sq4-clips.md §6, same contract as
     // Engine::setHostClipMode/hostTempo/...). While on, play()/stop() and the
@@ -182,25 +186,25 @@ public:
         if (on) { autoPlayer_.prepare(); clipHost_.prepare(SQ_MAX_BARS * 256, hostMaxEvents(maxBlock)); }
         else { clipHost_.clear(); clearAutomation(); }
     }
-    void hostTempo(double bpm, double swing, double anchorFrame);
-    void hostClip(const uint8_t* data, int bytes, int bars, double atFrame, int tag = 0, const DrumRhythm* rhythm = nullptr, const AutoBank* automation = nullptr);
-    void hostClipStop(double atFrame) { autoPlayer_.schedule(nullptr); clipHost_.scheduleStop(atFrame); }
-    void hostClipUpdate(const uint8_t* data, int bytes, int bars, const DrumRhythm* rhythm = nullptr, const AutoBank* automation = nullptr);
-    void hostSetFrame(double blockStartFrame) { hostFrame_ = blockStartFrame; } // SQ-4 processor calls before render() each block
+    void hostTempo(double bpm, double swing, double anchorFrame) noexcept;
+    void hostClip(const uint8_t* data, int bytes, int bars, double atFrame, int tag = 0, const DrumRhythm* rhythm = nullptr, const AutoBank* automation = nullptr) noexcept;
+    void hostClipStop(double atFrame) noexcept { autoPlayer_.schedule(nullptr); clipHost_.scheduleStop(atFrame); }
+    void hostClipUpdate(const uint8_t* data, int bytes, int bars, const DrumRhythm* rhythm = nullptr, const AutoBank* automation = nullptr) noexcept;
+    void hostSetFrame(double blockStartFrame) noexcept { hostFrame_ = blockStartFrame; } // SQ-4 processor calls before render() each block
     // Lossless drain: copy up to `max`, erase only the copied prefix, keep the
     // rest for the next call (Finding 3 — the SeqProcessor loops until 0).
-    int  takeHostEvents(HostEvent* out, int max) {
+    int  takeHostEvents(HostEvent* out, int max) noexcept {
         if (max <= 0 || out == nullptr) return 0;
         int n = std::min((int)clipHost_.events.size(), max);
         std::copy(clipHost_.events.begin(), clipHost_.events.begin() + n, out);
         clipHost_.events.erase(clipHost_.events.begin(), clipHost_.events.begin() + n);
         return n;
     }
-    size_t hostEventsCapacity() const { return clipHost_.eventsCapacity(); }
+    size_t hostEventsCapacity() const noexcept { return clipHost_.eventsCapacity(); }
     // Worst-case host-event count for one prepared block (see Engine.h's
     // hostMaxEvents for the full rationale): ceil(maxBlock / minStepDur) + 8,
     // minStepDur at max bpm 200; maxBlock<=0 keeps the old fixed 64.
-    int hostMaxEvents(int maxBlock) const {
+    int hostMaxEvents(int maxBlock) const noexcept {
         if (maxBlock <= 0) return 64;
         const double minStepDur = sr_ * 60.0 / 200.0 / 4.0;
         const int n = (int)std::ceil((double)maxBlock / minStepDur) + 8;
@@ -210,11 +214,11 @@ public:
     // Render n samples into 5 stereo buses. outs[b][0]=L, outs[b][1]=R;
     // render() zero-fills all 10 buffers first, then pads accumulate into
     // the bus selected by their OUT param.
-    void render(float* outs[DR_NBUSES][2], int n);
+    void render(float* outs[DR_NBUSES][2], int n) noexcept;
 
     // Finding D8: how many of the sixteen pad FX chains are still running
     // (input or output above -100 dBFS). A gated chain costs nothing.
-    int activeFxChains() const {
+    int activeFxChains() const noexcept {
         int n = 0;
         for (const auto& fx : padFx_) if (!fx.isIdle()) n++;
         for (const auto& fx : groupFx_) if (!fx.isIdle()) n++;
@@ -229,11 +233,13 @@ public:
     std::array<float, DR_NPADS> vizCut{}, vizRes{};
     float vizA = -1, vizB = -1, vizEnv = 0;
     // pads triggered since last consume (bit i = pad i) — UI LED flashes
-    uint32_t consumeHits() { uint32_t h = hits_; hits_ = 0; return h; }
+    uint32_t consumeHits() noexcept { uint32_t h = hits_; hits_ = 0; return h; }
 
 private:
     // ---- internals ported from worklet-drum.js (makeOscState / ----
     // ---- makeFilterState / PadVoice, js:28-73)                  ----
+    // POD oscillator state (no shared_ptr): copying into oAx on a switch does
+    // zero atomic refcount work. Lifetime pins live on PadVoice::oAOwner/oAxOwner.
     struct OscState {
         double phases[DR_MAXUNI] = {0};
         double incs[DR_MAXUNI]   = {0};
@@ -244,8 +250,11 @@ private:
         double gain = 0;
         int    mask = 0, size = 0;
         const float* data = nullptr;
-        std::shared_ptr<const DrumTable> tableOwner; // current/frozen/retrigger lifetime
+        const DrumTable* table = nullptr;
+        int    tableIdx = -1;
         double posSm = -1;
+        double phaseNorm = 0.0;
+        bool   phaseNeedsInit = false;
         // Absolute frame position ramps across sub-blocks; mip selection follows
         // each sample's actual increment inside the alias-safe transition band.
         double posF = 0;
@@ -261,16 +270,20 @@ private:
     struct FilterState {
         double svf[8] = {0};       // 2 stages x 2 ch x (ic1, ic2)
         double cutSm = 0;
-        double cutTarget = 0, cutPrev = -1;  // chunk cutoff ramp (Finding 7)
+        double cutLogSm = 0;       // log2(Hz) smoothed cutoff
+        double cutLogTarget = 0, cutLogPrev = 0;
+        bool   haveCutPrev = false;
         DriveOs2 osL, osR;             // 2x drive oversampler + ADAA history
         double adaaMix = 0;            // dry -> ADAA transition state
         int    ftype = 0; bool twoPole = false;
-        double k1 = 0;
+        double k1 = 0, k1Prev = -1;
+        // Filter ON/OFF 3 ms equal-power crossfade state.
+        bool   onPrev = false, hasOnPrev = false;
+        int    onXfLeft = 0, onXfLen = 1;
         // Discrete-switch crossfade (the click the D-side click detector
         // measures on a filter-type change): the outgoing type keeps running on
         // its own copy of the SVF state for DR_SWITCH_FADE and the two outputs
-        // are mixed. Changing the type used to jump the output tap in one
-        // sample, a step larger than the waveform's own peak.
+        // are mixed equal-power.
         double svfOld[8] = {0};
         int    pFtype = -1; bool pTwoPole = false;
         int    xfType = 0;  bool xfTwoPole = false;
@@ -302,9 +315,12 @@ private:
         OscState oA;
         // Finding J2: the outgoing oscillator configuration after a table or
         // unison change. It keeps reading its old table for DR_SWITCH_FADE
-        // while the new one fades in. Both sides pin their DrumTable; retired
-        // sets keep the final owner until message-thread reclamation.
+        // while the new one fades in. Both sides pin their DrumTable only when
+        // the table pointer changes; retired sets keep the final owner until
+        // message-thread reclamation.
         OscState oAx;
+        std::shared_ptr<const DrumTable> oAOwner;
+        std::shared_ptr<const DrumTable> oAxOwner;
         int      oAxLeft = 0, oAxLen = 1;
         SampleState sample;
         FilterState f;
@@ -313,12 +329,13 @@ private:
         double dcxL = 0, dcxR = 0, dcyL = 0, dcyR = 0;
         double lgPrev = -1;        // level*vel gain ramp start (Finding 7)
 
-        void trigger(double v, double rnd);
-        void choke() { if (active && !choking) { choking = true; chokeSm = ampLevel; } }
-        void kill()  {
+        void trigger(double v, double rnd) noexcept;
+        void choke() noexcept { if (active && !choking) { choking = true; chokeSm = ampLevel; } }
+        void kill() noexcept {
             active = false; choking = false; ampLevel = 0;
-            oA.tableOwner.reset(); oAx.tableOwner.reset();
+            oAOwner.reset(); oAxOwner.reset();
             oA.data = oAx.data = nullptr;
+            oA.table = oAx.table = nullptr;
             oA.havePrev = false; oAxLeft = 0;
         }
     };
@@ -327,71 +344,57 @@ private:
         double fineA = 0, fineB = 0, noise = 0, res = 0;
     };
 
-    Mod  padMod(int padI, const PadVoice& v) const;
+    Mod  padMod(int padI, const PadVoice& v) const noexcept;
     bool setupOsc(OscState& o, int base, double pitchEnv,
-                  double mPos, double mFine, double mPitch, int n);
-    static void renderOsc(OscState& o, float* tmpL, float* tmpR, int off, int n);
+                  double mPos, double mFine, double mPitch, int n) noexcept;
+    static void renderOsc(OscState& o, float* tmpL, float* tmpR, int off, int n) noexcept;
     // J2: render one 16-sample sub-block of the oscillator layer, crossfading
     // the outgoing configuration into the incoming one when a switch is live.
     void renderOscLayer(PadVoice& v, int padI, double pitchEnv, const Mod& m,
-                        float* tmpL, float* tmpR, int at, int count);
+                        float* tmpL, float* tmpR, int at, int count) noexcept;
     void renderSample(SampleState& state, int padI, double pitchEnv,
                       double modStart, double modFine, double modPitch,
-                      float* tmpL, float* tmpR, int off, int n) const;
-    void setupFilter(FilterState& fs, int padI, double mCut, double mRes, int n);
+                      float* tmpL, float* tmpR, int off, int n) const noexcept;
+    void setupFilter(FilterState& fs, int padI, double mCut, double mRes, int n) noexcept;
     void runFilter(FilterState& fs, const float* inL, const float* inR,
-                   float* outL, float* outR, double drive, int n) const;
-    double ampEnv(const PadVoice& v, int padI, int i) const;
-    void renderPad(PadVoice& v, int padI, float* L, float* R, int off, int n);
-    void fireStep();               // js:493-518
-    double effectiveBpm() const;   // DG_SEQ_BPM clamp, or bpmOverride_ when host-tempo'd
+                   float* outL, float* outR, double drive, int n) const noexcept;
+    void renderPad(PadVoice& v, int padI, float* L, float* R, int off, int n) noexcept;
+    void fireStep() noexcept;               // js:493-518
+    double effectiveBpm() const noexcept;   // DG_SEQ_BPM clamp, or bpmOverride_ when host-tempo'd
 
     // host-lock helpers
-    double hostStepPpq(long k) const;   // p(k) with the current swing
-    void   hostResync();                // smallest k >= 0 with p(k) >= hostPpq_
-    void   fireHostStep(long k);        // trigger step k%16 of chain[(k/16) % len]
-    void fireRhythmEvent(const DrumRhythmEvent& event);
-    bool polyLaneEnabled(int pad) const;
-    bool hasPolyRhythm() const;
-    void emitSequencerHit(int pad, float velocity);
-    void flushSequencerHits();
-    void syncRhythmTempo();
-    double currentRhythmBeat() const;
+    double hostStepPpq(long k) const noexcept;   // p(k) with the current swing
+    void   hostResync() noexcept;                // smallest k >= 0 with p(k) >= hostPpq_
+    void   fireHostStep(long k) noexcept;        // trigger step k%16 of chain[(k/16) % len]
+    void fireRhythmEvent(const DrumRhythmEvent& event) noexcept;
+    bool polyLaneEnabled(int pad) const noexcept;
+    bool hasPolyRhythm() const noexcept;
+    void emitSequencerHit(int pad, float velocity) noexcept;
+    void flushSequencerHits() noexcept;
+    void syncRhythmTempo() noexcept;
+    double currentRhythmBeat() const noexcept;
 
     // hosted-clip fire (docs/sq4-clips.md §6): byte source is clipHost_'s
     // live clip rather than pats_/chain_; no tie/lookahead state to carry
     // (each pad's val is independent, unlike BL-1/WT-1's slide chains).
-    void clipFireAt(int abs);
+    void clipFireAt(int abs) noexcept;
 
     // Finding J1: the DSP reads the SMOOTHED array, never the raw target.
-    float param(int id) const { return ps_[(size_t)id]; }
+    float param(int id) const noexcept { return ps_[(size_t)id]; }
 
     // ---- J1 parameter smoothing ------------------------------------------
-    // WHICH: only continuous, audibly sensitive fields. Selectors (table,
-    // filter type, mod src/dst, unison, out, choke, reverse) and the sequencer
-    // fields pass straight through — a smoothed selector index would sweep
-    // through every option in between; J2 crossfades the ones that click.
-    //
-    // HOW: each render() call ramps every moving field LINEARLY from where it
-    // was to the value the host last wrote, across the whole call, and the
-    // chunk loop samples that ramp. A one-pole was tried first: with a time
-    // constant anywhere in the 10-20 ms range it only attenuates a 46.9 Hz
-    // block rate by ~13 dB, because the pole sits right next to the block rate
-    // itself. The ramp is exact instead — linear interpolation of a linearly
-    // automated parameter leaves no block-rate residual at all — at the cost of
-    // the one block of lag any block-rate ramp scheme carries (this is what
-    // juce::SmoothedValue does with its ramp length set to the block size).
-    // Fields already in a logarithmic unit (semitones, cents, dB) ramp
-    // linearly; the three in Hz or seconds ramp geometrically.
-    void snapSmoothers();            // ps_ = p_ and every ramp with it
-    void snapSmoother(int id);       // one id (setParam)
-    void beginBlockParams(int n);    // arm a ramp of n samples toward p_
-    void advanceSmoothers(int n);    // advance the ramp by one <=128-sample chunk
+    // Fixed time-based ramp (DR_PARAM_RAMP_SEC) armed whenever a smoothed
+    // target changes, independent of host block size or MIDI fragmentation.
+    void snapSmoothers() noexcept;            // ps_ = p_ and every ramp with it
+    void snapSmoother(int id) noexcept;       // one id (setParam)
+    void beginBlockParams() noexcept;         // arm fixed-time ramp when targets change
+    void advanceSmoothers(int n) noexcept;    // advance the ramp by one <=128-sample chunk
 
     DrumParamArray ps_ = defaultDrumParams();   // what the DSP reads
     float smCur_[DR_NSMOOTH] = {0};             // where each ramp is now
-    float smFrom_[DR_NSMOOTH] = {0};            // where this call's ramp started
-    int   rampLen_ = 1, rampPos_ = 0;
+    float smFrom_[DR_NSMOOTH] = {0};            // where the current ramp started
+    float smTarget_[DR_NSMOOTH] = {0};          // target when current ramp was armed
+    int   rampLen_ = 1, rampPos_ = 1;
     // The pad FX fields are contiguous (DP_FXDRIVE_ON .. DP_FXREVERB_MIX), so
     // one memcmp per pad per chunk decides whether DrumFx::setParams — which
     // costs a tanh, two pows and ten sin/cos — has to run at all.
@@ -402,7 +405,8 @@ private:
     // sequencer state (js:82-89)
     std::vector<uint8_t> pats_ =
         std::vector<uint8_t>(DR_NPATTERNS * DR_NPADS * DR_STEPS, 0);
-    std::vector<int> chain_ { 0 };
+    std::array<int, DR_NPATTERNS> chain_{};
+    int chainLen_ = 1;
     std::array<int, 16> lanePositions_{};
     DrumRhythm rhythm_{};
     bool hasRhythm_ = false;
@@ -436,9 +440,9 @@ private:
     ClipHost clipHost_;
     AutoPlayer autoPlayer_;
     bool autoFxDirty_ = false;
-    void writeAutomation(int id, float v) { p_[(size_t)id] = ps_[(size_t)id] = v; }
-    void clearAutomation() { autoPlayer_.clear([&](int id, float v) { writeAutomation(id, v); }, autoFxDirty_); }
-    void tickAutomation() {
+    void writeAutomation(int id, float v) noexcept { p_[(size_t)id] = v; snapSmoother(id); }
+    void clearAutomation() noexcept { autoPlayer_.clear([&](int id, float v) { writeAutomation(id, v); }, autoFxDirty_); }
+    void tickAutomation() noexcept {
         if (!clipHost_.isPlaying()) {
             autoPlayer_.stopPlaying([&](int id, float v) { writeAutomation(id, v); }, autoFxDirty_); return;
         }
@@ -448,7 +452,7 @@ private:
     std::unique_ptr<AutoBank> sequenceAuto_;
     bool sequenceAutoRunning_ = false;
     double sequenceAutoSteps_ = -1;
-    void tickSequenceAutomation(bool running, double frame, double bpm) {
+    void tickSequenceAutomation(bool running, double frame, double bpm) noexcept {
         if (running && !sequenceAutoRunning_) autoPlayer_.update(sequenceAuto_.get(), false);
         if (!running && sequenceAutoRunning_)
             autoPlayer_.stopPlaying([&](int id, float v) { writeAutomation(id, v); }, autoFxDirty_);
@@ -460,20 +464,14 @@ private:
     bool clipHasRhythm_ = false, pendingClipHasRhythm_ = false, clipRhythmHasNext_ = false;
     DrumRhythmScheduler clipRhythmScheduler_{};
     DrumRhythmEvent clipRhythmNext_{};
-    void syncClipRhythm(bool launch);
-    int renderClipTiming(double frame, int maxRun);
-    void fireClipRhythm(const DrumRhythmEvent&);
+    void syncClipRhythm(bool launch) noexcept;
+    int renderClipTiming(double frame, int maxRun) noexcept;
+    void fireClipRhythm(const DrumRhythmEvent&) noexcept;
 
 
     DrumParamArray p_ = defaultDrumParams();
     uint32_t hits_ = 0;
     // ---- Lock-free table publication (Findings 2 and J3) ------------------
-    // The first fix used std::atomic_load on a shared_ptr. That is a hashed
-    // spinlock pool in both libstdc++ and libc++, so the audio thread could
-    // spin behind the message thread's atomic_exchange, and the last reference
-    // to a retired set could die on the audio thread when the snapshot went out
-    // of scope — a free inside render().
-    //
     // Publication is a raw atomic pointer; the epoch protects the render-call
     // snapshot. Oscillator owners additionally protect cached data between calls
     // and throughout outgoing/retrigger fades. Retired sets retain the final
@@ -481,11 +479,13 @@ private:
     using TableSet = std::vector<std::shared_ptr<const DrumTable>>;
     struct RetiredTables { std::shared_ptr<const TableSet> set; uint32_t epoch = 0; };
     static constexpr uint32_t kRetireEpochs = 4;
-    void drainRetiredTables();                       // message thread only
 
     std::shared_ptr<const TableSet> live_ = std::make_shared<const TableSet>();
     std::atomic<const TableSet*> tablesPtr_{live_.get()};
     std::atomic<uint32_t> renderEpoch_{0};
+    static_assert(std::atomic<const TableSet*>::is_always_lock_free);
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+    static_assert(std::atomic<bool>::is_always_lock_free);
     std::vector<RetiredTables> retired_;             // message thread only
     const TableSet* curTables_ = nullptr;            // render-call snapshot
     PadVoice voices_[DR_NPADS];
@@ -513,10 +513,14 @@ private:
     float padL_[128] = {0}, padR_[128] = {0};
     // Every pad's dry render for one chunk, rendered before any pad FX so a
     // strip keyed by a pad hears the same pre-FX signal whatever the order.
+    // padKeyDly* delays the dry signal by kDriveLatency so the post-padFX
+    // group compressor's side-chain key aligns sample-accurately with the bus.
     float padDryL_[DR_NPADS][128] = {{0}}, padDryR_[DR_NPADS][128] = {{0}};
+    float padDryDlyL_[DR_NPADS][128] = {{0}}, padDryDlyR_[DR_NPADS][128] = {{0}};
+    std::array<DelayLine, DR_NPADS> padKeyDlyL_, padKeyDlyR_;
     std::array<const float*, KEY_CHANNELS> extKey_{};
     float* kickKeyOut_ = nullptr;
-    void routeKey(DrumFx& fx, int pos);
+    void routeKey(DrumFx& fx, int pos, bool forGroup) noexcept;
     std::atomic<bool> padCaptureOn_{false};
     std::unique_ptr<std::array<PadCaptureTap, DR_NPADS>> padCapture_ =
         std::make_unique<std::array<PadCaptureTap, DR_NPADS>>();

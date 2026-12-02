@@ -22,10 +22,9 @@ const bool g_seqResolverInstalled = [] {
     return true;
 }();
 
-// Web .sq-session-preset select: 20px pill, 8px mono, amber text on #11141c.
-// The shared DarkLNF draws a 10px white combo; only the font/colours differ.
+// Minimal skin session preset select: flat near-black pill, hairline border, crisp ink.
 struct SessionComboLNF : DarkLNF {
-    SessionComboLNF() { setColour(juce::ComboBox::textColourId, col::acB); }
+    SessionComboLNF() { setColour(juce::ComboBox::textColourId, col::text); }
     juce::Font getComboBoxFont(juce::ComboBox&) override { return monoFont(8.5f); }
     void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override {
         label.setBounds(9, 0, box.getWidth() - 22, box.getHeight());
@@ -34,18 +33,17 @@ struct SessionComboLNF : DarkLNF {
     void drawComboBox(juce::Graphics& g, int w, int h, bool, int, int, int, int,
                       juce::ComboBox& box) override {
         auto r = juce::Rectangle<float>(0, 0, (float)w, (float)h);
-        g.setColour(juce::Colour(0xff11141c));
-        g.fillRoundedRectangle(r, 4.0f);
-        g.setColour(box.hasKeyboardFocus(false) ? col::acN : col::line);
-        g.drawRoundedRectangle(r.reduced(0.5f), 4.0f, 1.0f);
-        // stroked ∨, the web select's chevron (DarkLNF fills a solid triangle)
+        g.setColour(col::bg);
+        g.fillRoundedRectangle(r, 6.0f);
+        g.setColour(box.hasKeyboardFocus(false) ? juce::Colours::white.withAlpha(0.40f) : col::controlLine);
+        g.drawRoundedRectangle(r.reduced(0.5f), 6.0f, 1.0f);
         juce::Path p;
         const float ax = (float)w - 15.0f, ay = (float)h * 0.5f - 1.5f;
         p.startNewSubPath(ax, ay);
         p.lineTo(ax + 3.5f, ay + 3.5f);
         p.lineTo(ax + 7.0f, ay);
-        g.setColour(col::acB);
-        g.strokePath(p, juce::PathStrokeType(1.4f));
+        g.setColour(col::textHint);
+        g.strokePath(p, juce::PathStrokeType(1.2f));
     }
 };
 SessionComboLNF& sessionComboLNF() { static SessionComboLNF l; return l; }
@@ -83,6 +81,69 @@ void SeqHeader::playClick() {
     if (conductor.playing()) conductor.stopTransport();
     else conductor.startTransport();
     repaint();
+}
+
+void SeqHeader::recordClick() {
+    if (!proc.isRecording()) {
+        lastRecError_ = false;
+        savedBannerUntilMs_ = 0.0;
+        if (!proc.startTempRecording()) {
+            lastRecError_ = true;
+            savedBannerUntilMs_ = juce::Time::getMillisecondCounterHiRes() + 2600.0;
+        }
+        repaint();
+        return;
+    }
+
+    auto result = proc.stopRecording();
+    repaint();
+    if (!result.ok || result.frames == 0 || !result.file.existsAsFile()) {
+        if (result.file.existsAsFile()) result.file.deleteFile();
+        if (!result.ok) {
+            lastRecError_ = true;
+            savedBannerUntilMs_ = juce::Time::getMillisecondCounterHiRes() + 2600.0;
+            repaint(scopeArea);
+        }
+        return;
+    }
+
+    const auto defaultDir = lastRecordDir_.isDirectory()
+        ? lastRecordDir_
+        : juce::File::getSpecialLocation(juce::File::userMusicDirectory);
+    const auto initialTarget = defaultDir.getChildFile(proc.suggestedRecordingFilename());
+    chooser_ = std::make_unique<juce::FileChooser>("Save audio recording", initialTarget, "*.wav");
+    auto fcFlags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting;
+    juce::Component::SafePointer<SeqHeader> safe(this);
+    const juce::File tempFile = result.file;
+    chooser_->launchAsync(fcFlags, [safe, tempFile](const juce::FileChooser& fc) {
+        auto dest = fc.getResult();
+        if (dest == juce::File{}) {
+            tempFile.deleteFile();
+            return;
+        }
+        if (!dest.hasFileExtension(".wav"))
+            dest = dest.withFileExtension(".wav");
+        if (dest.existsAsFile())
+            dest.deleteFile();
+        const bool moved = tempFile.moveFileTo(dest);
+        if (safe == nullptr) return;
+        auto* self = safe.getComponent();
+        if (moved) {
+            self->lastRecordDir_ = dest.getParentDirectory();
+            self->lastRecError_ = false;
+            self->savedBannerUntilMs_ = juce::Time::getMillisecondCounterHiRes() + 2800.0;
+            self->repaint(self->scopeArea);
+        } else {
+            self->lastRecError_ = true;
+            self->savedBannerUntilMs_ = juce::Time::getMillisecondCounterHiRes() + 2800.0;
+            self->repaint(self->scopeArea);
+            juce::AlertWindow::showMessageBoxAsync(
+                juce::MessageBoxIconType::WarningIcon,
+                "Could not save recording",
+                "Failed to move recording to " + dest.getFullPathName()
+                    + ".\nYour recording is still preserved at:\n" + tempFile.getFullPathName());
+        }
+    });
 }
 
 void SeqHeader::loadClick() {
@@ -149,6 +210,7 @@ juce::uint32 SeqHeader::paintSignature() const {
     juce::uint32 sig = 17;
     auto mix = [&sig](int v) { sig = sig * 31u + (juce::uint32)(v + 2); };
     mix(cond.playing() ? 1 : 0);
+    mix(proc.isRecording() ? 1 : 0);
     mix((int)cond.quant());
     mix((int)std::lround(swingValue() * 10000.0f));
     mix((int)std::lround(volValue() * 10000.0f));
@@ -176,6 +238,13 @@ void SeqHeader::timerCallback() {
     lastClockState_ = clockState;
     const bool scopeChanged = scopeLive != lastScopeLive_;
     lastScopeLive_ = scopeLive;
+    const int recSec = proc.isRecording() ? (int)std::floor(proc.recordedSeconds()) : -1;
+    const bool recSecChanged = recSec != lastRecSec_;
+    lastRecSec_ = recSec;
+    const bool savedBanner = !proc.isRecording()
+        && juce::Time::getMillisecondCounterHiRes() < savedBannerUntilMs_;
+    const bool bannerChanged = savedBanner != lastSavedBanner_;
+    lastSavedBanner_ = savedBanner;
     const juce::uint32 sig = paintSignature();
     juce::Rectangle<int> clockDirty;
     if (clockChanged) {
@@ -185,7 +254,7 @@ void SeqHeader::timerCallback() {
     }
     if (sig != lastSig_) { lastSig_ = sig; repaint(); return; }
     if (clockChanged) repaint(clockDirty);
-    if (scopeLive || scopeChanged) repaint(scopeArea);
+    if (scopeLive || scopeChanged || recSecChanged || bannerChanged) repaint(scopeArea);
 }
 
 juce::Rectangle<int> SeqHeader::clockDamage() const {
@@ -228,6 +297,7 @@ float SeqHeader::volValue() const {
 void SeqHeader::mouseDown(const juce::MouseEvent& e) {
     const auto pos = e.getPosition();
     if (playBtn.contains(pos))            playClick();
+    else if (recBtn.contains(pos))        recordClick();
     else if (quantPrevBtn.contains(pos))  quantStep(-1);
     else if (quantNextBtn.contains(pos))  quantStep(+1);
     else if (loadBtn.contains(pos))       loadClick();
@@ -257,8 +327,9 @@ void SeqHeader::mouseDrag(const juce::MouseEvent& e) {
 
 void SeqHeader::mouseMove(const juce::MouseEvent& e) {
     const auto pos = e.getPosition();
-    const bool clickable = playBtn.contains(pos) || quantPrevBtn.contains(pos)
-        || quantNextBtn.contains(pos) || loadBtn.contains(pos) || saveBtn.contains(pos);
+    const bool clickable = playBtn.contains(pos) || recBtn.contains(pos)
+        || quantPrevBtn.contains(pos) || quantNextBtn.contains(pos)
+        || loadBtn.contains(pos) || saveBtn.contains(pos) || masterFxBtn.contains(pos);
     setMouseCursor(clickable ? juce::MouseCursor::PointingHandCursor
                              : juce::MouseCursor::NormalCursor);
 }
@@ -311,11 +382,12 @@ void SeqHeader::resized() {
     scopeLabelLayer_ = {};
     logoArea = { 17, 12, 175, 20 };
 
-    playBtn = { 216, 9, 36, 26 };
+    playBtn = { 206, 9, 34, 26 };
+    recBtn  = { 246, 9, 34, 26 };
 
     // Web .sq-session-preset: a stacked micro-label over a 20px select pill.
-    libraryLabelArea = { 274, 5, 150, 8 };
-    library_.setBounds(274, 15, 208, 20);
+    libraryLabelArea = { 292, 5, 150, 8 };
+    library_.setBounds(292, 15, 190, 20);
 
     auto quantGroup = juce::Rectangle<int>(496, 11, 139, 21);
     quantTagArea = quantGroup.removeFromLeft(40).withSizeKeepingCentre(40, 16);
@@ -355,7 +427,7 @@ void SeqHeader::paint(juce::Graphics& g) {
     const int w = juce::roundToInt(getWidth() * scale), h = juce::roundToInt(getHeight() * scale);
     if (w <= 0 || h <= 0) return;
     const auto& cond = proc.conductor();
-    const auto state = std::make_tuple(cond.playing(), (int)cond.quant(), swingValue(), volValue());
+    const auto state = std::make_tuple(cond.playing(), proc.isRecording(), (int)cond.quant(), swingValue(), volValue());
     const bool headerChanged = headerLayer_.getWidth() != w || headerLayer_.getHeight() != h
         || headerScale_ != scale || cachedState_ != state || headerAccent_ != accentA();
     if (headerChanged) {
@@ -438,16 +510,11 @@ void SeqHeader::paint(juce::Graphics& g) {
 }
 
 void SeqHeader::paintHeader(juce::Graphics& g) {
-    drawPanel(g, getLocalBounds().toFloat());
+    drawPanel(g, getLocalBounds().toFloat(), 10.0f);
 
-    // logo: FABLE (white) SEQ (amber) SQ-4 (dim tag) -- web .sq-logo. FABLE+SEQ
-    // read as one continuous word (no gap between them), so the SEQ segment's
-    // x must be measured off FABLE's actual rendered width, not a hardcoded
-    // guess -- withPointHeight (commit 428bbce) sizes the embedded Michroma
-    // by em, which is wider per-point than the old withHeight, and a stale
-    // fixed 60px/46px split let the segments overlap.
+    // Minimal wordmark: thin wide-tracked FABLESEQ in primary ink + dim SQ—4.
     auto lb = logoArea;
-    const auto logoFont = dispFont(14.0f);
+    const auto logoFont = dispFont(14.5f);
     g.setFont(logoFont);
     auto spacedWidth = [&](const juce::String& s, float tracking) {
         float total = 0;
@@ -455,16 +522,13 @@ void SeqHeader::paintHeader(juce::Graphics& g) {
             total += juce::GlyphArrangement::getStringWidth(logoFont, s.substring(i, i + 1)) + tracking;
         return total - tracking;
     };
-    const int fableW = (int)std::ceil(spacedWidth("FABLE", 1.2f));
-    const int seqW = (int)std::ceil(spacedWidth("SEQ", 1.2f));
+    const int titleW = (int)std::ceil(spacedWidth("FABLESEQ", 3.4f)) + 2;
     g.setColour(col::text);
-    drawSpaced(g, "FABLE", lb.removeFromLeft(fableW), 1.2f);
-    g.setColour(col::acB);
-    drawSpaced(g, "SEQ", lb.removeFromLeft(seqW), 1.2f);
-    lb.removeFromLeft(10);
+    drawSpaced(g, "FABLESEQ", lb.removeFromLeft(titleW), 3.4f);
+    lb.removeFromLeft(8);
     g.setColour(col::textDim);
-    g.setFont(monoFont(9.0f));
-    drawSpaced(g, "SQ-4", lb, 2.5f);
+    g.setFont(monoFont(8.5f));
+    drawSpaced(g, juce::String::fromUTF8("SQ\xe2\x80\x94" "4"), lb, 2.2f);
 
     paintButtons(g);
     paintQuant(g);
@@ -483,33 +547,39 @@ void SeqHeader::paintButtons(juce::Graphics& g) {
     const bool playing = proc.conductor().playing();
     auto drawBtn = [&](juce::Rectangle<int> r, const juce::String& txt, bool on) {
         auto rf = r.toFloat();
-        g.setColour(on ? juce::Colour(0xff0e3120) : juce::Colour(0xff11141c));
-        g.fillRoundedRectangle(rf, 7.0f);
-        g.setColour(on ? accentA().withAlpha(0.55f) : col::line);
-        g.drawRoundedRectangle(rf.reduced(0.5f), 7.0f, 1.0f);
-        g.setColour(on ? accentA() : col::text);
-        g.setFont(monoFont(10.0f));
+        g.setColour(on ? col::text : col::bg);
+        g.fillRoundedRectangle(rf, 6.0f);
+        g.setColour(on ? col::text : col::controlLine);
+        g.drawRoundedRectangle(rf.reduced(0.5f), 6.0f, 1.0f);
+        g.setColour(on ? col::bg : col::textHint);
+        g.setFont(monoFont(9.5f));
         g.drawText(txt, r, juce::Justification::centred);
     };
-    // drawBtn keeps drawing text for other buttons; the transport gets an icon.
+    // Transport Play/Stop: inverted ink when playing, hairline outline when stopped.
     drawBtn(playBtn, "", playing);
     {
-        auto ir = playBtn.toFloat().withSizeKeepingCentre(11.0f, 11.0f);
-        g.setColour(playing ? accentA() : col::text); // same fg colours drawBtn used for its text
+        auto ir = playBtn.toFloat().withSizeKeepingCentre(10.0f, 10.0f);
+        g.setColour(playing ? col::bg : col::text);
         g.fillPath(playing ? iconStop(ir) : iconPlay(ir.reduced(1.0f, 0.0f)));
+    }
+    {
+        const bool recording = proc.isRecording();
+        const juce::Colour recRed { 0xffe85d6b };
+        const juce::Colour recIdle { 0xffb84c57 };
+        auto rf = recBtn.toFloat();
+        g.setColour(recording ? juce::Colour(0xff231013) : col::bg);
+        g.fillRoundedRectangle(rf, 6.0f);
+        g.setColour(recording ? recRed : col::controlLine);
+        g.drawRoundedRectangle(rf.reduced(0.5f), 6.0f, 1.0f);
+        auto dot = rf.withSizeKeepingCentre(8.0f, 8.0f);
+        g.setColour(recording ? recRed : recIdle);
+        g.fillEllipse(dot);
     }
     drawBtn(loadBtn, "LOAD", false);
     drawBtn(saveBtn, "SAVE", false);
-    {   // Navigation: the master FX view, in the nav accent.
+    {   // MASTER FX: Minimal monochrome toggle (inverted ink when open).
         const bool masterFxOpen = isMasterFxOpen && isMasterFxOpen();
-        auto rf = masterFxBtn.toFloat();
-        g.setColour(masterFxOpen ? juce::Colour(0xff11141c).overlaidWith(navAccent().withAlpha(0.14f)) : juce::Colour(0xff11141c));
-        g.fillRoundedRectangle(rf, 7.0f);
-        g.setColour(masterFxOpen ? navAccent() : navAccent().withAlpha(0.45f));
-        g.drawRoundedRectangle(rf.reduced(0.5f), 7.0f, 1.0f);
-        g.setColour(navAccent());
-        g.setFont(monoFont(10.0f));
-        g.drawText("MASTER FX", masterFxBtn, juce::Justification::centred);
+        drawBtn(masterFxBtn, "MASTER FX", masterFxOpen);
     }
 }
 
@@ -519,11 +589,6 @@ void SeqHeader::paintQuant(juce::Graphics& g) {
     drawSpaced(g, "QUANT", quantTagArea, 1.6f);
 
     auto drawStep = [&](juce::Rectangle<int> r, bool pointsRight) {
-        g.setColour(juce::Colour(0xff11141c));
-        g.fillRoundedRectangle(r.toFloat(), 4.0f);
-        g.setColour(col::line);
-        g.drawRoundedRectangle(r.toFloat().reduced(0.5f), 4.0f, 1.0f);
-        // solid micro-triangle, the web's ◂ / ▸ glyphs
         auto tr = r.toFloat().withSizeKeepingCentre(4.0f, 7.0f);
         juce::Path p;
         if (pointsRight) p.addTriangle(tr.getX(), tr.getY(), tr.getX(), tr.getBottom(), tr.getRight(), tr.getCentreY());
@@ -535,12 +600,12 @@ void SeqHeader::paintQuant(juce::Graphics& g) {
     drawStep(quantNextBtn, true);
 
     const auto label = quantLabel();
-    g.setColour(juce::Colour(0xff0a0d13));
-    g.fillRoundedRectangle(quantValArea.toFloat(), 4.0f);
-    g.setColour(col::line);
-    g.drawRoundedRectangle(quantValArea.toFloat().reduced(0.5f), 4.0f, 1.0f);
-    g.setColour(col::acB);
-    g.setFont(monoFont(10.0f));
+    g.setColour(col::bg);
+    g.fillRoundedRectangle(quantValArea.toFloat(), 5.0f);
+    g.setColour(col::controlLine);
+    g.drawRoundedRectangle(quantValArea.toFloat().reduced(0.5f), 5.0f, 1.0f);
+    g.setColour(col::text);
+    g.setFont(monoFont(9.5f));
     g.drawText(label, quantValArea, juce::Justification::centred);
 }
 
@@ -554,18 +619,16 @@ void SeqHeader::paintClock(juce::Graphics& g) {
     const auto pos = proc.conductor().songPos();
 
     auto r = beatsArea;
-    const int dotSize = 6, gap = 4;
+    const int tickW = 12, tickH = 2, gap = 4;
     for (int i = 0; i < 4; ++i) {
-        auto d = r.removeFromLeft(dotSize).withSizeKeepingCentre(dotSize, dotSize);
+        auto d = r.removeFromLeft(tickW).withSizeKeepingCentre(tickW, tickH);
         r.removeFromLeft(gap);
         const bool on = playing && pos.beat == i;
-        g.setColour(on ? col::acB : juce::Colour(0xff232936));
-        g.fillEllipse(d.toFloat());
-        if (on) { g.setColour(col::acB.withAlpha(0.5f)); g.fillEllipse(d.toFloat().expanded(2.0f)); }
+        g.setColour(on ? col::text : juce::Colours::white.withAlpha(0.14f));
+        g.fillRect(d.toFloat());
     }
 
-    // Web .sq-clock-line: the bar number bright (<b>), the BPM value amber
-    // (<em>), everything else dim.
+    // Minimal clock line: crisp primary ink values, low-ink labels.
     g.setFont(monoFont(9.0f));
     float x = (float)clockLineArea.getX();
     auto seg = [&](const juce::String& txt, juce::Colour c) {
@@ -578,12 +641,12 @@ void SeqHeader::paintClock(juce::Graphics& g) {
     seg("BAR ", col::textDim);
     seg(juce::String(pos.bar).paddedLeft('0', 2), col::text);
     seg(juce::String::fromUTF8(" \xc2\xb7 "), col::textDim);
-    seg(juce::String((int)std::lround(proc.conductor().session().bpm)), col::acB);
+    seg(juce::String((int)std::lround(proc.conductor().session().bpm)), col::text);
     seg(" BPM", col::textDim);
 }
 
 void SeqHeader::paintScope(juce::Graphics& g) {
-    drawDisplayBox(g, scopeArea.toFloat());
+    drawDisplayBox(g, scopeArea.toFloat(), 6.0f);
 
     constexpr int N = 512;
     std::array<float, N> buf;
@@ -597,9 +660,26 @@ void SeqHeader::paintScope(juce::Graphics& g) {
         const float y = y0 + h * 0.5f - buf[(size_t)i] * h * 0.46f;
         if (i == 0) path.startNewSubPath(x, y); else path.lineTo(x, y);
     }
-    g.setColour(accentA().withAlpha(0.9f));
-    g.strokePath(path, juce::PathStrokeType(1.2f));
+    g.setColour(col::text.withAlpha(0.80f));
+    g.strokePath(path, juce::PathStrokeType(1.0f));
 
+    auto statusArea = scopeArea.reduced(6, 3).removeFromTop(10);
+    if (proc.isRecording()) {
+        const int totalSec = juce::jmax(0, (int)std::floor(proc.recordedSeconds()));
+        const juce::String clock = juce::String(totalSec / 60).paddedLeft('0', 2)
+            + ":" + juce::String(totalSec % 60).paddedLeft('0', 2);
+        const juce::Colour recRed { 0xffff5a67 };
+        auto dot = juce::Rectangle<float>((float)statusArea.getX(),
+                                          statusArea.toFloat().getCentreY() - 2.5f, 5.0f, 5.0f);
+        g.setColour(recRed);
+        g.fillEllipse(dot);
+        g.setFont(monoFont(7.0f));
+        g.drawText("REC " + clock, statusArea.withTrimmedLeft(8), juce::Justification::centredLeft, false);
+    } else if (juce::Time::getMillisecondCounterHiRes() < savedBannerUntilMs_) {
+        g.setColour(lastRecError_ ? juce::Colour(0xffff5a67) : accentA());
+        g.setFont(monoFont(7.0f));
+        g.drawText(lastRecError_ ? "REC ERR" : "SAVED WAV", statusArea, juce::Justification::centredLeft, false);
+    }
 }
 
 void SeqHeader::paintScopeLabel(juce::Graphics& g) {
@@ -620,23 +700,20 @@ void SeqHeader::paintKnob(juce::Graphics& g, juce::Rectangle<int> r, const juce:
     // at the lower-left/lower-right "knob rest" positions -- no extra offset.
     auto toRad = [](float degv) { return juce::degreesToRadians(degv); };
 
-    g.setColour(juce::Colour(0xff161b25));
+    g.setColour(col::knobBody);
     g.fillEllipse(circle);
-    g.setColour(juce::Colours::white.withAlpha(0.1f));
-    g.drawEllipse(circle, 1.5f);
+    g.setColour(col::controlLine);
+    g.drawEllipse(circle, 1.0f);
 
     const float rr = d * 0.5f - 2.0f;
     const juce::Point<float> c = circle.getCentre();
     juce::Path track, arc;
     track.addCentredArc(c.x, c.y, rr, rr, 0.0f, toRad(a0), toRad(a1), true);
     arc.addCentredArc(c.x, c.y, rr, rr, 0.0f, toRad(a0), toRad(deg), true);
-    // SQ-4 knobs carry the neutral accent (web SeqKnob data-accent="n") at the
-    // SVG's scaled stroke (5/80 of the diameter), so they sit quiet next to
-    // the track-coloured grid instead of glowing cyan.
-    g.setColour(juce::Colours::white.withAlpha(0.09f));
-    g.strokePath(track, juce::PathStrokeType(1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    g.setColour(col::acN);
-    g.strokePath(arc, juce::PathStrokeType(1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour(juce::Colours::white.withAlpha(0.10f));
+    g.strokePath(track, juce::PathStrokeType(1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour(col::text);
+    g.strokePath(arc, juce::PathStrokeType(1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
     juce::Point<float> tip = c.getPointOnCircumference(rr, toRad(deg));
     g.setColour(col::ptr);

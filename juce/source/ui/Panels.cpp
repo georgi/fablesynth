@@ -78,7 +78,7 @@ OscPanel::OscPanel(WtUiModel& model, int osc, juce::String pre, Accent ac, juce:
     tableStep.countProvider = [&model] { return model.numTables(); };
     tableStep.nameProvider  = [&model](int idx) { return model.tableName(idx); };
     // ✎ edit button — opens the import / draw editor for this oscillator.
-    editBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+    editBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
     editBtn.setColour(juce::TextButton::textColourOffId, accentColour(ac));
     editBtn.setTooltip("import / draw wavetable");
     editBtn.onClick = [this] { if (onEditTable) onEditTable(oscIndex); };
@@ -233,7 +233,7 @@ FilterPanel::TabButton::TabButton(ParameterSource s, juce::String id,
 void FilterPanel::TabButton::paintButton(juce::Graphics& g, bool highlighted, bool down) {
     auto r = getLocalBounds().toFloat();
     const bool selected = getToggleState();
-    g.setColour(selected ? col::acF.withAlpha(0.13f) : juce::Colour(0xff0a0d13));
+    g.setColour(selected ? col::acF.withAlpha(0.13f) : juce::Colour(0xff0a0a0b));
     g.fillRoundedRectangle(r, 3.0f);
     g.setColour(selected ? col::acF.withAlpha(0.7f)
                          : (highlighted || down ? col::textDim : col::line));
@@ -341,7 +341,7 @@ PillButton::PillButton(juce::String text, Style style, juce::Colour accent)
 
 void paintSegmentContainer(juce::Graphics& g, juce::Rectangle<int> r) {
     const auto f = r.toFloat();
-    g.setColour(juce::Colour(0xff0a0d13));
+    g.setColour(juce::Colour(0xff0a0a0b));
     g.fillRoundedRectangle(f, 5.0f);
     g.setColour(col::line);
     g.drawRoundedRectangle(f.reduced(0.5f), 5.0f, 1.0f);
@@ -360,7 +360,7 @@ void PillButton::paintButton(juce::Graphics& g, bool highlighted, bool down) {
             drawSpaced(g, text, getLocalBounds(), 1.1f, juce::Justification::centred);
             break;
         case Pick:
-            g.setColour(juce::Colour(0xff0a0d13));
+            g.setColour(juce::Colour(0xff0a0a0b));
             g.fillRoundedRectangle(r, 3.0f);
             g.setColour(on ? accent_.withAlpha(0.45f).overlaidWith(col::line.withAlpha(0.55f)) : col::line);
             g.drawRoundedRectangle(r.reduced(0.5f), 3.0f, 1.0f);
@@ -373,7 +373,7 @@ void PillButton::paintButton(juce::Graphics& g, bool highlighted, bool down) {
                 g.setColour(accent_.withAlpha(0.12f));
                 g.fillRoundedRectangle(r.expanded(1.5f), 5.0f);
             }
-            g.setColour(on ? accent_.withAlpha(0.12f).overlaidWith(juce::Colour(0xff11141c).withAlpha(0.88f)) : juce::Colour(0xff11141c));
+            g.setColour(on ? accent_.withAlpha(0.12f).overlaidWith(juce::Colour(0xff111113).withAlpha(0.88f)) : juce::Colour(0xff111113));
             g.fillRoundedRectangle(r.reduced(0.5f), 4.0f);
             g.setColour((on ? accent_.withAlpha(0.65f) : (highlighted || down ? accent_.withAlpha(0.55f) : col::line)).withMultipliedAlpha(alpha));
             g.drawRoundedRectangle(r.reduced(1.0f), 4.0f, 1.0f);
@@ -624,7 +624,7 @@ MatrixPanel::Row::CurveBox::CurveBox(ParameterSource s, int sl) : parameters(s),
 float MatrixPanel::Row::CurveBox::value() const { return param ? param->convertFrom0to1(param->getValue()) : 0.0f; }
 void MatrixPanel::Row::CurveBox::paint(juce::Graphics& g) {
     const auto r = getLocalBounds().toFloat().reduced(0.5f);
-    g.setColour(juce::Colour(0xff0a0d13)); g.fillRoundedRectangle(r, 4.0f);
+    g.setColour(juce::Colour(0xff0a0a0b)); g.fillRoundedRectangle(r, 4.0f);
     g.setColour(col::line); g.drawRoundedRectangle(r, 4.0f, 1.0f);
     const bool bi = fui::routeBipolar(parameters, slot);
     const float c = value();
@@ -669,11 +669,11 @@ MatrixPanel::Row::Row(ParameterSource s, int sl) : slot(sl), curve(s, sl), param
     dstAtt = attachCombo(s, base + ".dst", dst);
     auxAtt = attachCombo(s, base + ".aux", aux);
     amt = std::make_unique<Knob>(s, base + ".amt", Knob::Xs, Accent::N, false);
-    remove.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+    remove.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
     remove.setColour(juce::TextButton::textColourOffId, col::textDim);
     remove.setTooltip("remove route");
     remove.onClick = [s, sl] { fui::clearSlot(s, sl); };
-    polarity.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+    polarity.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
     polarity.setColour(juce::TextButton::textColourOffId, col::textDim);
     polarity.setTooltip("route polarity: UNI pushes one way, BI swings both ways");
     polarity.onClick = [this] { fui::setRouteBipolar(parameters, slot, !fui::routeBipolar(parameters, slot)); refreshPolarity(); };
@@ -747,7 +747,7 @@ MatrixPanel::MatrixPanel(ParameterSource s) : parameters(s) {
         macroKnobs.add(knob);
         addAndMakeVisible(knob);
     }
-    addBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff11141c));
+    addBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff111113));
     addBtn.setColour(juce::TextButton::textColourOffId, col::text);
     addBtn.onClick = [this] { fui::addRoute(parameters, 1, 0); }; // src=LFO 1, dst=— (inactive)
     addAndMakeVisible(addBtn);

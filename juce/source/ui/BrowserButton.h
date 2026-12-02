@@ -56,7 +56,7 @@ inline void BrowserButton::paintButton(juce::Graphics& g, bool over, bool /*down
             break;
         case Vary: text = col::acF; border = col::acF.withAlpha(0.5f); break;
         case Browse:
-            fill = juce::Colour(0xff11141c); border = col::line; text = col::text;
+            fill = juce::Colour(0xff111113); border = col::line; text = col::text;
             if (on) border = text = accentColour();
             else if (over) border = accentColour();
             break;

@@ -11,7 +11,7 @@ export const DropHit: React.FC<{ post: number; color: string }> = ({ post, color
     <>
       {post < 14 && <Flash color="#ffffff" peak={0.7} dur={14} />}
       <AbsoluteFill style={{ alignItems: 'center', justifyContent: 'center', opacity: lerp(post, 0, 4, 0, 1) * lerp(post, 34, 46, 1, 0) }}>
-        <div style={{ fontFamily: DISPLAY, fontSize: 210, letterSpacing: '0.08em', color: C.ice, textShadow: `0 0 60px ${color}, 0 6px 40px #000`, transform: `scale(${1.15 - 0.15 * Math.min(1, post / 10)})` }}>DROP</div>
+        <div style={{ fontFamily: DISPLAY, fontWeight: 200, fontSize: 210, letterSpacing: '0.12em', color: C.ice, transform: `scale(${1.15 - 0.15 * Math.min(1, post / 10)})` }}>DROP</div>
       </AbsoluteFill>
     </>
   );

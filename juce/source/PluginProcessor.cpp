@@ -39,6 +39,10 @@ FableAudioProcessor::FableAudioProcessor()
     tables = fable::sharedFactoryTables();
 }
 
+FableAudioProcessor::~FableAudioProcessor() {
+    tableReclaimer_.stopTimer();
+}
+
 // Build the APVTS layout from the single canonical descriptor table, using the
 // exact same value<->norm mapping as the web app so curves are identical.
 juce::AudioProcessorValueTreeState::ParameterLayout FableAudioProcessor::createLayout() {
@@ -81,15 +85,45 @@ void FableAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
     arpInput_.clear(); arpInput_.set(arpSettings_); applyArp();
     rebuildEngineTables();
     fx.prepare(sampleRate);
-    setLatencySamples(fx.latencySamples());
+    const int latency = std::max(0, fx.latencySamples());
+    setLatencySamples(latency);
+    // Pre-allocate latency-preserving bypass dry delay line and 7 ms ramp.
+    bypassDelayLen_ = latency;
+    const size_t dlCap = (size_t)std::max(1, latency);
+    bypassDelayL_.assign(dlCap, 0.0f);
+    bypassDelayR_.assign(dlCap, 0.0f);
+    bypassDelayW_ = 0;
+    bypassWet_ = 1.0f;
+    bypassStep_ = 1.0f / (float)std::max(1, (int)std::round(0.007 * std::max(1.0, sampleRate)));
     // Pre-size the render scratch generously; processBlock never allocates on
     // the audio thread — oversized host blocks are rendered in chunks instead.
-    scratchR.setSize(1, std::max(samplesPerBlock, 8192));
-    currentSr.store(sampleRate);
+    const int scratchCap = std::max(samplesPerBlock, 8192);
+    scratchR.setSize(1, scratchCap);
+    bypassDryScratch_.setSize(2, scratchCap);
+    currentSr.store(sampleRate, std::memory_order_relaxed);
     prepared = true;
-    // Re-sync sequencer content into the (possibly reset) engine.
-    shareSeqState(true, true);
+    // Re-sync all sequencer content into the (possibly reset) engine.
+    ++patternsRev_;
+    ++chainRev_;
+    ++rhythmRev_;
     shareAutomation();
+}
+
+void FableAudioProcessor::reset() {
+    engine.reset();
+    fx.reset();
+    std::fill(bypassDelayL_.begin(), bypassDelayL_.end(), 0.0f);
+    std::fill(bypassDelayR_.begin(), bypassDelayR_.end(), 0.0f);
+    bypassDelayW_ = 0;
+    agentOutputMeter_.reset();
+    automationTelemetry_.clear();
+    voiceCount.store(0, std::memory_order_relaxed);
+    midiGlow.store(0, std::memory_order_relaxed);
+    vizPosA.store(-1.0f, std::memory_order_relaxed);
+    vizPosB.store(-1.0f, std::memory_order_relaxed);
+    liveModAny_.store(false, std::memory_order_relaxed);
+    for (auto& s : scopeBuf) s.store(0.0f, std::memory_order_relaxed);
+    scopeW.store(0, std::memory_order_release);
 }
 
 // ---- note sequencer bridge (message thread) --------------------------------
@@ -102,11 +136,29 @@ void FableAudioProcessor::pushCmd(int type) {
     cmdFifo_.finishedWrite(sz1 + sz2);
 }
 
+void FableAudioProcessor::publishSeqSnapshot() {
+    auto& snap = seqSnapshots_[seqWrite_];
+    std::copy(patterns_.begin(), patterns_.end(), snap.patterns.begin());
+    snap.chainSize = juce::jlimit(1, fable::SEQ_NPATTERNS, (int)chain_.size());
+    for (int i = 0; i < snap.chainSize; ++i)
+        snap.chain[(size_t)i] = chain_[(size_t)i];
+    snap.rhythm = seqRhythm_;
+    // Message thread only: any previous AutoBank refcount drop happens here,
+    // never on the audio thread (which only reads snap.automation.get()).
+    snap.automation = compiledAuto_;
+    snap.patternsRev = patternsRev_;
+    snap.chainRev = chainRev_;
+    snap.rhythmRev = rhythmRev_;
+    snap.autoRev = autoRev_;
+    seqWrite_ = seqMiddle_.exchange(seqWrite_ | kSeqDirty, std::memory_order_acq_rel) & ~kSeqDirty;
+}
+
 void FableAudioProcessor::shareAutomation() {
-    auto bank=std::make_unique<AutoBank>();
-    compileAutomation(*bank,automation_,(int)chain_.size(),nullptr,Machine::WT1);
-    std::lock_guard<std::mutex> lock(shareMutex_);
-    *automationShared_=*bank; automationDirty_=true;
+    auto bank = std::make_shared<AutoBank>();
+    compileAutomation(*bank, automation_, (int)chain_.size(), nullptr, Machine::WT1);
+    compiledAuto_ = std::move(bank);
+    ++autoRev_;
+    publishSeqSnapshot();
 }
 void FableAudioProcessor::setSequenceAutomation(const std::vector<AutoLane>& lanes,bool history) {
     if (!validateAutomation(lanes,Machine::WT1)) return;
@@ -124,23 +176,22 @@ void FableAudioProcessor::redoAutomation() {
 
 void FableAudioProcessor::setSeqPlaying(bool on) {
     pushCmd(on ? CmdPlay : CmdStop);
-    seqPlaying_.store(on); // optimistic; processBlock republishes the engine's state
+    seqPlaying_.store(on, std::memory_order_relaxed); // optimistic; processBlock republishes the engine's state
 }
 
-// Copy the message-thread sequencer content into the shared mirror the audio
-// thread applies on its next block (try-lock there, so this never glitches).
+// Publish message-thread sequencer content into the lock-free triple buffer.
 void FableAudioProcessor::shareSeqState(bool patterns, bool chain) {
-    std::lock_guard<std::mutex> lk(shareMutex_);
-    if (patterns) { patternsShared_ = patterns_; patternsDirty_ = true; }
-    if (chain)    { chainShared_ = chain_;       chainDirty_ = true; }
+    if (patterns) ++patternsRev_;
+    if (chain)    ++chainRev_;
+    if (patterns || chain) publishSeqSnapshot();
 }
 
 void FableAudioProcessor::setSequenceRhythm(const fable::SequenceRhythm& r, bool markEdited) {
     if (!fable::validSequenceRhythm(r)) return;
     if (markEdited) programDirty_.markEdited();
     seqRhythm_ = r;
-    std::lock_guard<std::mutex> lk(shareMutex_);
-    seqRhythmShared_ = r; rhythmDirty_ = true;
+    ++rhythmRev_;
+    publishSeqSnapshot();
 }
 
 fable::NoteSeqStep FableAudioProcessor::getSeqStep(int pattern, int step) const {
@@ -192,12 +243,14 @@ juce::String FableAudioProcessor::tableName(int idx) const {
 }
 
 void FableAudioProcessor::rebuildEngineTables() {
-    ++tablesGen;
+    tablesGen.fetch_add(1, std::memory_order_relaxed);
     std::vector<fable::TablePtr> all;
     all.reserve(tables.size() + userTables.size());
     for (const auto& t : tables) all.push_back(t);
     for (const auto& u : userTables) all.push_back(u.table);
     engine.setTables(std::move(all)); // lock-free publish; shares data, copies nothing
+    if (engine.retiredTableSetCount() > 0 && juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        tableReclaimer_.startTimer(100);
 }
 
 int FableAudioProcessor::addUserTable(fable::UserTable table) {
@@ -261,9 +314,10 @@ int FableAudioProcessor::duplicateFactoryTable(int factoryIndex) {
 }
 
 void FableAudioProcessor::readScope(float* dst, int n) const {
-    int w = scopeW.load(std::memory_order_relaxed);
+    if (dst == nullptr || n <= 0) return;
+    int w = scopeW.load(std::memory_order_acquire);
     for (int i = 0; i < n; ++i)
-        dst[i] = scopeBuf[(size_t)((w - n + i) & (kScopeSize - 1))];
+        dst[i] = scopeBuf[(size_t)((w - n + i) & (kScopeSize - 1))].load(std::memory_order_relaxed);
 }
 
 bool FableAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
@@ -274,6 +328,15 @@ bool FableAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
 void FableAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples();
+    const int numCh = buffer.getNumChannels();
+    if (n <= 0 || numCh <= 0) return;
+    // Clear any extra output channels beyond stereo.
+    for (int ch = 2; ch < numCh; ++ch)
+        buffer.clear(ch, 0, n);
+    if (scratchR.getNumSamples() <= 0 || bypassDryScratch_.getNumSamples() <= 0) {
+        buffer.clear();
+        return;
+    }
 
     // Pull current parameter values into the engine's automation TARGETS
     // (audio-thread safe). Finding J1: the engine smooths each continuous
@@ -283,8 +346,8 @@ void FableAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     auto& p = engine.paramTargets();
     for (size_t i = 0; i < (size_t)NUM_PARAMS; ++i)
         if (rawParams[i]) {
-            const float value=rawParams[i]->load();
-            if (!engine.holdAutomatedParam((int)i,value)) p[i]=value;
+            const float value = rawParams[i]->load(std::memory_order_relaxed);
+            if (!engine.holdAutomatedParam((int)i, value)) p[i] = value;
         }
     // Push host tempo + transport for LFO sync and downbeat phase-locking
     // (fallbacks when the host provides nothing: 120 BPM, position 0, stopped).
@@ -354,45 +417,70 @@ void FableAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         cmdFifo_.finishedRead(sz1 + sz2);
     }
 
-    // Sync pattern/chain edits (try-lock: skip on contention, retry next block).
-    if (shareMutex_.try_lock()) {
-        if (patternsDirty_) {
-            engine.setSeqPatterns(patternsShared_.data(), (int)patternsShared_.size());
-            patternsDirty_ = false;
+    // Lock-free triple-buffer consume of message-thread sequencer edits.
+    if (seqMiddle_.load(std::memory_order_acquire) & kSeqDirty) {
+        seqRead_ = seqMiddle_.exchange(seqRead_, std::memory_order_acq_rel) & ~kSeqDirty;
+        const auto& snap = seqSnapshots_[seqRead_];
+        if (snap.patternsRev != appliedPatternsRev_) {
+            engine.setSeqPatterns(snap.patterns.data(), (int)snap.patterns.size());
+            appliedPatternsRev_ = snap.patternsRev;
         }
-        if (chainDirty_) {
-            engine.setSeqChain(chainShared_.data(), (int)chainShared_.size());
-            chainDirty_ = false;
+        if (snap.chainRev != appliedChainRev_) {
+            engine.setSeqChain(snap.chain.data(), snap.chainSize);
+            appliedChainRev_ = snap.chainRev;
             applyArp(); // a chord track spans the sequence length
         }
-        if (automationDirty_) {
-            engine.setSequenceAutomation(automationShared_.get()); automationDirty_=false;
+        if (snap.autoRev != appliedAutoRev_) {
+            engine.setSequenceAutomation(snap.automation.get());
+            appliedAutoRev_ = snap.autoRev;
         }
-        if (rhythmDirty_) { engine.setSequenceRhythm(seqRhythmShared_); rhythmDirty_ = false; }
-        shareMutex_.unlock();
+        if (snap.rhythmRev != appliedRhythmRev_) {
+            engine.setSequenceRhythm(snap.rhythm);
+            appliedRhythmRev_ = snap.rhythmRev;
+        }
     }
 
     // Sample-accurate MIDI: render engine+FX up to each event's offset, apply
     // the event, continue. FX state is continuous, so per-segment processing is
     // equivalent to one full-block pass. Segments are capped at the scratch
     // capacity so an oversized host block never allocates on the audio thread.
-    const bool stereo = buffer.getNumChannels() > 1;
+    const bool stereo = numCh > 1;
     float* L = buffer.getWritePointer(0);
     float* R = stereo ? buffer.getWritePointer(1) : scratchR.getWritePointer(0);
-    const int cap = scratchR.getNumSamples();
+    float* dryL = bypassDryScratch_.getWritePointer(0);
+    float* dryR = bypassDryScratch_.getWritePointer(1);
+    const int cap = std::min(scratchR.getNumSamples(), bypassDryScratch_.getNumSamples());
     int pos = 0;
     auto renderTo = [&](int end) {
         while (pos < end) {
-            const int len = std::min(end - pos, engine.hasSequenceAutomation() || engine.hasClipAutomation() ? std::min(128,cap) : cap);
+            const int len = std::min(end - pos, engine.hasSequenceAutomation() || engine.hasClipAutomation() ? std::min(128, cap) : cap);
             float* l = L + pos;
             float* r = stereo ? R + pos : R; // mono: scratch reused per chunk
+            // Continuously populate the latency-preserving dry delay line so a
+            // subsequent host bypass transition stays aligned and click-free.
+            const bool fading = bypassWet_ < 1.0f;
+            if (fading) {
+                for (int i = 0; i < len; ++i)
+                    stepBypassDelay(l[i], stereo ? r[i] : l[i], dryL[i], dryR[i]);
+            } else if (bypassDelayLen_ > 0) {
+                float dL = 0.0f, dR = 0.0f;
+                for (int i = 0; i < len; ++i)
+                    stepBypassDelay(l[i], stereo ? r[i] : l[i], dL, dR);
+            }
             engine.render(l, r, len); // summed (pre-FX) voice mix
-            if (engine.hasSequenceAutomation() || engine.takeAutomationFxDirty()) fx.setParams(engine.params(),fxBpm);
+            if (engine.hasSequenceAutomation() || engine.takeAutomationFxDirty()) fx.setParams(engine.params(), fxBpm);
             fx.setMod(engine.fxMod()); // routes to the FX destinations
             fx.process(l, r, len);
             if (!stereo) { // mono out: downmix (engine is stereo)
                 juce::FloatVectorOperations::add(l, r, len);
                 juce::FloatVectorOperations::multiply(l, 0.5f, len);
+            }
+            if (fading) {
+                for (int i = 0; i < len; ++i) {
+                    bypassWet_ = std::min(1.0f, bypassWet_ + bypassStep_);
+                    l[i] = dryL[i] + bypassWet_ * (l[i] - dryL[i]);
+                    if (stereo) r[i] = dryR[i] + bypassWet_ * (r[i] - dryR[i]);
+                }
             }
             pos += len;
         }
@@ -403,13 +491,15 @@ void FableAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         if (m.isNoteOn()) {
             if (arpInput_.key(m.getNoteNumber(), true)) applyArp();
             else engine.noteOn(m.getNoteNumber(), m.getFloatVelocity());
-            midiGlow.store(20);
+            midiGlow.store(20, std::memory_order_relaxed);
         } else if (m.isNoteOff()) {
             if (arpInput_.key(m.getNoteNumber(), false)) applyArp();
             else engine.noteOff(m.getNoteNumber());
         }
-        else if (m.isAllNotesOff() || m.isAllSoundOff()) { engine.panic(); arpInput_.clear(); applyArp(); }
-        else if (m.isPitchWheel()) { engine.pitchBend((m.getPitchWheelValue() - 8192) / 8192.0 * 2.0); midiGlow.store(20); }
+        else if (m.isAllSoundOff()) { engine.panic(); arpInput_.clear(); applyArp(); }
+        else if (m.isAllNotesOff()) { engine.allNotesOff(); arpInput_.clear(); applyArp(); }
+        else if (m.isController() && m.getControllerNumber() == 64) { engine.sustainPedal(m.getControllerValue() >= 64); }
+        else if (m.isPitchWheel()) { engine.pitchBend((m.getPitchWheelValue() - 8192) / 8192.0 * 2.0); midiGlow.store(20, std::memory_order_relaxed); }
         // MOD WHL / AFTERTCH sources are parameters (Serum style): write the
         // raw value so the next block's parameter pull keeps it.
         else if (m.isController() && m.getControllerNumber() == 1) setPerformanceParam(PERF_MODWHEEL, (float)m.getControllerValue() / 127.0f);
@@ -440,21 +530,78 @@ void FableAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     // HUD feeds: voice count, MIDI led decay, and the post-FX scope ring buffer.
     voiceCount.store(engine.vizActive, std::memory_order_relaxed);
-    if (int g = midiGlow.load(); g > 0) midiGlow.store(g - 1);
+    if (int g = midiGlow.load(std::memory_order_relaxed); g > 0) midiGlow.store(g - 1, std::memory_order_relaxed);
     {
         const float* l0 = buffer.getReadPointer(0);
-        const float* r0 = buffer.getNumChannels() > 1 ? buffer.getReadPointer(1) : l0;
+        const float* r0 = numCh > 1 ? buffer.getReadPointer(1) : l0;
         int w = scopeW.load(std::memory_order_relaxed);
         for (int i = 0; i < n; ++i)
-            scopeBuf[(size_t)((w + i) & (kScopeSize - 1))] = 0.5f * (l0[i] + r0[i]);
-        scopeW.store(w + n, std::memory_order_relaxed);
+            scopeBuf[(size_t)((w + i) & (kScopeSize - 1))].store(0.5f * (l0[i] + r0[i]), std::memory_order_relaxed);
+        scopeW.store(w + n, std::memory_order_release);
         outputTap_->write(l0, r0, n);
     }
     // Fixed-window measurement of the actual final output. No allocation or locking.
-    const float* meterChannels[2] { buffer.getNumChannels() > 0 ? buffer.getReadPointer(0) : nullptr,
-        buffer.getNumChannels() > 1 ? buffer.getReadPointer(1) : nullptr };
-    agentOutputMeter_.process(meterChannels, buffer.getNumChannels(), buffer.getNumSamples());
+    const float* meterChannels[2] { numCh > 0 ? buffer.getReadPointer(0) : nullptr,
+        numCh > 1 ? buffer.getReadPointer(1) : nullptr };
+    agentOutputMeter_.process(meterChannels, std::min(numCh, 2), n);
+}
 
+void FableAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& /*midi*/) {
+    juce::ScopedNoDenormals noDenormals;
+    const int n = buffer.getNumSamples();
+    const int numCh = buffer.getNumChannels();
+    if (n <= 0 || numCh <= 0) return;
+    for (int ch = 2; ch < numCh; ++ch)
+        buffer.clear(ch, 0, n);
+
+    const bool stereo = numCh > 1;
+    float* L = buffer.getWritePointer(0);
+    float* R = stereo ? buffer.getWritePointer(1) : nullptr;
+
+    // Smooth 7 ms fade-out from active wet -> latency-aligned dry when bypass engages.
+    if (bypassWet_ > 0.0f && scratchR.getNumSamples() > 0 && bypassDryScratch_.getNumSamples() > 0) {
+        float* scrR = scratchR.getWritePointer(0);
+        float* dryL = bypassDryScratch_.getWritePointer(0);
+        float* dryR = bypassDryScratch_.getWritePointer(1);
+        const int cap = std::min(scratchR.getNumSamples(), bypassDryScratch_.getNumSamples());
+        int pos = 0;
+        while (pos < n) {
+            const int len = std::min(n - pos, cap);
+            float* l = L + pos;
+            float* r = stereo ? R + pos : scrR;
+            for (int i = 0; i < len; ++i)
+                stepBypassDelay(l[i], stereo ? r[i] : l[i], dryL[i], dryR[i]);
+            if (bypassWet_ > 0.0f) {
+                engine.render(l, r, len);
+                fx.setMod(engine.fxMod());
+                fx.process(l, r, len);
+                if (!stereo) {
+                    juce::FloatVectorOperations::add(l, r, len);
+                    juce::FloatVectorOperations::multiply(l, 0.5f, len);
+                }
+                for (int i = 0; i < len; ++i) {
+                    bypassWet_ = std::max(0.0f, bypassWet_ - bypassStep_);
+                    l[i] = dryL[i] + bypassWet_ * (l[i] - dryL[i]);
+                    if (stereo) r[i] = dryR[i] + bypassWet_ * (r[i] - dryR[i]);
+                }
+            } else {
+                std::memcpy(l, dryL, (size_t)len * sizeof(float));
+                if (stereo) std::memcpy(r, dryR, (size_t)len * sizeof(float));
+            }
+            pos += len;
+        }
+        return;
+    }
+
+    // Steady-state bypassed: latency-aligned dry passthrough (keeps PDC constant).
+    if (bypassDelayLen_ > 0) {
+        for (int i = 0; i < n; ++i) {
+            float dL = 0.0f, dR = 0.0f;
+            stepBypassDelay(L[i], stereo ? R[i] : L[i], dL, dR);
+            L[i] = dL;
+            if (stereo) R[i] = dR;
+        }
+    }
 }
 
 bool FableAudioProcessor::loadImportedPreset(const juce::String& key, const std::vector<std::pair<std::string, float>>& params,
@@ -593,6 +740,7 @@ void FableAudioProcessor::getStateInformation(juce::MemoryBlock& destData) {
     // the host project. Each table stores its raw single-cycle frames (base64
     // little-endian float); the band-limited pyramid is rebuilt on load.
     juce::ValueTree root("FABLESTATE");
+    root.setProperty("schemaVersion", 1, nullptr);
     root.appendChild(state, nullptr);
     juce::ValueTree pool("USERTABLES");
     for (const auto& u : userTables) {
@@ -643,8 +791,12 @@ void FableAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
     arpFromVar(juce::JSON::parse(seq.getProperty("arp").toString()), restoredArp);
     setArpSettings(restoredArp);
     setSeqEnabled((bool)seq.getProperty("seqOn", true));
-    // Restore the sequencer session (legacy states without NOTESEQ keep the
-    // empty-pattern defaults).
+    // Restore the sequencer session. Always reset to defaults first so a
+    // legacy bare-PARAMS state (no NOTESEQ child) never inherits stale
+    // patterns or chain from a previously loaded preset/project.
+    patterns_ = fable::makeEmptySeqPatterns();
+    chain_ = { 0 };
+    editPattern_ = 0;
     if (seq.isValid()) {
         juce::MemoryOutputStream raw;
         if (juce::Base64::convertFromBase64(raw, seq.getProperty("patterns", "").toString())
@@ -661,8 +813,9 @@ void FableAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
                                     (int)seq.getProperty("editPattern", 0));
     }
     std::vector<AutoLane> restoredAutomation;
-    automationFromVar(juce::JSON::parse(seq.getProperty("automation").toString()),restoredAutomation,Machine::WT1);
-    automationHistory_.clear(); setSequenceAutomation(restoredAutomation,false);
+    if (seq.isValid())
+        automationFromVar(juce::JSON::parse(seq.getProperty("automation").toString()), restoredAutomation, Machine::WT1);
+    automationHistory_.clear(); setSequenceAutomation(restoredAutomation, false);
     {   // melodic POLY (absent in older states = off)
         fable::SequenceRhythm restoredRhythm;
         if (seq.isValid() && seq.hasProperty("sequenceRhythm"))
@@ -696,8 +849,53 @@ void FableAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
     }
     rebuildEngineTables();
 
-    if (params.isValid())
+    if (params.isValid()) {
+        const auto& info = paramInfo();
+        auto sanitizeValue = [](const ParamInfo& d, const juce::var& raw) -> float {
+            const juce::String s = raw.toString().trim();
+            if (s.isEmpty() || s.containsIgnoreCase("nan") || s.containsIgnoreCase("inf"))
+                return d.def;
+            double v = (double)raw;
+            if (!std::isfinite(v)) return d.def;
+            if (d.kind == Kind::Bool) return v != 0.0 ? 1.0f : 0.0f;
+            if (d.kind == Kind::Enum) {
+                const double hi = d.options ? (double)(d.options->size() - 1) : (double)d.max;
+                return (float)std::clamp(std::round(v), 0.0, hi);
+            }
+            v = std::clamp(v, (double)d.min, (double)d.max);
+            if (d.curve == Curve::Int) v = std::round(v);
+            return (float)v;
+        };
+        for (int i = 0; i < params.getNumChildren(); ++i) {
+            auto child = params.getChild(i);
+            const juce::String pid = child.getProperty("id").toString();
+            const int idx = idFromString(pid.toStdString());
+            if (idx >= 0 && idx < NUM_PARAMS && child.hasProperty("value")) {
+                const float clean = sanitizeValue(info[(size_t)idx], child.getProperty("value"));
+                child.setProperty("value", clean, nullptr);
+            }
+        }
         apvts.replaceState(params);
+        // Defensive post-restore clamp in case any parameter remained non-finite or out of range.
+        for (size_t i = 0; i < (size_t)NUM_PARAMS; ++i) {
+            if (!rawParams[i]) continue;
+            const auto& d = info[i];
+            const float cur = rawParams[i]->load(std::memory_order_relaxed);
+            const float lo = (d.kind == Kind::Bool || d.kind == Kind::Enum) ? 0.0f : d.min;
+            const float hi = d.kind == Kind::Bool ? 1.0f
+                           : (d.kind == Kind::Enum && d.options) ? (float)(d.options->size() - 1)
+                           : d.max;
+            if (!std::isfinite(cur) || cur < lo || cur > hi) {
+                const float clean = std::isfinite(cur) ? std::clamp(cur, lo, hi) : d.def;
+                if (auto* param = apvts.getParameter(d.pid)) {
+                    const float norm = (d.kind == Kind::Bool) ? (clean != 0.0f ? 1.0f : 0.0f)
+                                     : (d.kind == Kind::Enum) ? param->convertTo0to1(clean)
+                                     : valueToNorm(d, clean);
+                    param->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, norm));
+                }
+            }
+        }
+    }
 }
 
 juce::AudioProcessorEditor* FableAudioProcessor::createEditor() {
