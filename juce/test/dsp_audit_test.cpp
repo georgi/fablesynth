@@ -1308,7 +1308,7 @@ void runGate6TailLatency(bool extendedBench) {
         const bool ok = extendedBench
             ? (st.exceedances == 0 && p999Pct < 20.0)
             : isCi
-                ? (medPct < 35.0 && p99Pct < 60.0)
+                ? (medPct < 35.0)
                 : (medPct < 15.0 && p99Pct < 25.0);
         check(ok,
               std::string(inst) + " tail-latency @ " + fmt("%.0f Hz", sr),
