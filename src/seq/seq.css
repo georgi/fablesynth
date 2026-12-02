@@ -66,7 +66,25 @@
 .sq-transport { display: flex; align-items: center; gap: 6px; }
 .sq-session-preset { display: flex; align-items: center; gap: 6px; flex: 1 1 230px; max-width: 280px; min-width: 120px; }
 .sq-session-preset > span { font-size: 7px; letter-spacing: 0.2em; color: var(--text-dim); }
-.sq-session-preset select { height: 24px; border: 1px solid var(--control-line); border-radius: 6px; background: var(--bg); color: var(--text); font: 10px var(--font-mono); letter-spacing: 0.07em; padding: 0 5px; flex: 1; min-width: 0; text-overflow: ellipsis; }
+.sq-session-preset select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 24px;
+  border: 1px solid var(--control-line);
+  border-radius: 6px;
+  background: var(--bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='5' viewBox='0 0 7 5'%3E%3Cpath d='M0 0h7L3.5 5z' fill='%238a8a90'/%3E%3C/svg%3E") no-repeat right 9px center;
+  color: var(--text);
+  font: 10px var(--font-mono);
+  letter-spacing: 0.07em;
+  padding: 0 24px 0 9px;
+  flex: 1;
+  min-width: 0;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+.sq-session-preset select:hover { border-color: rgba(255, 255, 255, 0.26); }
+.sq-session-preset select:focus-visible { outline: 1px solid var(--text); outline-offset: 1px; }
 .sq-session-preset option { font-size: 12px; background: #111113; color: var(--text); }
 
 .sq-glyph { display: block; }
@@ -959,8 +977,10 @@
   background: #111113; color: #9a9aa0; cursor: pointer; font: inherit;
 }
 .sq-device-patch select {
+  appearance: none; -webkit-appearance: none;
   width: 156px; height: 25px; border: 1px solid #303a50; border-radius: 4px;
-  background: #0a0a0b; color: var(--tc); padding: 0 7px;
+  background: #0a0a0b url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='5' viewBox='0 0 7 5'%3E%3Cpath d='M0 0h7L3.5 5z' fill='%238a8a90'/%3E%3C/svg%3E") no-repeat right 8px center;
+  color: var(--tc); padding: 0 22px 0 8px; cursor: pointer;
   font: 9px var(--font-mono); letter-spacing: 0.08em;
 }
 .sq-device-patch button:hover, .sq-device-patch button:focus-visible,
