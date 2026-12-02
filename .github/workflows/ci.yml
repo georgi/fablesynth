@@ -38,7 +38,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             name: Linux
-          - os: macos-14
+          - os: macos-latest
             name: macOS
     steps:
       - uses: actions/checkout@v4
