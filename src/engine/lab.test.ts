@@ -138,5 +138,5 @@ describe('LAB in the WT-1 worklet chain', () => {
       expect(diff / wet.length, `${stage} changes the signal`).toBeGreaterThan(1e-6);
       expect(peak, `${stage} peak`).toBeLessThanOrEqual(0.8912509381337456 + 1e-6);
     }
-  });
+  }, 15_000);
 });

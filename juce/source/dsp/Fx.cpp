@@ -802,15 +802,21 @@ float Fx::driveChannel(HalfBandFir& u1, HalfBandFir& u2, HalfBandFir& u3,
     auto stage3 = [&](double b) noexcept {
         double e0, e1;
         u3.interpolate(b, e0, e1);
-        return d3.decimate(shape(e0), shape(e1));
+        const double s0 = shape(e0);
+        const double s1 = shape(e1);
+        return d3.decimate(s0, s1);
     };
     double a0, a1;
     u1.interpolate(x, a0, a1);                       // 2x
     double b00, b01, b10, b11;
     u2.interpolate(a0, b00, b01);                    // 4x
     u2.interpolate(a1, b10, b11);
-    const double c0 = d2.decimate(stage3(b00), stage3(b01));
-    const double c1 = d2.decimate(stage3(b10), stage3(b11));
+    const double d00 = stage3(b00);
+    const double d01 = stage3(b01);
+    const double c0 = d2.decimate(d00, d01);
+    const double d10 = stage3(b10);
+    const double d11 = stage3(b11);
+    const double c1 = d2.decimate(d10, d11);
     return (float)d1.decimate(c0, c1);
 }
 

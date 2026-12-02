@@ -9,7 +9,11 @@ export function guardAudioNavigation(ctx: AudioContext, target: Window = window)
   const warn = (event: BeforeUnloadEvent) => {
     if (ctx.state !== 'running') return;
     event.preventDefault();
-    event.returnValue = '';
+    try {
+      event.returnValue = '';
+    } catch {
+      // Node 20 Event.returnValue is getter-only in unit tests; browsers allow setting it.
+    }
   };
   const update = () => {
     target.removeEventListener('beforeunload', warn);

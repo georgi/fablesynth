@@ -280,15 +280,21 @@ double DrumFx::driveChannel(HalfBandFir& u1, HalfBandFir& u2, HalfBandFir& u3,
     auto stage3 = [&](double b) noexcept {
         double e0, e1;
         u3.interpolate(b, e0, e1);
-        return d3.decimate(shape(e0), shape(e1));
+        const double s0 = shape(e0);
+        const double s1 = shape(e1);
+        return d3.decimate(s0, s1);
     };
     double a0, a1;
     u1.interpolate(x, a0, a1);
     double b0, b1;
     u2.interpolate(a0, b0, b1);
-    const double c0 = d2.decimate(stage3(b0), stage3(b1));
+    const double d00 = stage3(b0);
+    const double d01 = stage3(b1);
+    const double c0 = d2.decimate(d00, d01);
     u2.interpolate(a1, b0, b1);
-    const double c1 = d2.decimate(stage3(b0), stage3(b1));
+    const double d10 = stage3(b0);
+    const double d11 = stage3(b1);
+    const double c1 = d2.decimate(d10, d11);
     return d1.decimate(c0, c1);        // keeps the base-rate phase
 }
 
