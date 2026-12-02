@@ -160,7 +160,7 @@ static std::vector<float> renderMain(DrumEngine& e, int n) {
 // drive stage in the signal path; both checks run through the real engine.
 static std::vector<float> renderDriveTone(double sr, int table, int ftype, float cut, float drive,
                                           float level, double f0) {
-    DrumEngine e; e.prepare(sr); e.setTables(allTables());
+    auto _de3 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de3; e.prepare(sr); e.setTables(allTables());
     auto p = defaultDrumParams();
     auto S = [&](int f, float v) { p[dpid(0, f)] = v; };
     S(DP_OSCA_TABLE, (float)table); S(DP_OSCA_POS, table == 4 ? 0.8f : 0.5f);
@@ -223,7 +223,7 @@ static void checkDrumTableLifetime() {
                 freedOnAudio |= inRender; ++frees; delete p;
             });
         };
-        DrumEngine e; e.prepare(48000);
+        auto _de4 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de4; e.prepare(48000);
         auto params = defaultDrumParams();
         params[dpid(0, DP_AENV_ATT)] = 0;
         params[dpid(0, DP_AENV_HOLD)] = 2;
@@ -276,7 +276,7 @@ static void checkDrumMipSafety() {
     params[dpid(0, DP_AENV_HOLD)] = 10;
     auto tune = [](double freq) { return (float)(69 + 12 * std::log2(freq / 440.0) - DR_BASE_NOTE); };
     for (double freq : {2700.0, 2999.0, 3010.0, 3500.0, 5000.0}) {
-        DrumEngine e; e.prepare(48000); e.setTables({t});
+        auto _de5 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de5; e.prepare(48000); e.setTables({t});
         params[dpid(0, DP_OSCA_TUNE)] = tune(freq);
         e.setParams(params); e.trigger(0, 1);
         const auto out = renderMain(e, 4096);
@@ -285,7 +285,7 @@ static void checkDrumMipSafety() {
     }
     // Rapid up/down ramps through several mips retain phase continuity and
     // recover the safe fine table on the downward return.
-    DrumEngine e; e.prepare(48000); e.setTables({t});
+    auto _de6 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de6; e.prepare(48000); e.setTables({t});
     params[dpid(0, DP_OSCA_TUNE)] = tune(2700);
     e.setParams(params); e.trigger(0, 1);
     auto before = renderMain(e, 1024);
@@ -431,7 +431,7 @@ static void checkDrumSampleAlias() {
                 S(f, 0);
                 p[(size_t)dgfx(f)] = 0;
             }
-            DrumEngine e;
+            auto _de7 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de7;
             e.prepare(sr);
             e.setTables(allTables());
             e.setParams(p);
@@ -544,7 +544,7 @@ int main() {
 
     printf("\n== 3. DrumEngine voice path ==\n");
     {
-        DrumEngine eng; eng.prepare(48000);
+        auto _de8 = std::make_unique<DrumEngine>(); DrumEngine& eng = *_de8; eng.prepare(48000);
         eng.setTables(allTables());
 
         // silence without a trigger
@@ -622,7 +622,7 @@ int main() {
 
         // fixed-Hz ring carrier creates a substantially different, finite
         // sideband spectrum while the default MIX=0 path remains dry.
-        DrumEngine dryRing, wetRing;
+        auto _de1a = std::make_unique<DrumEngine>(), _de1b = std::make_unique<DrumEngine>(); DrumEngine &dryRing = *_de1a, &wetRing = *_de1b;
         dryRing.prepare(48000); wetRing.prepare(48000);
         dryRing.setTables(allTables()); wetRing.setTables(allTables());
         wetRing.setParam(dpid(0, DP_RING_FREQ), 731.0f);
@@ -649,7 +649,7 @@ int main() {
     }
     {
         // determinism: two identical engines produce identical output (seeded Rng)
-        DrumEngine e1, e2; e1.prepare(48000); e2.prepare(48000);
+        auto _de2a = std::make_unique<DrumEngine>(), _de2b = std::make_unique<DrumEngine>(); DrumEngine &e1 = *_de2a, &e2 = *_de2b; e1.prepare(48000); e2.prepare(48000);
         e1.setTables(allTables()); e2.setTables(allTables());
         e1.trigger(0, 1); e2.trigger(0, 1);
         auto o1 = renderMain(e1, 12000), o2 = renderMain(e2, 12000);
@@ -659,7 +659,7 @@ int main() {
     }
     {
         // NaN/denormal scan: all 16 pads at once, 2 s, every bus finite + bounded
-        DrumEngine ne; ne.prepare(48000); ne.setTables(allTables());
+        auto _de9 = std::make_unique<DrumEngine>(); DrumEngine& ne = *_de9; ne.prepare(48000); ne.setTables(allTables());
         for (int i = 0; i < DR_NPADS; i++) ne.trigger(i, 1.0f);
         check(ne.consumeHits() == 0xFFFFu, "all 16 hit flags set");
         auto bufs = renderBuses(ne, 96000);
@@ -669,7 +669,7 @@ int main() {
     }
     {
         // anti-aliasing: GRIT (worst case) at +24 st, no filter/noise -> mips wired
-        DrumEngine ae; ae.prepare(48000); ae.setTables(allTables());
+        auto _de10 = std::make_unique<DrumEngine>(); DrumEngine& ae = *_de10; ae.prepare(48000); ae.setTables(allTables());
         ae.setParam(dpid(0, DP_OSCA_TABLE), 3.0f);    // GRIT
         ae.setParam(dpid(0, DP_OSCA_TUNE), 24.0f);
         ae.setParam(dpid(0, DP_OSCA_DETUNE), 0.0f);
@@ -707,7 +707,7 @@ int main() {
         activeGroupFx[(size_t)dgfx(DP_FXDRIVE_AMT)] = 1;
 
         auto run = [&](const DrumParamArray& params) {
-            DrumEngine e; e.prepare(48000); e.enablePadFx(true);
+            auto _de11 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de11; e.prepare(48000); e.enablePadFx(true);
             e.setTables(allTables()); e.setParams(params); e.trigger(0, 1.0f);
             return renderMain(e, 4096);
         };
@@ -730,7 +730,7 @@ int main() {
             for (int field : { DP_FXCOMP_ON, DP_FXOTT_ON, DP_FXDRIVE_ON, DP_FXCHORUS_ON, DP_FXDELAY_ON, DP_FXREVERB_ON })
                 clean[(size_t)(pad < 0 ? dgfx(field) : dpid(pad, field))] = 0;
         const auto run = [&](const DrumParamArray& params) {
-            DrumEngine e; e.prepare(48000); e.enablePadFx(true);
+            auto _de12 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de12; e.prepare(48000); e.enablePadFx(true);
             e.setTables(allTables()); e.setParams(params); e.trigger(0, 0.4f);
             return renderMain(e, 8192);
         };
@@ -758,7 +758,7 @@ int main() {
     printf("\n== 4. Sequencer ==\n");
     {
         // timing: bpm 120 @ 48k -> 6000-sample steps; pad0 on steps 0 (accent) and 4
-        DrumEngine se; se.prepare(48000); se.setTables(allTables());
+        auto _de13 = std::make_unique<DrumEngine>(); DrumEngine& se = *_de13; se.prepare(48000); se.setTables(allTables());
         std::vector<uint8_t> pats(DR_NPATTERNS * DR_NPADS * DR_STEPS, 0);
         auto pidx = [](int pat, int padI, int step) {
             return pat * DR_NPADS * DR_STEPS + padI * DR_STEPS + step;
@@ -835,7 +835,7 @@ int main() {
         se.stop();
     }
     {
-        DrumEngine pe; pe.prepare(48000); pe.setTables(allTables());
+        auto _de14 = std::make_unique<DrumEngine>(); DrumEngine& pe = *_de14; pe.prepare(48000); pe.setTables(allTables());
         std::vector<uint8_t> pats(1024, 0); pats[1] = 1;
         pe.setPatterns(pats.data(), (int)pats.size()); pe.setParam(DG_SEQ_BPM, 120);
         pe.play(); renderMain(pe, 7040); check(pe.consumeHits() == 1, "ordinary slot fires before swing edit");
@@ -848,7 +848,7 @@ int main() {
     }
     {
         auto run = [&](bool poly) {
-            DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParam(DG_SEQ_BPM, 120);
+            auto _de15 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de15; e.prepare(48000); e.setTables(allTables()); e.setParam(DG_SEQ_BPM, 120);
             e.setParam(dpid(0, DP_CHOKE), 1); e.setParam(dpid(1, DP_CHOKE), 1);
             std::vector<uint8_t> pats(1024, 0); pats[0] = 1; pats[16] = 1;
             e.setPatterns(pats.data(), (int)pats.size());
@@ -860,7 +860,7 @@ int main() {
         check(run(false) == run(true), "coincident POLY and ordinary choke hits match ascending pad order");
     }
     {
-        DrumEngine micro; micro.prepare(48000); micro.setTables(allTables());
+        auto _de16 = std::make_unique<DrumEngine>(); DrumEngine& micro = *_de16; micro.prepare(48000); micro.setTables(allTables());
         std::vector<uint8_t> pats(1024, 0); pats[1] = 1; pats[256] = 1;
         micro.setPatterns(pats.data(), (int)pats.size()); const int chain[] = {0, 1}; micro.setChain(chain, 2);
         micro.setParam(DG_SEQ_BPM, 120); micro.setParam(DG_MASTER_SWING, 0);
@@ -875,7 +875,7 @@ int main() {
     }
     {
         // A byte-only sequence update must not rewind an active POLY clock.
-        DrumEngine pe; pe.prepare(48000); pe.setTables(allTables());
+        auto _de17 = std::make_unique<DrumEngine>(); DrumEngine& pe = *_de17; pe.prepare(48000); pe.setTables(allTables());
         std::vector<uint8_t> pats(DR_NPATTERNS * DR_NPADS * DR_STEPS, 0);
         auto pidx = [](int pat, int padI, int step) {
             return pat * DR_NPADS * DR_STEPS + padI * DR_STEPS + step;
@@ -905,7 +905,7 @@ int main() {
     {
         // A live tempo change keeps the current event at the transport frame
         // and only changes the spacing of future POLY events.
-        DrumEngine te; te.prepare(48000); te.setTables(allTables());
+        auto _de18 = std::make_unique<DrumEngine>(); DrumEngine& te = *_de18; te.prepare(48000); te.setTables(allTables());
         std::vector<uint8_t> pats(DR_NPATTERNS * DR_NPADS * DR_STEPS, 0);
         auto pidx = [](int pat, int padI, int step) {
             return pat * DR_NPADS * DR_STEPS + padI * DR_STEPS + step;
@@ -940,7 +940,7 @@ int main() {
         // The odd swung event is 0.2 samples before this render boundary but
         // rounds onto it. nextEvent() has already advanced its cursor, so a
         // tempo edit must remap the cached event rather than discard it.
-        DrumEngine te; te.prepare(48000); te.setTables(allTables());
+        auto _de19 = std::make_unique<DrumEngine>(); DrumEngine& te = *_de19; te.prepare(48000); te.setTables(allTables());
         std::vector<uint8_t> pats(DR_NPATTERNS * DR_NPADS * DR_STEPS, 0);
         auto pidx = [](int pat, int padI, int step) {
             return pat * DR_NPADS * DR_STEPS + padI * DR_STEPS + step;
@@ -967,7 +967,7 @@ int main() {
         // A previous live retime leaves a non-zero scheduler anchor. Restart
         // must establish a fresh sample-zero anchor so POLY and ordinary lanes
         // both fire their first step at the new transport origin.
-        DrumEngine re; re.prepare(48000); re.setTables(allTables());
+        auto _de20 = std::make_unique<DrumEngine>(); DrumEngine& re = *_de20; re.prepare(48000); re.setTables(allTables());
         std::vector<uint8_t> pats(DR_NPATTERNS * DR_NPADS * DR_STEPS, 0);
         auto pidx = [](int pat, int padI, int step) {
             return pat * DR_NPADS * DR_STEPS + padI * DR_STEPS + step;
@@ -1003,7 +1003,7 @@ int main() {
     {
         // Change both controls between steps. The ordinary clock's remaining
         // samples must be rescheduled to the same new swung beat as POLY.
-        DrumEngine me; me.prepare(48000); me.setTables(allTables());
+        auto _de21 = std::make_unique<DrumEngine>(); DrumEngine& me = *_de21; me.prepare(48000); me.setTables(allTables());
         std::vector<uint8_t> pats(DR_NPATTERNS * DR_NPADS * DR_STEPS, 0);
         auto pidx = [](int pat, int padI, int step) {
             return pat * DR_NPADS * DR_STEPS + padI * DR_STEPS + step;
@@ -1039,7 +1039,7 @@ int main() {
     }
     {
         // multi-out: pad 0 routed to AUX 2 lands on bus 2 only; MAIN stays silent
-        DrumEngine me; me.prepare(48000); me.setTables(allTables());
+        auto _de22 = std::make_unique<DrumEngine>(); DrumEngine& me = *_de22; me.prepare(48000); me.setTables(allTables());
         me.setParam(dpid(0, DP_OUT), 2.0f);
         me.trigger(0, 1.0f);
         auto bufs = renderBuses(me, 12000);
@@ -1058,7 +1058,7 @@ int main() {
     {
         // Host-locked mode: setHostTransport(ppq, bpm, playing) per block drives
         // the sequencer from song position — the internal play() is not used.
-        DrumEngine he; he.prepare(48000); he.setTables(allTables());
+        auto _de23 = std::make_unique<DrumEngine>(); DrumEngine& he = *_de23; he.prepare(48000); he.setTables(allTables());
         std::vector<uint8_t> pats(DR_NPATTERNS * DR_NPADS * DR_STEPS, 0);
         auto pidx = [](int pat, int padI, int step) {
             return pat * DR_NPADS * DR_STEPS + padI * DR_STEPS + step;
@@ -1351,7 +1351,7 @@ int main() {
         // the trigger point is a zero crossing, which hides the very cut this
         // test is looking for.
         p[(size_t)dpid(0, DP_OSCA_PHASE)] = 0.25f;
-        DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
+        auto _de24 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de24; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
         e.trigger(0, 1.0f);
         auto before = renderMain(e, 12000);          // 0.25 s: attack done, holding
         e.trigger(0, 1.0f);                          // retrigger
@@ -1378,7 +1378,7 @@ int main() {
         p[(size_t)dpid(0, DP_OSCA_PHASE)] = 0.25f;
         p[(size_t)dpid(0, DP_OSCA_TUNE)] = -24.0f;
         auto collide = [&](bool third) {
-            DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
+            auto _de25 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de25; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
             e.trigger(0, 1.0f);
             auto join = renderMain(e, 12000);            // 0.25 s: holding
             join.erase(join.begin(), join.end() - 8);
@@ -1397,7 +1397,7 @@ int main() {
 
         // Normal retriggers (30 ms and 250 ms apart) never use the collision
         // fade slot: FNV-1a over the float bits, pinned before it was added.
-        DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
+        auto _de26 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de26; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
         uint32_t h = 0x811c9dc5u;
         for (int n : {12000, 1440, 240}) {
             e.trigger(0, 1.0f);
@@ -1422,7 +1422,7 @@ int main() {
         p[(size_t)dpid(0, DP_AENV_DEC)] = 0.2f;
         p[(size_t)dpid(0, DP_AENV_CURVE)] = 1.0f;
         p[(size_t)dpid(0, DP_FLT_ON)] = 0;
-        DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
+        auto _de27 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de27; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
         e.trigger(0, 1.0f);
         auto v = renderMain(e, 24000);
         const int endAt = (int)((0.005 + 0.2) * 48000);
@@ -1444,7 +1444,7 @@ int main() {
         p[(size_t)dpid(0, DP_FLT_ON)] = 1;
         p[(size_t)dpid(0, DP_FLT_TYPE)] = 0;      // LP12
         p[(size_t)dpid(0, DP_FLT_CUT)] = 800.0f;
-        DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
+        auto _de28 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de28; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
         e.trigger(0, 1.0f);
         auto before = renderMain(e, 12000);
         e.setParam(dpid(0, DP_FLT_TYPE), 2.0f);   // -> BP
@@ -1476,7 +1476,7 @@ int main() {
         p[(size_t)dpid(0, DP_AENV_HOLD)] = 2.0f;
         p[(size_t)dpid(0, DP_AENV_DEC)] = 1.0f;
         p[(size_t)dpid(0, DP_FLT_ON)] = 0;
-        DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
+        auto _de29 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de29; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
         e.trigger(0, 1.0f);
         auto v = renderMain(e, 48000);
         // The layer stops after (end - start) source samples at this read rate.
@@ -1504,7 +1504,7 @@ int main() {
             p[(size_t)dpid(i, DP_FXCOMP_GAIN)] = 12.0f;    // push the bus hard
             p[(size_t)dpid(i, DP_FXREVERB_ON)] = 1.0f;
         }
-        DrumEngine e; e.prepare(48000); e.enablePadFx(true);
+        auto _de30 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de30; e.prepare(48000); e.enablePadFx(true);
         e.setTables(allTables()); e.setParams(p);
         std::vector<float> mainL, mainR;
         for (int rep = 0; rep < 8; rep++) {
@@ -1561,7 +1561,7 @@ int main() {
             p[(size_t)dpid(0, DP_FLT_TYPE)] = 0.0f;         // LP12
             p[(size_t)dpid(0, DP_FLT_RES)] = 0.9f;          // a resonant peak makes a step loud
             p[(size_t)dpid(0, DP_FLT_CUT)] = 400.0f;
-            DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
+            auto _de31 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de31; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
             e.trigger(0, 1.0f);
             std::vector<float> out;
             for (int b = 0; b < blocks; b++) {
@@ -1643,7 +1643,7 @@ int main() {
             p[(size_t)dpid(0, DP_OSCA_TABLE)] = (float)fromTable;
             double worst = 0, baseAt = 1;
             for (int k = 0; k < 24; k++) {
-                DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
+                auto _de32 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de32; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
                 e.trigger(0, 1.0f);
                 auto before = renderMain(e, 12000 + k * 16);   // one sub-block apart
                 e.setParam(dpid(0, DP_OSCA_TABLE), (float)toTable);
@@ -1675,7 +1675,7 @@ int main() {
         p[(size_t)dpid(0, DP_PENV_AMT)] = 0.0f;
         double worst = 0;
         for (int k = 0; k < 24; k++) {
-            DrumEngine e; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
+            auto _de33 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de33; e.prepare(48000); e.setTables(allTables()); e.setParams(p);
             e.trigger(0, 1.0f);
             auto before = renderMain(e, 6000 + k * 16);
             e.setParam(dpid(0, DP_OSCB_TABLE), 0.0f);   // -> 808BD alt
@@ -1717,7 +1717,7 @@ int main() {
         std::atomic<bool> audioIdSet{false};
         std::thread::id audioId;
 
-        DrumEngine e; e.prepare(48000);
+        auto _de34 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de34; e.prepare(48000);
         e.setTables({TablePtr(makeTinyTable(0))});
         auto p = defaultDrumParams();
         p[(size_t)dpid(0, DP_OSCA_TABLE)] = 0.0f;
@@ -1774,7 +1774,7 @@ int main() {
         // up. drainRetiredTables short-circuits on an even (quiescent) epoch.
         std::atomic<int> alive{0};
         {
-            DrumEngine e; e.prepare(48000);
+            auto _de35 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de35; e.prepare(48000);
             for (int iter = 0; iter < 200; iter++) {
                 auto* g = new GeneratedTable();
                 g->name = "J3idle"; g->frames = 1; g->mips = 1; g->size = SIZE;
@@ -1810,7 +1810,7 @@ int main() {
         p[(size_t)dpid(0, DP_AENV_ATT)] = 0.001f;
         p[(size_t)dpid(0, DP_AENV_HOLD)] = 0.01f;
         p[(size_t)dpid(0, DP_AENV_DEC)] = 0.01f;       // 20 ms of input, then silence
-        DrumEngine e; e.prepare(48000); e.enablePadFx(true);
+        auto _de36 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de36; e.prepare(48000); e.enablePadFx(true);
         e.setTables(allTables()); e.setParams(p);
         e.trigger(0, 1.0f);
         std::vector<double> win;
@@ -1852,7 +1852,7 @@ int main() {
         p[(size_t)dpid(0, DP_AENV_ATT)] = 0.05f;
         p[(size_t)dpid(0, DP_AENV_HOLD)] = 0.2f;
         p[(size_t)dpid(0, DP_AENV_DEC)] = 0.2f;
-        DrumEngine e; e.prepare(48000); e.enablePadFx(true);
+        auto _de37 = std::make_unique<DrumEngine>(); DrumEngine& e = *_de37; e.prepare(48000); e.enablePadFx(true);
         e.setTables(allTables()); e.setParams(p);
         e.trigger(0, 1.0f);
         auto first = renderMain(e, 48000);            // hit, then 1 s to settle
@@ -2058,7 +2058,7 @@ int main() {
         // This catches valid-but-useless combinations such as a silent table,
         // closed filter, or zero level that range validation cannot detect.
         for (const auto& kit : kits) {
-            DrumEngine smoke; smoke.prepare(48000); smoke.setTables(allTables());
+            auto _de38 = std::make_unique<DrumEngine>(); DrumEngine& smoke = *_de38; smoke.prepare(48000); smoke.setTables(allTables());
             smoke.setParams(applyKit(kit));
             smoke.trigger(0, 1.0f);
             const auto hit = renderMain(smoke, 12000);
@@ -2067,7 +2067,7 @@ int main() {
         }
 
         // End to end: TR-VOID into a DrumEngine, one bar of audio on MAIN.
-        DrumEngine ke; ke.prepare(48000); ke.setTables(allTables());
+        auto _de39 = std::make_unique<DrumEngine>(); DrumEngine& ke = *_de39; ke.prepare(48000); ke.setTables(allTables());
         ke.setParams(tv);
         ke.setPatterns(kits[0].patterns.data(), (int)kits[0].patterns.size());
         ke.setChain(kits[0].chain.data(), (int)kits[0].chain.size());
@@ -2203,7 +2203,7 @@ int main() {
             p[(size_t)dpid(0, DP_LVL)] = 1.0f;
             p[(size_t)dpid(0, DP_OSCA_LEVEL)] = 1.0f;
             p[(size_t)dpid(0, DP_AENV_DEC)] = 1.0f;
-            DrumEngine local;
+            auto _de40 = std::make_unique<DrumEngine>(); DrumEngine& local = *_de40;
             DrumEngine& e = keep ? *keep : local;
             e.prepare(48000); e.enablePadFx(true); e.setTables(allTables()); e.setParams(p);
             e.setPadCapture(capture);
