@@ -361,3 +361,7 @@ src/seq/model.ts                 pure launcher rules + pattern-byte previews
 src/seq/components/              top bar, track heads, scene rows, clip cells,
                                  now-playing footer, SUM scope, VU meters
 ```
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).

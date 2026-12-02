@@ -1,6 +1,7 @@
 {
   "name": "fablesynth",
   "version": "1.4.0",
+  "license": "AGPL-3.0-only",
   "description": "A Serum-style wavetable synthesizer that runs entirely in the browser.",
   "type": "module",
   "scripts": {
