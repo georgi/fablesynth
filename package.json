@@ -26,6 +26,10 @@
     "patterns:generate": "node scripts/generate-pattern-library.mjs",
     "patterns:check": "node scripts/generate-pattern-library.mjs --check",
     "wasm:bass": "bash scripts/build-bass-wasm.sh",
+    "wasm:drum": "bash scripts/build-drum-wasm.sh",
+    "wasm:wt": "bash scripts/build-wt-wasm.sh",
+    "wasm:master": "bash scripts/build-master-wasm.sh",
+    "wasm:all": "npm run wasm:bass && npm run wasm:drum && npm run wasm:wt && npm run wasm:master",
     "kits:levels": "KIT_LEVELS=write vitest run src/drum/kitLevels.generate.test.ts",
     "kits:levels:check": "KIT_LEVELS=check vitest run src/drum/kitLevels.generate.test.ts"
   },

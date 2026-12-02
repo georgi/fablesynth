@@ -348,7 +348,7 @@ void Engine::prepare(double sampleRate) {
     gLfo3_.reset(); gLfo4_.reset();
     for (int i = 0; i < 4; i++) { lfoShapePrev_[i] = -1; lfoXfRemain_[i] = 0; lfoXfLen_[i] = 0; }
     sustain_ = false; heldN_ = 0; bend_ = 0; lastPitch_ = 60; clock_ = 0;
-    seqOffCount_ = 0; seqOnCount_ = 0; seqLastNote_ = -1;
+    seqOffCount_ = 0; seqOnCount_ = 0; seqLastNote_ = -1; stepEventCount_ = 0;
     // No automation ramp across a re-prepare. Which array is the source of
     // truth depends on the path in use: paramTargets() for a host-automated
     // plugin, params()/setParams() for a preset load or the offline harness.
@@ -388,7 +388,7 @@ void Engine::reset() noexcept {
     gLfo3_.reset(); gLfo4_.reset();
     for (int i = 0; i < 4; i++) { lfoShapePrev_[i] = -1; lfoXfRemain_[i] = 0; lfoXfLen_[i] = 0; }
     sustain_ = false; heldN_ = 0; bend_ = 0; lastPitch_ = 60; clock_ = 0;
-    seqOffCount_ = 0; seqOnCount_ = 0; seqLastNote_ = -1;
+    seqOffCount_ = 0; seqOnCount_ = 0; seqLastNote_ = -1; stepEventCount_ = 0;
     fxMod_.fill(0.0);
     for (double& g : gRate_) g = 1.0;
     vizCut[0] = vizCut[1] = -1; vizA = vizB = -1; vizActive = 0; vizModAny = false;
@@ -736,6 +736,7 @@ void Engine::polyFire(double bpm) noexcept {
     seqChainPos_ = 0;                          // POLY plays bar one
     const double sw = std::min(1.0, std::max(0.0, (double)p_[SEQ_SWING]));
     seqToNext_ += polyFrame(seqRhythm_, k + 1, dur, sw) - polyFrame(seqRhythm_, k, dur, sw);
+    pushStepEvent(seqStep_, 0);
 }
 
 void Engine::seqStop() noexcept {
@@ -910,7 +911,9 @@ void Engine::seqFire() noexcept {
     if (arp_.enabled) {
         const int s = (seqStep_ + 1) % arp_.length;
         const double interval = 60.0 / bpm * arp_.rate * sr_ * (1 + (s % 2 ? -1 : 1) * std::clamp((double)p_[SEQ_SWING], 0.0, 1.0) * SEQ_SWING_MAX);
-        arpFire(arp_, s, interval); seqStep_ = s; seqChainPos_ = 0; seqToNext_ += interval; return;
+        arpFire(arp_, s, interval); seqStep_ = s; seqChainPos_ = 0; seqToNext_ += interval;
+        pushStepEvent(s, 0);
+        return;
     }
     if (seqRhythm_.enabled) { polyFire(bpm); return; }
     const double dur = (60.0 / bpm / 4.0) * sr_;
@@ -923,6 +926,7 @@ void Engine::seqFire() noexcept {
     const int pat = seqChain_[(size_t)seqChainPos_];
     const int patNext = seqChain_[(size_t)((seqChainPos_ + 1) % seqChainLen_)];
     seqFireAt(s, pat, patNext, dur);
+    pushStepEvent(s, pat);
     const double offNow = (s % 2 == 1) ? swing * SEQ_SWING_MAX * dur : 0.0;
     const int sNext = (s + 1) % SEQ_STEPS;
     const double offNext = (sNext % 2 == 1) ? swing * SEQ_SWING_MAX * dur : 0.0;

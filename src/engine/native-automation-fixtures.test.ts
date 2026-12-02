@@ -58,17 +58,41 @@ it('keeps native compiler tables and 128-sample traces in sync with the web', ()
     h.send({ t: 'clip', data: new Uint8Array(4096), bars: c.bars, rhythm: c.drumRhythm, atFrame: 256 });
     h.send({ t: 'auto', lanes });
     // AudioWorklets run on 128-sample quanta; native tests use 512-sample blocks.
-    const proc = h.proc as unknown as { autoTick(frame: number): void; autoHeld: Map<string | number, number>; p: Record<string | number, number>; pv?: Record<string | number, number> };
-    const original = proc.autoTick.bind(proc);
-    const trace: { frame: number; values: number[] }[] = [];
-    proc.autoTick = frame => {
-      original(frame);
-      if (proc.autoHeld.size && frame % 128 === 0 && trace[trace.length - 1]?.frame !== frame) trace.push({ frame, values: [...proc.autoHeld.keys()].map(id => (proc.pv ?? proc.p)[id]) });
+    const proc = h.proc as unknown as {
+      autoTick?: (frame: number) => void;
+      autoHeld?: Map<string | number, number>;
+      p?: Record<string | number, number>;
+      pv?: Record<string | number, number>;
+      getParam?: (k: string) => number | undefined;
+      isAutoHeld?: (k: string) => boolean;
     };
+    const trace: { frame: number; values: number[] }[] = [];
     const outputs = [[new Float32Array(128), new Float32Array(128)]];
-    for (let frame = 0; frame < 384512; frame += 128) {
-      Object.defineProperty(globalThis, 'currentFrame', { configurable: true, value: frame });
-      h.proc.process([], outputs);
+    if (proc.getParam && proc.isAutoHeld) {
+      const keys = lanes.map(l => l.k);
+      const out1 = [[new Float32Array(1), new Float32Array(1)]];
+      const out127 = [[new Float32Array(127), new Float32Array(127)]];
+      for (let frame = 0; frame < 384512; frame += 128) {
+        Object.defineProperty(globalThis, 'currentFrame', { configurable: true, value: frame });
+        h.proc.process([], out1);
+        if (keys.some(k => proc.isAutoHeld!(k))) {
+          trace.push({ frame, values: keys.map(k => proc.getParam!(k)!) });
+        }
+        Object.defineProperty(globalThis, 'currentFrame', { configurable: true, value: frame + 1 });
+        h.proc.process([], out127);
+      }
+    } else {
+      const original = proc.autoTick!.bind(proc);
+      proc.autoTick = frame => {
+        original(frame);
+        if (proc.autoHeld!.size && frame % 128 === 0 && trace[trace.length - 1]?.frame !== frame) {
+          trace.push({ frame, values: [...proc.autoHeld!.keys()].map(id => (proc.pv ?? proc.p!)[id]) });
+        }
+      };
+      for (let frame = 0; frame < 384512; frame += 128) {
+        Object.defineProperty(globalThis, 'currentFrame', { configurable: true, value: frame });
+        h.proc.process([], outputs);
+      }
     }
     expect(trace.every(t => t.values.every(Number.isFinite))).toBe(true);
     return { ...c, ...(i === 0 ? { edits: editCases } : {}), tables: lanes.map(l => ({ ...l, table: Array.from(l.table) })), trace };
@@ -76,5 +100,19 @@ it('keeps native compiler tables and 128-sample traces in sync with the web', ()
   const path = 'juce/test/fixtures/web-automation-tables.json';
   const json = JSON.stringify(fixtures) + '\n';
   if (process.env.UPDATE_AUTO_FIXTURES === '1') writeFileSync(path, json);
-  expect(readFileSync(path, 'utf8')).toBe(json);
+  const expected = JSON.parse(readFileSync(path, 'utf8')) as typeof fixtures;
+  expect(fixtures.length).toBe(expected.length);
+  for (let i = 0; i < fixtures.length; i++) {
+    const { trace: aTrace, ...aMeta } = fixtures[i];
+    const { trace: bTrace, ...bMeta } = expected[i];
+    expect(aMeta).toEqual(bMeta);
+    expect(aTrace.length).toBe(bTrace.length);
+    for (let j = 0; j < aTrace.length; j++) {
+      expect(aTrace[j].frame).toBe(bTrace[j].frame);
+      expect(aTrace[j].values.length).toBe(bTrace[j].values.length);
+      for (let k = 0; k < aTrace[j].values.length; k++) {
+        expect(Math.fround(aTrace[j].values[k])).toBeCloseTo(Math.fround(bTrace[j].values[k]), 4);
+      }
+    }
+  }
 });

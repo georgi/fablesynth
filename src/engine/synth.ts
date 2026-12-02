@@ -12,11 +12,10 @@ import type { SequenceRhythm } from '../shared/sequenceRhythm';
 import { guardAudioNavigation } from '../shared/audioNavigationGuard';
 import { generateTables, type GeneratedTable } from './wavetables';
 import { defaultParams, type ParamValues } from '../params';
-// The DSP core runs in the audio render thread. `?url` makes Vite copy it
-// verbatim and hand us the served URL for `audioWorklet.addModule`.
-import workletUrl from './worklet.js?url';
-import ottWorkletUrl from './ott-worklet.js?url';
-import labWorkletUrl from './lab-worklet.js?url';
+// The DSP core runs in the audio render thread as compiled C++ WebAssembly
+// (`juce/source/dsp` -> `wasm/wt1.wasm`), hosted by `worklet-wt-wasm.js`.
+import workletUrl from './worklet-wt-wasm.js?url';
+import wasmUrl from './wasm/wt1.wasm?url';
 import type { DynamicsMessage } from './dynamics';
 import type { EchoMessage } from './echo';
 import type { ReverbMessage } from './reverb';
@@ -151,9 +150,13 @@ export class SynthEngine {
     const ctx = opts.ctx ?? new Ctor({ latencyHint: 'interactive' });
     this.ctx = ctx;
     this.output = opts.output ?? null;
-    await ctx.audioWorklet.addModule(ottWorkletUrl);
-    await ctx.audioWorklet.addModule(labWorkletUrl);
-    await ctx.audioWorklet.addModule(workletUrl);
+    const [, wasmBytes] = await Promise.all([
+      ctx.audioWorklet.addModule(workletUrl),
+      fetch(wasmUrl).then((r) => {
+        if (!r.ok) throw new Error(`Failed to fetch WT-1 WASM (${r.status})`);
+        return r.arrayBuffer();
+      }),
+    ]);
 
     this.procTables = generateTables();
     this.refreshViz();
@@ -177,7 +180,7 @@ export class SynthEngine {
       else if (e.data.t === 'echo') this.echoListeners.forEach(listener => listener(e.data as EchoMessage));
       else if (e.data.t === 'reverb') this.reverbListeners.forEach(listener => listener(e.data as ReverbMessage));
     };
-    this.node.port.postMessage({ t: 'init', params: this.params });
+    this.node.port.postMessage({ t: 'init', params: this.params, wasm: wasmBytes }, [wasmBytes]);
     this.ready = true;
     guardAudioNavigation(ctx);
     if (this.dynamicsListeners.size) this.node.port.postMessage({ t: 'dynamics', on: true });

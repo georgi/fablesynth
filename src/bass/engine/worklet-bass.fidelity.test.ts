@@ -115,7 +115,7 @@ describe('BL-1 is sample-rate invariant', () => {
     for (let b = 0; b < blocks; b++) {
       h.proc.process([], [[new Float32Array(128), new Float32Array(128)]]);
       f += 128;
-      if (f >= out.length * every) out.push((h.proc as unknown as { curCut: number }).curCut);
+      if (f >= out.length * every) out.push((h.proc as unknown as { viz(): { cut: number } }).viz().cut);
     }
     return out;
   };
@@ -135,12 +135,25 @@ describe('BL-1 is sample-rate invariant', () => {
   });
 
   it('maps the DC blocker pole to the device rate', () => {
-    for (const sr of [44100, 48000, 96000]) {
-      const h = boot(defaultBassParams(), sr);
-      const dcR = (h.proc as unknown as { dcR: number }).dcR;
-      expect(dcR).toBeCloseTo(Math.pow(0.9998, 48000 / sr), 12);
-      // same corner frequency everywhere
-      expect(((1 - dcR) / (2 * Math.PI)) * sr).toBeCloseTo(1.5279, 2);
+    // Measure DC decay of a post-release sub tail over 50 ms across sample rates:
+    // if the pole remaps with sr, the attenuation over the same wall-clock span matches.
+    const measureDecay = (sr: number) => {
+      const p = sweepSinePatch();
+      p['osc.level'] = 0; p['sub.level'] = 1; p['sub.shape'] = 1; p['flt.cut'] = 12000;
+      p['aenv.att'] = 0.001; p['aenv.sus'] = 1; p['aenv.rel'] = 0.001;
+      const h = boot(p, sr);
+      h.send({ t: 'noteon', semi: -12, vel: 1 });
+      h.render(Math.ceil((sr * 0.02) / 128));
+      h.send({ t: 'noteoff', semi: -12 });
+      const tail = h.render(Math.ceil((sr * 0.12) / 128)).L;
+      const i0 = Math.round(sr * 0.02), i1 = Math.round(sr * 0.09);
+      return Math.abs(tail[i1]) / Math.max(1e-9, Math.abs(tail[i0]));
+    };
+    const ref = measureDecay(48000);
+    expect(ref).toBeGreaterThan(0.1);
+    expect(ref).toBeLessThan(0.8);
+    for (const sr of [44100, 96000]) {
+      expect(measureDecay(sr)).toBeCloseTo(ref, 2);
     }
   });
 

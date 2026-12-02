@@ -570,6 +570,12 @@ public:
     // Session tempo for the LAB only (SQ-4); the echo keeps its patch tempo.
     void setLabTempo(double bpm) noexcept { lab_.setTempoOverride(bpm); }
     int  latencySamples() const noexcept { return kDriveLatency + lim_.latencySamples(); }
+    float delayTimeTarget() const noexcept { return dlTime_.target; }
+    float delayTimeCur() const noexcept { return dlTime_.cur; }
+    float delayFbTarget() const noexcept { return dlFb_.target; }
+    bool isIdle() const noexcept { return gate_.idle; }
+    bool ottActive() const noexcept { return ott_.depthTarget > 0.0; }
+    bool compActive() const noexcept { return comp_.wetTarget; }
 
     // Coefficient-update granularity. process() runs the sample loop in chunks
     // of this length and advances the ChunkRamps between them, so the EQ,

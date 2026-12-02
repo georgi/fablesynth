@@ -36,12 +36,11 @@ function tone(sr: number, table: number, ftype: number, cut: number, drive: numb
 // 32-sample chunks the voice uses. A drum hit decays, and that envelope puts
 // skirts around every harmonic that a stationary alias metric cannot tell from
 // fold-back, so the alias checks drive the filter directly.
-interface FilterProc {
-  voices: { f: unknown }[];
-  padIds: Int32Array[];
-  setupFilter(fs: unknown, f: Int32Array, mCut: number, mRes: number, count: number): void;
-  runFilter(fs: unknown, inL: Float32Array, inR: Float32Array, outL: Float32Array, outR: Float32Array,
-    drive: number, off: number, n: number): void;
+interface WasmFilterProc {
+  x: { dr_pad_filter_process(pad: number, n: number): void };
+  busL: Float32Array[];
+  busR: Float32Array[];
+  bindViews(): void;
 }
 
 function filteredSaw(sr: number, ftype: number, cut: number, drive: number, f0: number): Float32Array {
@@ -50,17 +49,21 @@ function filteredSaw(sr: number, ftype: number, cut: number, drive: number, f0: 
   p[pad(0, 'flt.cut')] = cut; p[pad(0, 'flt.drive')] = drive;
   const h = makeDrumProcessor(sr);
   h.send({ t: 'init', params: p });
-  const proc = h.proc as unknown as FilterProc;
+  const proc = h.proc as unknown as WasmFilterProc;
+  proc.bindViews();
   const n = 32768 + 4096;
   const x = new Float32Array(n);
   for (let k = 1; k * f0 < 4000; k++) {
     const w = (2 * Math.PI * k * f0) / sr;
     for (let i = 0; i < n; i++) x[i] += (0.55 / k) * Math.sin(w * i);
   }
-  const out = new Float32Array(n), outR = new Float32Array(n);
+  const out = new Float32Array(n);
   for (let at = 0; at < n; at += 32) {
-    proc.setupFilter(proc.voices[0].f, proc.padIds[0], 0, 0, 32);
-    proc.runFilter(proc.voices[0].f, x, x, out, outR, drive, at, 32);
+    const m = Math.min(32, n - at);
+    proc.busL[0].set(x.subarray(at, at + m));
+    proc.busR[0].set(x.subarray(at, at + m));
+    proc.x.dr_pad_filter_process(0, m);
+    out.set(proc.busL[0].subarray(0, m), at);
   }
   return out.slice(4096);
 }

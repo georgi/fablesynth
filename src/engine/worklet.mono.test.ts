@@ -5,8 +5,29 @@ import { scaleMask, scaleRemap } from '../scales';
 const g = globalThis as unknown as { currentFrame: number };
 const peak = (x: Float32Array) => x.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
 
-interface VoiceState { gate: boolean; note: number; pitch: number; age: number; ampEnv: { state: number; level: number } }
-const voices = (h: WtHarness) => (h.proc as unknown as { voices: VoiceState[] }).voices;
+interface VoiceState { index: number; gate: boolean; note: number; pitch: number; age: number; ampEnv: { state: number; level: number } }
+const voices = (h: WtHarness): VoiceState[] => {
+  const x = (h.proc as unknown as {
+    x: {
+      wt_voice_count(): number;
+      wt_voice_gate(i: number): number;
+      wt_voice_note(i: number): number;
+      wt_voice_pitch(i: number): number;
+      wt_voice_age(i: number): number;
+      wt_voice_env_state(i: number): number;
+      wt_voice_env_level(i: number): number;
+    };
+  }).x;
+  const n = x.wt_voice_count();
+  return Array.from({ length: n }, (_, index) => ({
+    index,
+    gate: !!x.wt_voice_gate(index),
+    note: x.wt_voice_note(index),
+    pitch: x.wt_voice_pitch(index),
+    age: x.wt_voice_age(index),
+    ampEnv: { state: x.wt_voice_env_state(index), level: x.wt_voice_env_level(index) },
+  }));
+};
 const gated = (h: WtHarness) => voices(h).filter((v) => v.gate);
 
 describe('harness smoke', () => {
@@ -44,7 +65,7 @@ describe('mono mode', () => {
     h.render(4);
     const gs = gated(h);
     expect(gs).toHaveLength(1);
-    expect(gs[0]).toBe(v0);
+    expect(gs[0].index).toBe(v0.index);
     expect(gs[0].note).toBe(67);
     expect(gs[0].age).toBe(age); // Voice.noteOn not called => envelopes untouched
   });

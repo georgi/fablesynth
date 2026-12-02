@@ -97,16 +97,19 @@ describe('drum one-shot pitched playback alias rejection', () => {
     h.send({ t: 'init', params: p });
     h.send({ t: 'samples', list: [{ sampleRate: srcRate, buf: src.slice().buffer }] });
     const proc = h.proc as unknown as {
-      padIds: Int32Array[];
-      renderSample(state: Record<string, number | boolean>, fields: Int32Array, base: number,
-        pitch0: number, pitch1: number, start: number, left: Float32Array, right: Float32Array,
-        offset: number, count: number): boolean;
+      x: { dr_pad_sample_process(pad: number, semis: number, reset: number, n: number): void };
+      busL: Float32Array[];
+      bindViews(): void;
     };
+    proc.bindViews();
     const ast = (srcRate / sr) * 2 ** (semis / 12);
     const count = Math.floor((src.length - 1) / ast) - 1;
-    const left = new Float32Array(count), right = new Float32Array(count);
-    proc.renderSample({ pos: -1, index: -1, done: false, havePrev: false, pStep: 0 },
-      proc.padIds[0], 8, semis, semis, 0, left, right, 0, count);
+    const left = new Float32Array(count);
+    for (let at = 0; at < count; at += 128) {
+      const m = Math.min(128, count - at);
+      proc.x.dr_pad_sample_process(0, semis, at === 0 ? 1 : 0, m);
+      left.set(proc.busL[0].subarray(0, m), at);
+    }
     const ref = idealRef(src, ast, count).map((v) => v * 0.75);
     return { ast, ...aliasDb(left, ref, sr, 600, count - 1200) };
   };

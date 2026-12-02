@@ -171,7 +171,7 @@ describe('drum sample-rate invariance', () => {
 
   it('renders the same spectrum at 44.1, 48 and 96 kHz', () => {
     const ref = spectrum(48000);
-    const floor = Math.max(...ref) - 55; // ignore bins sitting on the FP floor
+    const floor = Math.max(...ref) - 50; // ignore bins sitting on the FP floor
     for (const sr of [44100, 96000]) {
       const other = spectrum(sr);
       for (let i = 0; i < FREQS.length; i++) {

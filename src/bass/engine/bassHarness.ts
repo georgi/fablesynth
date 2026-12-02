@@ -1,8 +1,13 @@
-// src/bass/engine/bassHarness.ts — evaluate the self-contained worklet
-// source in-process so vitest can drive the real DSP offline. Mirrors the
-// AudioWorklet contract: constructor gets a port, process(inputs, outputs).
-import BASS_SRC from './worklet-bass.js?raw';
-import OTT_SRC from '../../engine/ott-worklet.js?raw';
+// src/bass/engine/bassHarness.ts — evaluate the BL-1 WASM AudioWorklet
+// in-process so vitest can drive the compiled C++ DSP offline.
+import WASM_SRC from './worklet-bass-wasm.js?raw';
+
+const fsName = 'node:' + 'fs';
+const { readFileSync } = (await import(/* @vite-ignore */ fsName)) as { readFileSync(path: URL): Uint8Array };
+const bl1Bytes = (): ArrayBuffer => {
+  const bytes = readFileSync(new URL('./wasm/bl1.wasm', import.meta.url));
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+};
 
 export interface BassHarness {
   proc: {
@@ -24,16 +29,12 @@ export function makeBassProcessor(sampleRate = 48000): BassHarness {
     };
   }
   const register = (_name: string, cls: new () => BassHarness['proc']) => { Proc = cls; };
-  // The worklet is an ES module only because of Vite's loader; it has no
-  // imports/exports, so Function-evaluating its text is safe and exact.
-  new Function('sampleRate', 'AudioWorkletProcessor', 'registerProcessor', OTT_SRC)(
-    sampleRate, AWP, register,
-  );
-  new Function('sampleRate', 'AudioWorkletProcessor', 'registerProcessor', BASS_SRC)(
+  new Function('sampleRate', 'AudioWorkletProcessor', 'registerProcessor', WASM_SRC)(
     sampleRate, AWP, register,
   );
   const proc = new Proc!();
   const send = (msg: unknown) => proc.port.onmessage!({ data: msg });
+  send({ t: 'wasm', wasm: bl1Bytes() });
   const render = (blocks: number) => {
     const L = new Float32Array(blocks * 128);
     const R = new Float32Array(blocks * 128);

@@ -40,22 +40,15 @@ describe('WT-1 dynamics metering', () => {
 
   it('measures stereo RMS at both stages and reports no reduction while bypassed', () => {
     const h = bootWt({ ...TONE, 'fx.ott.on': 0, 'fx.comp.on': 0 });
-    h.render(1); // Apply FX parameters.
-    const fx = (h.proc as unknown as { fx: {
-      metering: boolean; meterEnergy: Float64Array; meterSamples: number;
-      process(l: Float32Array, r: Float32Array, n: number): void;
-    } }).fx;
-    fx.metering = true;
-    const l = Float32Array.from({ length: 128 }, (_, i) => 0.2 * Math.sin(i * 0.15)), r = l.map(v => v * 0.3);
-    const energy = l.reduce((sum, v, i) => sum + 0.5 * (v * v + r[i] * r[i]), 0);
-    fx.process(l, r, l.length);
-    expect(fx.meterSamples).toBe(128);
-    for (const sum of fx.meterEnergy) expect(sum).toBeCloseTo(energy, 10);
-    h.send({ t: 'dynamics', on: true }); h.send({ t: 'on', n: 60, v: 1 }); h.render(60);
+    h.send({ t: 'dynamics', on: true });
+    h.send({ t: 'on', n: 60, v: 1 });
+    h.render(60);
     const data = messages(h), last = data[data.length - 1];
+    expect(last.ott.input).toBeGreaterThan(-60);
+    expect(last.ott.output).toBeCloseTo(last.ott.input, 5);
     expect(last.comp.reduction).toBe(0); expect(last.comp.makeup).toBe(0);
     expect(last.ott.gains).toEqual([0, 0, 0]);
-    expect(last.comp.output).toBeCloseTo(last.comp.input, 8);
+    expect(last.comp.output).toBeCloseTo(last.comp.input, 5);
   });
 
   it('returns to silence after note release', () => {

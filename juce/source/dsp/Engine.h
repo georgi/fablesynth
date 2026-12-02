@@ -274,6 +274,7 @@ public:
     // Nothing does today: the plugin uses paramTargets() exclusively and SQ-4
     // (which loads whole patches) uses params() exclusively.
     float automationValue(int id) const { return autoPlayer_.isHeld(id) ? p_[(size_t)id] : std::numeric_limits<float>::quiet_NaN(); }
+    bool isAutoHeld(int id) const noexcept { return autoPlayer_.isHeld(id); }
     bool holdAutomatedParam(int id, float value) { return autoPlayer_.hold(id, value); }
     bool hasClipAutomation() const { return autoPlayer_.active(); }
     bool takeAutomationFxDirty() { const bool dirty = autoFxDirty_; autoFxDirty_ = false; return dirty; }
@@ -314,6 +315,13 @@ public:
         for (const auto& v : voices_) if (v.gate && !v.hasPending) c++;
         return c;
     }
+    const std::array<Voice, NVOICES>& voicesForTesting() const noexcept { return voices_; }
+    const Lfo& globalLfoForTesting(int idx) const noexcept {
+        return idx == 1 ? gLfo2_ : idx == 2 ? gLfo3_ : idx == 3 ? gLfo4_ : gLfo1_;
+    }
+    double bpmForTesting() const noexcept { return bpm_; }
+    long polyKForTesting() const noexcept { return polyK_; }
+    double earliestSeqOffForTesting() const noexcept { return seqEarliestOff(); }
 
     void noteOn(int note, double vel) noexcept;
     void noteOff(int note) noexcept;
@@ -402,11 +410,24 @@ public:
         clipHost_.scheduleClip(data, (size_t)bytes, bars, atFrame, tag, arp, rhythm, scale);
     }
     void hostClipStop(double atFrame) { autoPlayer_.schedule(nullptr); clipHost_.scheduleStop(atFrame); }
-    void hostClipUpdate(const uint8_t* data, int bytes, int bars, ArpPattern arp = {}, const AutoBank* automation = nullptr, SequenceRhythm rhythm = {}, const ScaleMap& scale = {}) {
+    void hostAutomation(const AutoBank* automation) { autoPlayer_.update(automation, clipHost_.hasPending()); }
+    void clearHostedTransport() { clipHost_.clear(); clearAutomation(); }
+    const ClipHost& clipHost() const noexcept { return clipHost_; }
+    void hostClipUpdate(const uint8_t* data, int bytes, int bars, ArpPattern arp = {}, const AutoBank* automation = nullptr, SequenceRhythm rhythm = {}, const ScaleMap& scale = {}, bool keepAutomation = false) {
         if (!clipHost_.hasPending() && (clipHost_.arp().enabled != arp.enabled || (arp.enabled && !arpHasNotes(arp))
             || (clipHost_.isPlaying() && clipHost_.rhythmRephases(rhythm)))) seqGateOff();
-        autoPlayer_.update(automation, clipHost_.hasPending());
+        if (!keepAutomation) autoPlayer_.update(automation, clipHost_.hasPending());
         clipHost_.updateClip(data, (size_t)bytes, bars, arp, rhythm, scale);
+    }
+    struct WtStepEvent { int step = 0, pat = 0; };
+    int takeStepEvents(WtStepEvent* out, int max) noexcept {
+        if (max <= 0 || out == nullptr) return 0;
+        const int n = std::min(stepEventCount_, max);
+        for (int i = 0; i < n; ++i) out[i] = stepEvents_[i];
+        const int rem = stepEventCount_ - n;
+        for (int i = 0; i < rem; ++i) stepEvents_[i] = stepEvents_[n + i];
+        stepEventCount_ = rem;
+        return n;
     }
     void hostSetFrame(double blockStartFrame) { hostFrame_ = blockStartFrame; } // SQ-4 processor calls before render() each block
     // Lossless drain: copy up to `max` events, then erase ONLY the copied
@@ -612,6 +633,12 @@ private:
     SeqOn seqOn_[kSeqOnCap];
     int    seqOnCount_ = 0;
     int    seqLastNote_ = -1;        // most recent fired note (for seqCurrentNote/viz)
+    static constexpr int kStepEventCap = 64;
+    WtStepEvent stepEvents_[kStepEventCap];
+    int    stepEventCount_ = 0;
+    void   pushStepEvent(int step, int pat) noexcept {
+        if (stepEventCount_ < kStepEventCap) stepEvents_[stepEventCount_++] = {step, pat};
+    }
     double seqSongPos_ = 0;           // samples since play (virtual transport for synced LFOs)
     double bpmOverride_ = 0;          // > 0: host tempo wins over SEQ_BPM
 

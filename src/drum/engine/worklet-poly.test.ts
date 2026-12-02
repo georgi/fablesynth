@@ -97,11 +97,12 @@ describe('DR-1 POLY scheduler', () => {
     const lanes: Array<Record<string, unknown> | null> = Array.from({ length: 16 }, () => null);
     lanes[0] = { enabled: true, sourceBar: 0, steps: 3, rotation: 0, timing: { mode: 'grid' } };
     h.send({ t: 'p', k: 'seq.bpm', v: 120 });
+    h.send({ t: 'p', k: 'master.swing', v: 0 });
     h.send({ t: 'seq', data: patterns.buffer, chain: [0], rhythm: { v: 1, lanes } });
     h.send({ t: 'play' });
     run(h, 1, 96);
     run(h, 188, 127);
-    const frames = h.sent.filter((m) => m.t === 'step').map((m) => m.frame as number);
+    const frames = h.sent.filter((m) => m.t === 'poly' && m.pad === 0).map((m) => m.frame as number);
     expect(frames.slice(0, 4)).toEqual([0, 6000, 12000, 18000]);
   });
 
@@ -152,6 +153,7 @@ describe('DR-1 POLY scheduler', () => {
     const lanes: Array<Record<string, unknown> | null> = Array.from({ length: 16 }, () => null);
     lanes[0] = { enabled: true, sourceBar: 0, steps: 3, rotation: 0, timing: { mode: 'fit', cycleBeats: 4 } };
     h.send({ t: 'p', k: 'seq.bpm', v: 120 });
+    h.send({ t: 'p', k: 'master.swing', v: 0 });
     h.send({ t: 'seq', data: patterns.buffer, chain: [0], rhythm: { v: 1, lanes } });
     h.send({ t: 'play' });
     run(h, 751, 128);
@@ -206,9 +208,10 @@ describe('DR-1 POLY scheduler', () => {
     h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
     h.send({ t: 'clip', data: poly.buffer, bars: 1, atFrame: 0, rhythm: { v: 1, lanes } });
     run(h, 1, 128);
+    const viz = () => (h.proc as unknown as { viz(): { lanes: number[] } }).viz();
+    expect(viz().lanes[0]).toBe(0);
     h.send({ t: 'clipupdate', data: ordinary.buffer, bars: 1, rhythm: null });
-    const proc = h.proc as unknown as { clip: { rhythm: unknown } | null };
-    expect(proc.clip?.rhythm).toBeNull();
+    expect(viz().lanes[0]).toBe(-1);
   });
 
   it('keeps the shared standalone clock when rotation changes live', () => {
@@ -220,6 +223,7 @@ describe('DR-1 POLY scheduler', () => {
     const lanes = Array.from({ length: 16 }, () => null) as Array<Record<string, unknown> | null>;
     lanes[0] = { enabled: true, sourceBar: 0, steps: 3, rotation: 0, timing: { mode: 'fit', cycleBeats: 4 } };
     h.send({ t: 'p', k: 'seq.bpm', v: 120 });
+    h.send({ t: 'p', k: 'master.swing', v: 0 });
     h.send({ t: 'seq', data: patterns.buffer, chain: [0], rhythm: { v: 1, lanes } });
     h.send({ t: 'play' });
     run(h, 79, 128); // currentFrame = 10112, just after the live edit point
@@ -260,12 +264,13 @@ describe('DR-1 POLY scheduler', () => {
     const lanes = Array.from({ length: 16 }, () => null) as Array<Record<string, unknown> | null>;
     lanes[0] = { enabled: true, sourceBar: 0, steps: 16, rotation: 0, timing: { mode: 'grid' } };
     h.send({ t: 'p', k: 'seq.bpm', v: 120 });
+    h.send({ t: 'p', k: 'master.swing', v: 0 });
     h.send({ t: 'seq', data: patterns.buffer, chain: [0], rhythm: { v: 1, lanes } });
     h.send({ t: 'play' });
     run(h, 750, 128); // exactly 96000 samples
     h.send({ t: 'p', k: 'seq.bpm', v: 180 });
     run(h, 100, 128);
-    const frames = h.sent.filter((m) => m.t === 'step' && (m.hits as number[]).includes(0)).map((m) => m.frame as number);
+    const frames = h.sent.filter((m) => m.t === 'poly' && m.pad === 0 && m.hit).map((m) => m.frame as number);
     const after = frames.filter((frame) => frame >= 96000);
     expect(after.slice(0, 3)).toEqual([96000, 100000, 104000]);
   });
@@ -287,14 +292,16 @@ describe('POLY authoring playback feedback', () => {
     if (hosted) {
       h.send({ t: 'host', on: 1 }); h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
       h.send({ t: 'clip', data, bars: 4, atFrame: 0, rhythm: { v: 1, lanes } });
-    } else { h.send({ t: 'p', k: 'seq.bpm', v: 120 }); publish(); h.send({ t: 'play' }); }
+    } else { h.send({ t: 'p', k: 'seq.bpm', v: 120 }); h.send({ t: 'p', k: 'master.swing', v: 0 }); publish(); h.send({ t: 'play' }); }
     run(h, 79, 128);
     lanes[0] = { ...lane, sourceBar: 1, rotation: 1 }; publish();
     run(h, 180, 128); // through the second FIT-3 event
-    expect(velocities).toEqual([0.72, 1]);
+    expect(velocities.length).toBe(2);
+    expect(velocities[0]).toBeCloseTo(0.72, 5);
+    expect(velocities[1]).toBeCloseTo(1, 5);
     expect(h.sent.filter(m => m.t === 'poly' && m.pad === 0).map(m => m.frame)).toEqual([0, 32000]);
     expect(h.sent.filter(m => m.t === 'poly' && m.pad === 1).map(m => m.frame)).toEqual([0, 19200]);
-    const positions = (h.proc as unknown as { lanePositions: Int16Array }).lanePositions;
+    const positions = (h.proc as unknown as { viz(): { lanes: number[] } }).viz().lanes;
     expect(positions[0]).toBe(16); // bar 2, actual source cell 1, not the ordinary cursor
     expect(positions[1]).toBe(1);
     const telemetry = h.sent.filter(m => m.t === 'viz').pop();

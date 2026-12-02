@@ -327,6 +327,9 @@ void DrumEngine::reset() noexcept {
     samplesToNext_ = 0;
     hostSynced_ = false;
     hostEndPpq_ = 0;
+    stepEventCount_ = 0;
+    polyEventCount_ = 0;
+    triggerEventCount_ = 0;
 }
 
 void DrumEngine::releaseAll() noexcept {
@@ -421,6 +424,7 @@ void DrumEngine::trigger(int padI, float vel) noexcept {
     v.oA.phaseNorm = clampd(param(dpid(padI, DP_OSCA_PHASE)), 0.0, 1.0);
     v.oA.phaseNeedsInit = true;
     hits_ |= 1u << padI;
+    pushTriggerEvent(padI, (float)clampd(vv, 0.0, 1.0));
 }
 
 // ---- sequencer control (worklet onMsg 'pats'/'chain'/'play'/'stop', js:110-120) ----
@@ -628,6 +632,7 @@ void DrumEngine::fireRhythmEvent(const DrumRhythmEvent& event) noexcept {
     const int step = std::max(0, std::min(DR_STEPS - 1, event.sourceStep));
     const uint8_t val = pats_[(size_t)(pat * DR_NPADS * DR_STEPS
                                       + event.lane * DR_STEPS + step)];
+    pushPolyEvent(event.lane, event.eventOrdinal, val != 0, (double)event.sample);
     if (val) emitSequencerHit(event.lane, val == 2 ? DR_ACCENT_VEL : DR_PLAIN_VEL);
 }
 
@@ -648,14 +653,16 @@ void DrumEngine::hostClip(const uint8_t* data, int bytes, int bars, double at, i
     pendingClipRhythm_ = rhythm ? *rhythm : DrumRhythm{}; pendingClipHasRhythm_ = rhythm != nullptr;
     clipHost_.scheduleClip(data, (size_t)bytes, bars, at, tag);
 }
-void DrumEngine::hostClipUpdate(const uint8_t* data, int bytes, int bars, const DrumRhythm* rhythm, const AutoBank* automation) noexcept {
+void DrumEngine::hostClipUpdate(const uint8_t* data, int bytes, int bars, const DrumRhythm* rhythm, const AutoBank* automation, bool keepAutomation, bool keepRhythm) noexcept {
     const bool pending = clipHost_.hasPending();
-    autoPlayer_.update(automation, pending);
+    if (!keepAutomation) autoPlayer_.update(automation, pending);
     clipHost_.updateClip(data, (size_t)bytes, bars);
-    if (pending) { pendingClipRhythm_ = rhythm ? *rhythm : DrumRhythm{}; pendingClipHasRhythm_ = rhythm != nullptr; }
-    else if (clipHost_.isPlaying()) {
-        clipRhythm_ = rhythm ? *rhythm : DrumRhythm{}; clipHasRhythm_ = rhythm != nullptr;
-        syncClipRhythm(false);
+    if (!keepRhythm) {
+        if (pending) { pendingClipRhythm_ = rhythm ? *rhythm : DrumRhythm{}; pendingClipHasRhythm_ = rhythm != nullptr; }
+        else if (clipHost_.isPlaying()) {
+            clipRhythm_ = rhythm ? *rhythm : DrumRhythm{}; clipHasRhythm_ = rhythm != nullptr;
+            syncClipRhythm(false);
+        }
     }
 }
 void DrumEngine::syncClipRhythm(bool launch) noexcept {
@@ -678,6 +685,7 @@ void DrumEngine::fireClipRhythm(const DrumRhythmEvent& event) noexcept {
     if (event.lane < 0 || event.lane >= 16 || event.sourceBar < 0 || event.sourceBar >= clipHost_.clipBars()) return;
     lanePositions_[(size_t)event.lane] = event.sourceBar * 16 + event.sourceStep + 1;
     const auto value = clipHost_.clipData()[(event.sourceBar * 16 + event.lane) * 16 + event.sourceStep];
+    pushPolyEvent(event.lane, event.eventOrdinal, value != 0, (double)event.sample);
     if (value) emitSequencerHit(event.lane, value == 2 ? DR_ACCENT_VEL : DR_PLAIN_VEL);
 }
 int DrumEngine::renderClipTiming(double frame, int maxRun) noexcept {
@@ -718,7 +726,7 @@ void DrumEngine::clipFireAt(int abs) noexcept {
 
 // ---- fireStep (js:493-518). The host-tempo override bypasses the 60..200 ----
 // ---- param clamp — the sequencer follows whatever the DAW runs at.       ----
-void DrumEngine::fireStep() noexcept {
+void DrumEngine::fireStep(double frame) noexcept {
     ++internalGridOrdinal_;
     double bpm = effectiveBpm();
     double dur = (60.0 / bpm / 4.0) * sr_;
@@ -729,12 +737,14 @@ void DrumEngine::fireStep() noexcept {
     }
     int s = (step_ + 1) % DR_STEPS;
     int pat = chain_[(size_t)chainPos_];
+    uint32_t mask = 0;
     for (int i = 0; i < DR_NPADS; i++) {
         if (polyLaneEnabled(i)) continue;
         uint8_t val = pats_[(size_t)(pat * DR_NPADS * DR_STEPS + i * DR_STEPS + s)];
-        if (val) emitSequencerHit(i, val == 2 ? DR_ACCENT_VEL : DR_PLAIN_VEL);
+        if (val) { mask |= 1u << i; emitSequencerHit(i, val == 2 ? DR_ACCENT_VEL : DR_PLAIN_VEL); }
     }
     step_ = s;
+    pushStepEvent(s, pat, mask, frame);
     double offNow = (s % 2 == 1) ? swing * DR_SWING_MAX * dur : 0.0;
     int sNext = (s + 1) % DR_STEPS;
     double offNext = (sNext % 2 == 1) ? swing * DR_SWING_MAX * dur : 0.0;
@@ -1618,7 +1628,7 @@ void DrumEngine::render(float* outs[DR_NBUSES][2], int n) noexcept {
                             run, eventFrame - nowFrame));
                 }
             }
-            if (samplesToNext_ <= 0) fireStep();
+            if (samplesToNext_ <= 0) fireStep((double)rhythmFrame_ + pos);
             run = std::min(run, (int)std::ceil(samplesToNext_));
         } else if (hostClipMode_) {
             // At most one fire per quantum (ClipHost contract). DR-1 pads

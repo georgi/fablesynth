@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { LfoClock } from './lfoClock';
 import { bootWt } from './workletHarness';
-import { PARAM_DEFS } from '../params';
 import { makeBassProcessor } from '../bass/engine/bassHarness';
 import { defaultBassParams } from '../bass/params';
 
@@ -14,27 +13,52 @@ describe('continuous LFO rate edits', () => {
     expect(clock.phase(0, 7)).toBe(0);
     clock.reset(); expect(clock.phase(4.25, 2)).toBeCloseTo(.5);
   });
+
   it('preserves WT synced phase and sample-and-hold during division edits', () => {
     const h = bootWt({ 'lfo1.sync': 1, 'lfo1.syncrate': 2 });
-    const p = h.proc as unknown as { p: number[]; gLfo1: { phase: number; hold: number }; updateGlobalLfo(g: unknown, base: number, ppq: number, n: number): void };
-    const base = PARAM_DEFS.findIndex(d => d.id === 'lfo1.shape');
-    const div = PARAM_DEFS.findIndex(d => d.id === 'lfo1.syncrate');
-    p.updateGlobalLfo(p.gLfo1, base, 17.125, 128);
-    const phase = p.gLfo1.phase, hold = p.gLfo1.hold;
+    const x = (h.proc as unknown as {
+      x: { wt_glfo_phase(i: number): number; wt_glfo_hold(i: number): number };
+    }).x;
+    h.send({ t: 'host', on: 1 });
+    h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
+    h.setFrame(411000); // 17.125 beats @ 120 BPM, 48 kHz
+    h.render(1);
+    const phase = x.wt_glfo_phase(0);
+    const hold = x.wt_glfo_hold(0);
     for (const rate of [0, 4, 7, 1]) {
-      p.p[div] = rate; p.updateGlobalLfo(p.gLfo1, base, 17.125, 128);
-      expect(p.gLfo1.phase).toBeCloseTo(phase); expect(p.gLfo1.hold).toBe(hold);
+      h.send({ t: 'p', k: 'lfo1.syncrate', v: rate });
+      h.setFrame(411000);
+      h.render(1);
+      expect(x.wt_glfo_phase(0)).toBeCloseTo(phase, 5);
+      expect(x.wt_glfo_hold(0)).toBe(hold);
     }
-    p.updateGlobalLfo(p.gLfo1, base, 0, 128); expect(p.gLfo1.phase).toBe(0);
+    h.setFrame(0);
+    h.render(1);
+    expect(x.wt_glfo_phase(0)).toBeCloseTo(0, 5);
   });
-  it('preserves BL phase and sample-and-hold during division edits', () => {
-    const h = makeBassProcessor(); h.send({ t: 'init', params: defaultBassParams() });
-    const p = h.proc as unknown as { p: Record<string, number>; songPos: number; lfoValue(): number };
-    p.songPos = 123456; p.p['lfo.shape'] = 0;
-    const before = p.lfoValue();
-    for (const rate of [0, 4, 7, 1]) { p.p['lfo.rate'] = rate; expect(p.lfoValue()).toBeCloseTo(before); }
-    p.p['lfo.shape'] = 4; const hold = p.lfoValue();
-    p.p['lfo.rate'] = 6; expect(p.lfoValue()).toBe(hold);
-    p.songPos = 0; p.p['lfo.shape'] = 0; expect(p.lfoValue()).toBe(0);
+
+  it('preserves BL phase continuity during division edits', () => {
+    const h = makeBassProcessor();
+    const base = {
+      ...defaultBassParams(),
+      'osc.level': 0, 'sub.level': 1, 'aenv.sus': 1,
+      'flt.cut': 1000, 'flt.env': 0, 'lfo.depth': 1, 'lfo.rate': 2, 'lfo.shape': 0,
+      'fx.delay.on': 0, 'fx.reverb.on': 0, 'fx.chorus.on': 0, 'fx.drive.on': 0, 'fx.ott.on': 0, 'fx.comp.on': 0,
+    };
+    h.send({ t: 'init', params: base });
+    h.send({ t: 'host', on: 1 });
+    h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
+    h.send({ t: 'noteon', semi: 0, vel: 1 });
+    let frame = 0;
+    Object.defineProperty(globalThis, 'currentFrame', { configurable: true, get: () => frame });
+    for (let b = 0; b < 40; b++) { h.render(1); frame += 128; }
+    const viz = () => (h.proc as unknown as { viz(): { cut: number } }).viz().cut;
+    const before = viz();
+    for (const rate of [0, 4, 7, 1]) {
+      h.send({ t: 'p', k: 'lfo.rate', v: rate });
+      // Same frame -> LfoClock anchors phase so cutoff stays continuous across rate edits.
+      h.render(1);
+      expect(viz()).toBeCloseTo(before, 0);
+    }
   });
 });

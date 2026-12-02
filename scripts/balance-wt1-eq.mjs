@@ -179,26 +179,26 @@ function mulberry32(seed) {
 const seededMath = Object.create(Math);
 seededMath.random = mulberry32(0x5eed);
 
+const wasmBytes = await readFile(new URL('../src/engine/wasm/wt1.wasm', import.meta.url));
 const ctx = vm.createContext({
-  Float32Array, Float64Array, Uint8Array, Math: seededMath, sampleRate: SR, currentFrame: 0,
+  Float32Array, Float64Array, Int32Array, Int8Array, Uint8Array, WebAssembly, Math: seededMath, sampleRate: SR, currentFrame: 0,
   AudioWorkletProcessor: class { constructor() { this.port = { onmessage: null, postMessage() {} }; } },
   registerProcessor: (_n, Ctor) => (ctx.Ctor = Ctor),
 });
-new vm.Script(await readFile(new URL('../src/engine/ott-worklet.js', import.meta.url), 'utf8')).runInContext(ctx);
-new vm.Script(await readFile(new URL('../src/engine/lab-worklet.js', import.meta.url), 'utf8')).runInContext(ctx);
-new vm.Script(await readFile(new URL('../src/engine/worklet.js', import.meta.url), 'utf8')).runInContext(ctx);
-const tables = generateTables().map((t) => ({ frames: t.frames, mips: t.mips, size: t.size, mask: t.size - 1, data: t.data }));
+new vm.Script(await readFile(new URL('../src/engine/worklet-wt-wasm.js', import.meta.url), 'utf8')).runInContext(ctx);
+const tables = generateTables().map((t) => ({ frames: t.frames, mips: t.mips, size: t.size, buf: t.data.slice().buffer }));
 
 function renderMono(preset, note) {
   seededMath.random = mulberry32(0x5eed); // independent, reproducible per render
   const p = new ctx.Ctor();
+  p.port.onmessage({ data: { t: 'wasm', wasm: wasmBytes } });
   p.port.onmessage({ data: { t: 'init', params: { ...defaultParams(), ...preset.params } } });
-  p.tables = tables;
-  p.noteOn(note, 1);
+  p.port.onmessage({ data: { t: 'tables', list: tables } });
+  p.port.onmessage({ data: { t: 'on', n: note, v: 1 } });
   const mono = new Float32Array(TOTAL);
   for (let at = 0; at < TOTAL; at += BLOCK) {
     const o = [[new Float32Array(BLOCK), new Float32Array(BLOCK)]];
-    if (at >= OFF && at - BLOCK < OFF) p.noteOff(note);
+    if (at >= OFF && at - BLOCK < OFF) p.port.onmessage({ data: { t: 'off', n: note } });
     ctx.currentFrame = at;
     p.process([], o);
     for (let i = 0; i < BLOCK && at + i < TOTAL; i++) mono[at + i] = 0.5 * (o[0][0][i] + o[0][1][i]);

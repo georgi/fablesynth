@@ -3,7 +3,16 @@ import { arpCompile, arpNotes, newArp } from '../arp';
 import { parseCompSteps } from '../comp';
 import { bootWt, type WtHarness } from './workletHarness';
 
-const state = (h: WtHarness) => h.proc as unknown as { voices: { gate: boolean; note: number }[]; seqPlaying: boolean };
+const state = (h: WtHarness) => {
+  const x = (h.proc as unknown as {
+    x: { wt_voice_count(): number; wt_voice_gate(i: number): number; wt_voice_note(i: number): number };
+  }).x;
+  const voices = Array.from({ length: x.wt_voice_count() }, (_, i) => ({
+    gate: !!x.wt_voice_gate(i),
+    note: x.wt_voice_note(i),
+  }));
+  return { voices };
+};
 const config = () => { const a = newArp(); return { ...a, notes: arpNotes(a) }; };
 const steps = (h: WtHarness) => h.sent.filter(m => m.t === 'step').map(m => m.s);
 

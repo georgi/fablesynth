@@ -8,9 +8,8 @@ import { defaultDrumParams, OUT_NAMES, PAD_COUNT, pad } from '../params';
 import { generateDrumTables } from './drumtables';
 import { generateSampledDrumTables } from './sampledtables.gen';
 import { loadDrumOneShots, type DrumOneShot } from './oneshots.gen';
-import workletUrl from './worklet-drum.js?url';
-import labWorkletUrl from '../../engine/lab-worklet.js?url';
-import ottWorkletUrl from '../../engine/ott-worklet.js?url';
+import wasmWorkletUrl from './worklet-drum-wasm.js?url';
+import dr1WasmUrl from './wasm/dr1.wasm?url';
 import type { DynamicsMessage } from '../../engine/dynamics';
 import type { EchoMessage } from '../../engine/echo';
 import type { ReverbMessage } from '../../engine/reverb';
@@ -160,9 +159,10 @@ export class DrumEngine {
     const ctx = opts.ctx ?? new Ctor({ latencyHint: 'interactive' });
     this.ctx = ctx;
     this.output = opts.output ?? null;
-    await ctx.audioWorklet.addModule(ottWorkletUrl);
-    await ctx.audioWorklet.addModule(labWorkletUrl);
-    await ctx.audioWorklet.addModule(workletUrl);
+    const [wasmBytes] = await Promise.all([
+      fetch(dr1WasmUrl).then((r) => r.arrayBuffer()),
+      ctx.audioWorklet.addModule(wasmWorkletUrl),
+    ]);
 
     this.builtInTables = [...generateDrumTables(), ...generateTables(), ...generateSampledDrumTables()];
     this.samples = await loadDrumOneShots();
@@ -193,7 +193,7 @@ export class DrumEngine {
       if (e.data.t === 'echo' && (e.data.pad === undefined || e.data.pad === this.meterPad)) this.echoListeners.forEach(listener => listener(e.data as EchoMessage));
       if (e.data.t === 'reverb' && (e.data.pad === undefined || e.data.pad === this.meterPad) && (e.data.bus === undefined || e.data.bus === this.meterBus)) this.reverbListeners.forEach(listener => listener(e.data as ReverbMessage));
     };
-    this.node.port.postMessage({ t: 'init', params: this.params });
+    this.node.port.postMessage({ t: 'init', params: this.params, wasm: wasmBytes }, [wasmBytes]);
     this.ready = true;
     guardAudioNavigation(ctx);
     if (this.dynamicsListeners.size) this.node.port.postMessage({ t: 'dynamics', on: true });

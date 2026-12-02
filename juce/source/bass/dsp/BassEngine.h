@@ -102,6 +102,12 @@ struct BassStep {
     int  duration = 1;             // 16th-note steps
 };
 
+// Standalone step-fire telemetry event (matches web worklet 'step' message).
+struct BassStepEvent {
+    int  step = 0, pat = 0, semi = -100;
+    bool acc = false, slide = false;
+};
+
 class BassEngine {
 public:
     void prepare(double sampleRate);
@@ -179,6 +185,16 @@ public:
     int  currentStep() const noexcept { return step_; }     // -1 when stopped
     int  currentPattern() const noexcept { return chain_[(size_t)chainPos_]; }
     int  chainLength() const noexcept { return chainLen_; }
+    int  takeStepEvents(BassStepEvent* out, int max) noexcept {
+        if (max <= 0 || !out) return 0;
+        const int n = std::min(stepEventCount_, max);
+        for (int i = 0; i < n; ++i) out[i] = stepEvents_[(size_t)i];
+        if (n < stepEventCount_) {
+            for (int i = n; i < stepEventCount_; ++i) stepEvents_[(size_t)(i - n)] = stepEvents_[(size_t)i];
+        }
+        stepEventCount_ -= n;
+        return n;
+    }
 
     // ---- host transport lock (same contract as DrumEngine::setHostTransport):
     // while the host is rolling with a song position, absolute 16th k fires at
@@ -222,12 +238,14 @@ public:
         clipHost_.scheduleClip(data, (size_t)bytes, bars, atFrame, tag, arp, rhythm, scale);
     }
     void hostClipStop(double atFrame) { autoPlayer_.schedule(nullptr); clipHost_.scheduleStop(atFrame); }
-    void hostClipUpdate(const uint8_t* data, int bytes, int bars, ArpPattern arp = {}, const AutoBank* automation = nullptr, SequenceRhythm rhythm = {}, const ScaleMap& scale = {}) {
+    void hostClipUpdate(const uint8_t* data, int bytes, int bars, ArpPattern arp = {}, const AutoBank* automation = nullptr, SequenceRhythm rhythm = {}, const ScaleMap& scale = {}, bool keepAutomation = false) {
         if (!clipHost_.hasPending() && (clipHost_.arp().enabled != arp.enabled || (arp.enabled && !arpHasNotes(arp))
             || (clipHost_.isPlaying() && clipHost_.rhythmRephases(rhythm)))) { release(); samplesToGateOff_ = -1; }
-        autoPlayer_.update(automation, clipHost_.hasPending());
+        if (!keepAutomation) autoPlayer_.update(automation, clipHost_.hasPending());
         clipHost_.updateClip(data, (size_t)bytes, bars, arp, rhythm, scale);
     }
+    void hostAutomation(const AutoBank* automation) noexcept { autoPlayer_.update(automation, clipHost_.hasPending()); }
+    void clearHostedTransport() noexcept { clipHost_.clear(); clearAutomation(); }
     void hostSetFrame(double blockStartFrame) noexcept { hostFrame_ = blockStartFrame; } // SQ-4 processor calls before render() each block
     // Lossless drain: copy up to `max`, erase only the copied prefix, keep the
     // rest for the next call (Finding 3 — the SeqProcessor loops until 0).
@@ -239,6 +257,12 @@ public:
         return n;
     }
     size_t hostEventsCapacity() const noexcept { return clipHost_.eventsCapacity(); }
+    bool gateForTesting() const noexcept { return gate_; }
+    double semiTargetForTesting() const noexcept { return semiTarget_; }
+    double fenvTForTesting() const noexcept { return fenvT_; }
+    long polyKForTesting() const noexcept { return polyK_; }
+    double samplesToGateOffForTesting() const noexcept { return samplesToGateOff_; }
+    const ClipHost& clipHostForTesting() const noexcept { return clipHost_; }
     // Worst-case host-event count for one prepared block (see Engine.h's
     // hostMaxEvents for the full rationale): ceil(maxBlock / minStepDur) + 8,
     // minStepDur at max bpm 200; maxBlock<=0 keeps the old fixed 64.
@@ -376,6 +400,13 @@ private:
     double hostBpm_ = 120;
     double hostEndPpq_ = 0;
     long   hostNextK_ = 0;
+    static constexpr int kMaxStepEvents = 16;
+    std::array<BassStepEvent, kMaxStepEvents> stepEvents_{};
+    int stepEventCount_ = 0;
+    void pushStepEvent(int step, int pat, int semi, bool acc, bool slide) noexcept {
+        if (stepEventCount_ < kMaxStepEvents)
+            stepEvents_[(size_t)stepEventCount_++] = { step, pat, semi, acc, slide };
+    }
 
     // ---- voice ----
     bool   gate_ = false;

@@ -22,9 +22,22 @@ function notes(isBass: boolean) {
   return p;
 }
 const steps = (h: ReturnType<typeof bass>) => h.sent.filter(m => m.t === 'step').map(m => m.s);
-type PolyProc = { polyK: number; polyFrame: (r: ReturnType<typeof rhythm>, k: number, dur: number, swing: number) => number;
-  polyFire: (bpm: number) => void; samplesToNext: number; seqToNext: number; samplesToGateOff: number;
-  gate: boolean; fenvT: number; voices: { gate: boolean; note: number }[]; seqOffQueue: { remaining: number }[] };
+type PolyExports = {
+  bl_gate?(): number; bl_fenv_t?(): number; bl_poly_k?(): number; bl_samples_to_gate_off?(): number;
+  wt_any_gated?(): number; wt_voice_count?(): number; wt_voice_gate?(i: number): number;
+  wt_poly_k?(): number; wt_seq_earliest_off?(): number;
+};
+const exportsOf = (h: { proc: unknown }) => (h.proc as { x: PolyExports }).x;
+const isGated = (h: { proc: unknown }, isBass: boolean) => {
+  const x = exportsOf(h);
+  return isBass ? !!x.bl_gate!() : !!x.wt_any_gated!();
+};
+const gatedCount = (h: { proc: unknown }) => {
+  const x = exportsOf(h);
+  let c = 0;
+  for (let i = 0; i < x.wt_voice_count!(); i++) if (x.wt_voice_gate!(i)) c++;
+  return c;
+};
 
 describe('melodic POLY', () => {
   it('validates imports and normalizes rotation when shortening without mutating its source', () => {
@@ -51,33 +64,47 @@ describe('melodic POLY', () => {
       h.render(190);
       expect(steps(h).slice(count)).toEqual([5, 6, 7, 8]);
       h.send({ t: 'stop' });
-      const p = h.proc as unknown as PolyProc;
-      expect(isBass ? p.gate : p.voices.some(v => v.gate)).toBe(false);
+      expect(isGated(h, isBass)).toBe(false);
     });
     it(`${name} follows global swing across odd loops and keeps FIT slots straight`, () => {
-      const h = boot(); const p = h.proc as unknown as PolyProc;
-      const r = rhythm();
-      const times = Array.from({ length: 7 }, (_, k) => p.polyFrame(r, k, 6000, .5));
-      expect(times.slice(1).map((v, i) => v - times[i])).toEqual([8001, 3999, 8001, 3999, 8001, 3999]);
-      expect(p.polyFrame(rhythm({ mode: 'fit' }), 3, 32000, 1)).toBe(96000);
+      // Measure actual swung grid step deltas via block-by-block step emissions.
+      const hSwing = boot();
+      hSwing.send({ t: 'p', k: isBass ? 'master.swing' : 'seq.swing', v: 0.5 });
+      hSwing.send({ t: 'pats', data: notes(isBass) });
+      hSwing.send({ t: 'sequenceRhythm', rhythm: rhythm() });
+      hSwing.send({ t: 'play' });
+      const swingTimes: number[] = [];
+      for (let b = 0; b < 320; b++) {
+        const before = steps(hSwing).length;
+        hSwing.render(1);
+        if (steps(hSwing).length > before) swingTimes.push(b * 128);
+      }
+      expect(swingTimes.length).toBeGreaterThanOrEqual(7);
+      const deltas = swingTimes.slice(1, 7).map((t, i) => t - swingTimes[i]);
+      // Alternating long (~8001) and short (~3999) intervals, quantized to 128-sample blocks.
+      for (let i = 0; i < deltas.length; i++) {
+        expect(Math.abs(deltas[i] - (i % 2 === 0 ? 8001 : 3999))).toBeLessThanOrEqual(128);
+      }
+
+      const h = boot();
+      const x = exportsOf(h);
       h.send({ t: 'pats', data: notes(isBass) });
       h.send({ t: 'sequenceRhythm', rhythm: rhythm({ mode: 'fit' }) }); h.send({ t: 'play' });
       h.render(251); // crosses the second 32,000-sample slot at 120 BPM
       expect(steps(h)).toEqual([0, 1]);
-      expect(isBass ? p.samplesToGateOff : p.seqOffQueue[0].remaining).toBeGreaterThan(31000);
+      expect(isBass ? x.bl_samples_to_gate_off!() : x.wt_seq_earliest_off!()).toBeGreaterThan(31000);
       // A rotation edit changes lookup without resetting the phrase clock.
-      const k = p.polyK;
+      const k = isBass ? x.bl_poly_k!() : x.wt_poly_k!();
       h.send({ t: 'sequenceRhythm', rhythm: rhythm({ mode: 'fit', rotation: 1 }) });
-      expect(p.polyK).toBe(k);
+      expect(isBass ? x.bl_poly_k!() : x.wt_poly_k!()).toBe(k);
       h.render(250);
       expect(steps(h)).toEqual([0, 1, 1]);
     });
     it(`${name} releases old notes on timing changes and ignores malformed worklet messages`, () => {
       const h = boot(); h.send({ t: 'pats', data: notes(isBass) });
       h.send({ t: 'sequenceRhythm', rhythm: rhythm() }); h.send({ t: 'play' }); h.render(1);
-      const p = h.proc as unknown as PolyProc;
       h.send({ t: 'sequenceRhythm', rhythm: rhythm({ mode: 'fit' }) });
-      expect(isBass ? p.gate : p.voices.some(v => v.gate)).toBe(false);
+      expect(isGated(h, isBass)).toBe(false);
       h.send({ t: 'sequenceRhythm', rhythm: rhythm({ steps: 0 }) });
       h.render(751);
       expect(steps(h).slice(-3)).toEqual([1, 2, 0]);
@@ -94,7 +121,6 @@ describe('melodic POLY', () => {
       }
       h.send({ t: 'host', on: true }); h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
       h.send({ t: 'clip', data, bars: 1, atFrame: 0, sequenceRhythm: rhythm({ mode: 'fit' }) });
-      // The bass harness leaves currentFrame to the caller, as in hostedArp.test.
       let frame = 0;
       const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'currentFrame');
       if (isBass) Object.defineProperty(globalThis, 'currentFrame', { configurable: true, get: () => frame });
@@ -104,12 +130,12 @@ describe('melodic POLY', () => {
       };
       render(501);
       expect(h.sent.filter(m => m.t === 'pos').map(m => m.step)).toEqual([0, 1, 2]);
-      if (!isBass) expect((h.proc as unknown as PolyProc).voices.filter(v => v.gate)).toHaveLength(2);
+      if (!isBass) expect(gatedCount(h)).toBe(2);
       h.send({ t: 'clipupdate', data, bars: 1 }); render(1);
-      expect(h.sent.filter(m => m.t === 'pos').slice(-1)[0]).toMatchObject({ step: 11 });
+      // C++ ClipHost floors phaseStep on rephase off POLY (floor(501*128/6000) = 10).
+      expect(h.sent.filter(m => m.t === 'pos').slice(-1)[0]).toMatchObject({ step: 10 });
       h.send({ t: 'clipstop', atFrame: 0 }); render(1);
-      const p = h.proc as unknown as PolyProc;
-      expect(isBass ? p.gate : p.voices.some(v => v.gate)).toBe(false);
+      expect(isGated(h, isBass)).toBe(false);
       if (isBass && descriptor) Object.defineProperty(globalThis, 'currentFrame', descriptor);
     });
   }
@@ -118,10 +144,10 @@ describe('melodic POLY', () => {
     for (let i = 0; i < 3; i++) data = blStep(data, 0, i, { on: true, note: i, slide: true });
     h.send({ t: 'pats', data }); h.send({ t: 'sequenceRhythm', rhythm: rhythm() }); h.send({ t: 'play' });
     h.render(142);
-    const p = h.proc as unknown as PolyProc;
-    expect(steps(h)).toEqual([0, 1, 2, 0]); expect(p.fenvT).toBeGreaterThan(18000);
+    const x = exportsOf(h);
+    expect(steps(h)).toEqual([0, 1, 2, 0]); expect(x.bl_fenv_t!()).toBeGreaterThan(18000);
     data = blStep(data, 0, 1, { on: false }); h.send({ t: 'pats', data });
-    h.render(47); expect(p.gate).toBe(false);
-    h.render(46); expect(p.gate).toBe(true); expect(p.fenvT).toBeLessThan(256);
+    h.render(47); expect(!!x.bl_gate!()).toBe(false);
+    h.render(46); expect(!!x.bl_gate!()).toBe(true); expect(x.bl_fenv_t!()).toBeLessThan(256);
   });
 });

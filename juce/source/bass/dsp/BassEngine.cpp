@@ -136,6 +136,7 @@ void BassEngine::reset() noexcept {
     hostEndPpq_ = 0;
     hostNextK_ = 0;
     hostFrame_ = 0;
+    stepEventCount_ = 0;
     std::fill(std::begin(phases_), std::end(phases_), 0.0);
     subPhase_ = 0; subIncPrev_ = -1;
     dcxL_ = dcxR_ = dcyL_ = dcyR_ = 0;
@@ -333,6 +334,7 @@ void BassEngine::kill() noexcept {
     // Finding J2: a fade in flight must not survive into the next note — its
     // old-configuration oscillator state belongs to a voice that is gone.
     oscXfPos_ = fltXfPos_ = 1 << 30;
+    dcxL_ = dcxR_ = dcyL_ = dcyR_ = 0;
 }
 
 void BassEngine::heldRemove(int semi) noexcept {
@@ -465,10 +467,12 @@ void BassEngine::setSequenceRhythm(const SequenceRhythm& r) noexcept {
 // source cell, and a rest breaks a held slide.
 void BassEngine::polyEmit(long k, double dur) noexcept {
     BassStep st = readStep(pats_.data(), 0, polySource(seqRhythm_, k));
+    int semi = -100;
     if (st.on && seqEnabled_) {
         // Scale position: the step's sixteenth on the straight grid (worklet polyEmit).
         const double beats = seqRhythm_.fit ? (double)seqRhythm_.cycleBeats / seqRhythm_.steps : .25;
         st.semi = scaleNote(seqScale_, (long)std::floor((double)k * beats * 4 + .1), BL_ROOT_MIDI + st.semi) - BL_ROOT_MIDI;
+        semi = st.semi;
         if (st.slide && gate_) glideTo(st.semi, st.acc);
         else                   noteOn(st.semi, st.acc, st.acc ? BL_ACCENT_VEL : BL_PLAIN_VEL);
         const BassStep next = readStep(pats_.data(), 0, polySource(seqRhythm_, k + 1));
@@ -476,6 +480,7 @@ void BassEngine::polyEmit(long k, double dur) noexcept {
     } else if (!st.on && samplesToGateOff_ < 0) {
         release();
     }
+    pushStepEvent(polySource(seqRhythm_, k), 0, semi, st.on && st.acc, st.on && st.slide);
 }
 
 void BassEngine::polyFire(double bpm) noexcept {
@@ -557,8 +562,10 @@ void BassEngine::arpFire(const ArpPattern& a, int s, double interval) noexcept {
 }
 void BassEngine::fireStepAt(int s, int pat, int patNext, double dur) noexcept {
     BassStep st = readStep(pats_.data(), pat, s);
+    int semi = -100;
     if (st.on && seqEnabled_) {
         st.semi = scaleNote(seqScale_, (long)chainPos_ * BL_STEPS + s, BL_ROOT_MIDI + st.semi) - BL_ROOT_MIDI;
+        semi = st.semi;
         if (st.slide && gate_) glideTo(st.semi, st.acc);
         else                   noteOn(st.semi, st.acc, st.acc ? BL_ACCENT_VEL : BL_PLAIN_VEL);
         const int sN = (s + 1) % BL_STEPS;
@@ -567,6 +574,7 @@ void BassEngine::fireStepAt(int s, int pat, int patNext, double dur) noexcept {
         samplesToGateOff_ = (stN.on && stN.slide) ? -1 : st.duration * dur;
     }
     step_ = s;
+    pushStepEvent(s, pat, semi, st.on && st.acc, st.on && st.slide);
 }
 
 // Hosted twin of fireStepAt (docs/sq4-clips.md §6, js: BassProcessor.clipFire).
@@ -602,8 +610,15 @@ void BassEngine::fireStep() noexcept {
     const double bpm = effectiveBpm();
     if (arp_.enabled) {
         const int s = (step_ + 1) % arp_.length;
+        const int r = s % 16;
+        const bool on = arp_.hits[(size_t)r] && arp_.notes[(size_t)s] >= 0;
+        const int semi = on ? (arp_.notes[(size_t)s] - BL_ROOT_MIDI) : -100;
+        const bool acc = on && arp_.accents[(size_t)r];
+        const bool slide = on && arp_.slides[(size_t)r] && step_ >= 0 && gate_;
         const double interval = 60.0 / bpm * arp_.rate * sr_ * (1 + (s % 2 ? -1 : 1) * std::clamp((double)p_[BL_MASTER_SWING], 0.0, 1.0) * BL_SWING_MAX);
-        arpFire(arp_, s, interval); step_ = s; chainPos_ = 0; samplesToNext_ += interval; return;
+        arpFire(arp_, s, interval); step_ = s; chainPos_ = 0; samplesToNext_ += interval;
+        pushStepEvent(s, 0, semi, acc, slide);
+        return;
     }
     if (seqRhythm_.enabled) { polyFire(bpm); return; }
     const double dur = (60.0 / bpm / 4.0) * sr_;

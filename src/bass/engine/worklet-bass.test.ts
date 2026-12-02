@@ -178,13 +178,18 @@ describe('bass sequencer', () => {
     h.send({ t: 'pats', data });
     h.send({ t: 'chain', list: [0] });
     h.send({ t: 'play' });
-    h.render(Math.ceil(stepDurSamples(138, 48000) * 2 / 128) + 2);
+    const viz = () => (h.proc as unknown as { viz(): { gate: boolean; semi: number } }).viz();
+    const stepBlocks = Math.ceil(stepDurSamples(138, 48000) / 128);
+    h.render(stepBlocks * 2 + 2);
     const steps = h.sent.filter((m) => m.t === 'step');
     expect(steps[1]).toMatchObject({ s: 1, slide: true, semi: 7 });
-    const proc = h.proc as unknown as { gate: boolean; semiTarget: number; samplesToGateOff: number };
-    expect(proc.gate).toBe(true);
-    expect(proc.semiTarget).toBe(7);
-    expect(proc.samplesToGateOff).toBeGreaterThan(stepDurSamples(138, 48000) * 2);
+    expect(viz().gate).toBe(true);
+    expect(viz().semi).toBe(7);
+    // Still gated past 3 steps (duration = 4), released after step 1's 4-step duration (accounting for default swing).
+    h.render(stepBlocks);
+    expect(viz().gate).toBe(true);
+    h.render(stepBlocks * 2 + 12);
+    expect(viz().gate).toBe(false);
   });
 
   it('stop releases the voice and keyboard is ignored while playing', () => {
@@ -213,36 +218,30 @@ function runBlocks(h: BassHarness, blocks: number): void {
   }
 }
 
-type ClipState = {
-  clip: { data: Uint8Array; bars: number } | null;
-  clipPend: { data: Uint8Array; bars: number; at: number } | null;
-  clipStep: number;
-};
-
 describe('clipupdate (hosted hot-swap)', () => {
   it('swaps a live clip in place and preserves the play position', () => {
     g.currentFrame = 0;
-    const h = makeBassProcessor();
+    const h = boot();
     h.send({ t: 'host', on: 1 });
     h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
     h.send({ t: 'clip', data: new Uint8Array(48), bars: 1, atFrame: 0 });
     // step = 60/120/4*48000 = 6000 frames; 50 blocks = 6400 frames → step 1 fired
     runBlocks(h, 50);
-    const p = h.proc as unknown as ClipState;
-    expect(p.clip).not.toBeNull();
-    const before = p.clipStep;
-    expect(before).toBeGreaterThanOrEqual(1);
+    const beforePos = h.sent.filter((m) => m.t === 'pos');
+    expect(beforePos.length).toBeGreaterThanOrEqual(2);
+    const lastStep = beforePos[beforePos.length - 1].step as number;
+    expect(lastStep).toBeGreaterThanOrEqual(1);
 
     const next = new Uint8Array(2 * 48);
-    next[0] = 1; // bar 0, step 0, flags byte
+    next[2 * 3] = 1 | (1 << 2); next[2 * 3 + 1] = 5; next[2 * 3 + 2] = 1; // step 2: F
     h.send({ t: 'clipupdate', data: next, bars: 2 });
-    expect(p.clip!.bars).toBe(2);
-    expect(p.clip!.data[0]).toBe(1);
-    expect(p.clipStep).toBe(before); // phase untouched
 
-    runBlocks(h, 50); // keeps ticking: pos messages continue past the swap
+    runBlocks(h, 50); // keeps ticking: pos messages continue past the swap without jump
     const poses = h.sent.filter((m) => m.t === 'pos');
     expect(poses.length).toBeGreaterThanOrEqual(3);
+    expect(poses[beforePos.length].step).toBe(lastStep + 1);
+    const viz = (h.proc as unknown as { viz(): { semi: number } }).viz();
+    expect(viz.semi).toBe(5);
   });
 
   it('re-wraps clipStep when the clip shrinks below the current position', () => {
@@ -251,34 +250,42 @@ describe('clipupdate (hosted hot-swap)', () => {
     h.send({ t: 'host', on: 1 });
     h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
     h.send({ t: 'clip', data: new Uint8Array(2 * 48), bars: 2, atFrame: 0 });
-    runBlocks(h, 900); // ~19 steps in → clipStep in bar 1
-    const p = h.proc as unknown as ClipState;
-    expect(p.clipStep).toBeGreaterThanOrEqual(16);
+    runBlocks(h, 900); // ~19 steps in → in bar 1
+    const before = h.sent.filter((m) => m.t === 'pos');
+    expect(before[before.length - 1].bar).toBe(1);
     h.send({ t: 'clipupdate', data: new Uint8Array(48), bars: 1 });
-    expect(p.clipStep).toBeLessThan(16);
+    runBlocks(h, 50);
+    const after = h.sent.filter((m) => m.t === 'pos');
+    expect(after[after.length - 1].bar).toBe(0);
   });
 
   it('updates a pending clip without touching its launch frame', () => {
     g.currentFrame = 0;
-    const h = makeBassProcessor();
+    const h = boot();
     h.send({ t: 'host', on: 1 });
+    h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
     h.send({ t: 'clip', data: new Uint8Array(48), bars: 1, atFrame: 96000 });
-    const p = h.proc as unknown as ClipState;
     const next = new Uint8Array(48);
-    next[0] = 1; // step 0, flags byte
+    next[0] = 1 | (1 << 2); next[1] = 7; next[2] = 1; // step 0: G
     h.send({ t: 'clipupdate', data: next, bars: 1 });
-    expect(p.clipPend!.at).toBe(96000);
-    expect(p.clipPend!.data[0]).toBe(1);
-    expect(p.clip).toBeNull();
+    runBlocks(h, 749); // before frame 96000: not yet started
+    expect(h.sent.filter((m) => m.t === 'clipstart')).toHaveLength(0);
+    runBlocks(h, 3);   // crosses frame 96000: starts with updated clip data
+    const starts = h.sent.filter((m) => m.t === 'clipstart');
+    expect(starts).toHaveLength(1);
+    expect(starts[0].frame).toBe(96000);
+    const viz = (h.proc as unknown as { viz(): { semi: number } }).viz();
+    expect(viz.semi).toBe(7);
   });
 
   it('is a no-op when nothing is live or pending', () => {
+    g.currentFrame = 0;
     const h = makeBassProcessor();
     h.send({ t: 'host', on: 1 });
+    h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
     h.send({ t: 'clipupdate', data: new Uint8Array(48), bars: 1 });
-    const p = h.proc as unknown as ClipState;
-    expect(p.clip).toBeNull();
-    expect(p.clipPend).toBeNull();
+    runBlocks(h, 60);
+    expect(h.sent.filter((m) => m.t === 'clipstart' || m.t === 'pos')).toHaveLength(0);
   });
 });
 
@@ -310,8 +317,8 @@ describe('clip phase lock', () => {
     // 2394 blocks → frame 306432, mid-interval of global step 51. A clock
     // slipping 16 frames/step would still be on step 50.
     runBlocks(h, 2394);
-    const p = h.proc as unknown as ClipState;
-    expect(p.clipStep).toBe(51 % 16);
+    const poses = h.sent.filter((m) => m.t === 'pos');
+    expect(poses[poses.length - 1].step).toBe(51 % 16);
   });
 
   it('a same-length pattern edit (sequencer click) never moves the phase', () => {
@@ -324,13 +331,14 @@ describe('clip phase lock', () => {
     h.send({ t: 'tempo', bpm: 120, swing: 1, anchor: 0 });
     h.send({ t: 'clip', data: new Uint8Array(48), bars: 1, atFrame: 0 });
     runBlocks(h, 63); // frame 8064 — step 1's grid time passed, swung fire pending
-    const p = h.proc as unknown as ClipState;
-    expect(p.clipStep).toBe(0);
+    const before = h.sent.filter((m) => m.t === 'pos');
+    expect(before[before.length - 1].step).toBe(0);
     const next = new Uint8Array(48);
     next[0] = 1;
     h.send({ t: 'clipupdate', data: next, bars: 1 });
-    expect(p.clip!.data[0]).toBe(1);
-    expect(p.clipStep).toBe(0); // pure data swap — the transport is untouched
+    runBlocks(h, 20); // step 1 fires on schedule at frame 10000 (not skipped to step 2)
+    const after = h.sent.filter((m) => m.t === 'pos');
+    expect(after.map((m) => m.step)).toEqual([0, 1]);
   });
 });
 
@@ -344,10 +352,8 @@ describe('hosted POLY tempo/swing change', () => {
     h.send({ t: 'clip', data: new Uint8Array(48), bars: 1, atFrame: 0,
       sequenceRhythm: { v: 1, enabled: true, mode: 'grid', steps: 16, rotation: 0, cycleBeats: 4 } });
     runBlocks(h, 51); // steps 0 and 1 have fired
-    const p = h.proc as unknown as ClipState;
-    expect(p.clipStep).toBe(1);
+    expect(h.sent.filter((m) => m.t === 'pos').map((m) => m.step)).toEqual([0, 1]);
     h.send({ t: 'tempo', bpm: 112.5, swing: 1, anchor: 0 }); // moves step 1 later than "now"
-    expect(p.clipStep).toBe(1);
     runBlocks(h, 120);
     const steps = h.sent.filter((m) => m.t === 'pos').map((m) => m.step as number);
     expect(steps.slice(0, 3)).toEqual([0, 1, 2]);
@@ -365,7 +371,7 @@ describe('hosted clip scale mode', () => {
       data[0] = 1 | (1 << 2); data[1] = 6; data[2] = 1; // step 0: F♯
       h.send({ t: 'clip', data, bars: 1, atFrame: 0, scale });
       runBlocks(h, 4);
-      return (h.proc as unknown as { semiTarget: number }).semiTarget;
+      return (h.proc as unknown as { viz(): { semi: number } }).viz().semi;
     };
     expect(run()).toBe(6);
     expect(run([scaleRemap(scaleMask(0, 'minor'))])).toBe(5);

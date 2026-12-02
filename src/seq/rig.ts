@@ -6,8 +6,8 @@
 import { makeDevice, type SeqDevice } from './devices';
 import type { SessionDoc } from './protocol';
 import { masterFxParams, type MasterFxParams } from './masterFx';
-import masterWorkletUrl from './master-worklet.js?url';
-import sharedFxWorkletUrl from '../engine/ott-worklet.js?url';
+import masterWorkletUrl from './master-worklet-wasm.js?url';
+import masterWasmUrl from './wasm/sq4-master.wasm?url';
 import { KEY_CHANNELS, KICK_CHANNEL } from '../engine/sidechain';
 import { DrumEngine, KICK_KEY_OUTPUT } from '../drum/engine/drum-synth';
 import { encodeStereoWav24 } from './wavEncode';
@@ -57,14 +57,20 @@ export class WebAudioRig implements SeqRig {
     this.ctx = ctx;
     this.sampleRate = ctx.sampleRate;
 
-    await ctx.audioWorklet.addModule(sharedFxWorkletUrl);
-    await ctx.audioWorklet.addModule(masterWorkletUrl);
+    const [, masterWasm] = await Promise.all([
+      ctx.audioWorklet.addModule(masterWorkletUrl),
+      fetch(masterWasmUrl).then((r) => {
+        if (!r.ok) throw new Error(`Failed to fetch SQ-4 master WASM (${r.status})`);
+        return r.arrayBuffer();
+      }),
+    ]);
     this.masterBus = new AudioWorkletNode(ctx, 'fable-sq-master', {
       // Input 1 is the side-chain key bus. Five discrete channels: the browser's
       // speaker layouts would otherwise remix it and drop channel 4 (KICK).
       numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [2],
       channelCount: KEY_CHANNELS, channelCountMode: 'explicit', channelInterpretation: 'discrete',
     });
+    this.masterBus.port.postMessage({ t: 'wasm', wasm: masterWasm }, [masterWasm]);
     this.masterBus.connect(ctx.destination);
     this.masterBus.port.onmessage = (event) => {
       const data = event.data;

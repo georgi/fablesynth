@@ -11,12 +11,29 @@ const BASE = {
 };
 interface Rack {
   process(l: Float32Array, r: Float32Array, n: number): void;
-  dlTime: { target: number };
+  dlTime: { readonly target: number };
 }
 function rack(p: ParamValues = {}, sr = 48000) {
   const h = bootWt({ ...BASE, ...p }, sr);
   h.render(Math.ceil(sr / 128)); // Settle parameter ramps in silence.
-  return { h, fx: (h.proc as unknown as { fx: Rack }).fx };
+  const proc = h.proc as unknown as {
+    x: { wt_fx_process(n: number): void; wt_delay_time_target(): number };
+    outL: Float32Array;
+    outR: Float32Array;
+    bindViews(): void;
+  };
+  const fx: Rack = {
+    process(l, r, n) {
+      proc.bindViews();
+      proc.outL.set(l.subarray(0, n));
+      proc.outR.set(r.subarray(0, n));
+      proc.x.wt_fx_process(n);
+      l.set(proc.outL.subarray(0, n));
+      r.set(proc.outR.subarray(0, n));
+    },
+    dlTime: { get target() { return proc.x.wt_delay_time_target(); } },
+  };
+  return { h, fx };
 }
 function impulse(p: ParamValues = {}, rightInput = 0.25) {
   const { fx } = rack(p);
@@ -44,8 +61,8 @@ describe('WT-1 stereo tape echo', () => {
     const { L, R } = impulse({ 'fx.delay.mode': 1, 'fx.delay.fb': 0 }, 0);
     expect(energy(L, 0.06)).toBeGreaterThan(1e-5); expect(energy(R, 0.06)).toBe(0);
     const mono = impulse({ 'fx.delay.width': 0 });
-    // The width smoother approaches zero asymptotically; only roundoff remains.
-    expect(mono.L.reduce((peak, v, i) => Math.max(peak, Math.abs(v - mono.R[i])), 0)).toBeLessThan(1e-8);
+    // The float32 width smoother approaches zero asymptotically; only roundoff remains.
+    expect(mono.L.reduce((peak, v, i) => Math.max(peak, Math.abs(v - mono.R[i])), 0)).toBeLessThan(1e-6);
   });
   it('the tape tone removes high frequencies, and saturation lowers hot repeat peaks', () => {
     const bright = impulse({ 'fx.delay.tone': 12000 }), dark = impulse({ 'fx.delay.tone': 600 });
@@ -61,12 +78,12 @@ describe('WT-1 stereo tape echo', () => {
     const { h, fx } = rack({ 'fx.delay.sync': 1, 'fx.delay.div': 3, 'seq.bpm': 120 });
     expect(fx.dlTime.target).toBe(0.375);
     h.send({ t: 'p', k: 'seq.bpm', v: 150 }); h.render(1);
-    expect(fx.dlTime.target).toBeCloseTo(0.3, 8);
+    expect(fx.dlTime.target).toBeCloseTo(0.3, 6);
     h.send({ t: 'host', on: 1 }); h.send({ t: 'tempo', bpm: 118, swing: 0, anchor: 0 }); h.render(1);
-    expect(fx.dlTime.target).toBeCloseTo(45 / 118, 8);
+    expect(fx.dlTime.target).toBeCloseTo(45 / 118, 6);
     for (let div = 0; div < ECHO_DIVISIONS.length; div++) {
       h.send({ t: 'p', k: 'fx.delay.div', v: div }); h.render(1);
-      expect(fx.dlTime.target).toBeCloseTo(60 / 118 * ECHO_DIVISIONS[div], 8);
+      expect(fx.dlTime.target).toBeCloseTo(60 / 118 * ECHO_DIVISIONS[div], 6);
     }
   });
   it.each([44100, 48000, 96000])('stays finite and limited through maximum feedback, modulation, and time sweeps at %i Hz', sr => {

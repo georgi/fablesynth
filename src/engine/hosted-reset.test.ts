@@ -92,32 +92,46 @@ describe.each(Object.entries(factories))('%s hosted sound reset', (_name, boot) 
 
 it('WT1 keeps synced LFO phase and frequency when a hosted patch changes tempo', () => {
   const h = bootWt({ 'lfo1.sync': 1 });
-  const p = h.proc as unknown as {
-    bpm: number; gLfo1: { phase: number };
-  };
+  const x = (h.proc as unknown as {
+    x: { wt_get_bpm(): number; wt_glfo_phase(i: number): number };
+  }).x;
   h.send({ t: 'host', on: 1 });
   h.send({ t: 'tempo', bpm: 140, swing: 0, anchor: 0 });
   h.setFrame(4096);
   h.render(1);
-  const phase = p.gLfo1.phase;
+  const phase = x.wt_glfo_phase(0);
   h.send({ t: 'init', params: { 'seq.bpm': 90 } });
   h.send({ t: 'p', k: 'seq.bpm', v: 80 });
   h.setFrame(4096);
   h.render(1);
-  expect(p.bpm).toBe(140);
-  expect(p.gLfo1.phase).toBe(phase);
+  expect(x.wt_get_bpm()).toBe(140);
+  expect(x.wt_glfo_phase(0)).toBe(phase);
 });
 
 it('BL1 keeps its bar-locked LFO on conductor tempo through a patch load', () => {
-  const h = factories.BL1();
-  const p = h.proc as unknown as { songPos: number; lfoValue(): number };
-  h.send({ t: 'host', on: 1 });
-  h.send({ t: 'tempo', bpm: 140, swing: 0, anchor: 0 });
-  p.songPos = 4096;
-  const value = p.lfoValue();
-  h.send({ t: 'init', params: { 'seq.bpm': 90 } });
-  h.send({ t: 'p', k: 'seq.bpm', v: 80 });
-  expect(p.lfoValue()).toBe(value);
+  const run = (patchLoad: boolean) => {
+    const h = makeBassProcessor();
+    const base = { ...defaultBassParams(), 'osc.level': 0, 'sub.level': 1, 'aenv.sus': 1,
+      'flt.cut': 1000, 'flt.env': 0, 'lfo.depth': 1, 'lfo.rate': 5, 'lfo.shape': 0,
+      'fx.delay.on': 0, 'fx.reverb.on': 0, 'fx.chorus.on': 0, 'fx.drive.on': 0, 'fx.ott.on': 0, 'fx.comp.on': 0 };
+    h.send({ t: 'init', params: base });
+    h.send({ t: 'host', on: 1 });
+    h.send({ t: 'tempo', bpm: 140, swing: 0, anchor: 0 });
+    h.send({ t: 'noteon', semi: 0, vel: 1 });
+    for (let b = 0; b < 32; b++) {
+      Object.defineProperty(globalThis, 'currentFrame', { configurable: true, value: b * 128 });
+      h.proc.process([], [[new Float32Array(128), new Float32Array(128)]]);
+    }
+    if (patchLoad) {
+      h.send({ t: 'init', params: { ...base, 'seq.bpm': 90 } });
+      h.send({ t: 'p', k: 'seq.bpm', v: 80 });
+    }
+    const L = new Float32Array(128), R = new Float32Array(128);
+    Object.defineProperty(globalThis, 'currentFrame', { configurable: true, value: 32 * 128 });
+    h.proc.process([], [[L, R]]);
+    return (h.proc as unknown as { viz(): { cut: number } }).viz().cut;
+  };
+  expect(run(true)).toBeCloseTo(run(false), 3);
 });
 
 it('BL1 panic clears audible delay tails', () => {

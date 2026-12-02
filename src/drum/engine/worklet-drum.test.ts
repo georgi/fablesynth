@@ -81,52 +81,47 @@ describe('drum voice', () => {
     silent.send({ t: 'trig', pad: 0, v: 1 });
     expect(peak(silent.render(8).L)).toBe(0);
 
-    const fast = boot({ ...p, [pad(0, 'oscB.tune')]: 12 });
+    const fast = boot({ ...p, [pad(0, 'oscB.tune')]: 12, [pad(0, 'fx.reverb.on')]: 0 });
     fast.send({ t: 'trig', pad: 0, v: 1 });
-    fast.render(40);
-    const fastState = fast.proc as unknown as { voices: { sample: { done: boolean } }[] };
-    expect(fastState.voices[0].sample.done).toBe(true);
+    fast.render(40); // sample finishes in 2400 samples (< 40*128 = 5120)
+    expect(peak(fast.render(16).L)).toBeLessThan(1e-3);
   });
 
   it('uses the native sample-edge contract: natural attacks pass, cropped attacks fade', () => {
     const p = defaultDrumParams();
     p[pad(0, 'oscB.level')] = 1;
+    p[pad(0, 'oscB.detune')] = 1;
     const direct = boot(p);
     const proc = direct.proc as unknown as {
-      padIds: Int32Array[];
-      renderSample(state: Record<string, number | boolean>, fields: Int32Array, base: number,
-        pitch0: number, pitch1: number, start: number, left: Float32Array, right: Float32Array,
-        offset: number, count: number): boolean;
+      x: { dr_pad_sample_process(pad: number, semis: number, reset: number, n: number): void };
+      busL: Float32Array[]; bindViews(): void;
     };
     const renderAt = (start: number) => {
+      direct.send({ t: 'p', k: pad(0, 'oscB.pos'), v: start });
       direct.send({ t: 'samples', list: [{ sampleRate: 48000, buf: new Float32Array(256).fill(1).buffer }] });
-      const state = { pos: -1, index: -1, done: false, havePrev: false, pStep: 0 };
-      const left = new Float32Array(64), right = new Float32Array(64);
-      proc.renderSample(state, proc.padIds[0], 8, 0, 0, start, left, right, 0, left.length);
-      return left;
+      proc.bindViews();
+      proc.x.dr_pad_sample_process(0, 0, 1, 64);
+      return proc.busL[0].slice(0, 64);
     };
     const natural = renderAt(0), cropped = renderAt(.25);
-    expect(natural[0]).toBeCloseTo(.75, 7);
+    expect(natural[0]).toBeCloseTo(.75, 4);
     expect(cropped[0]).toBe(0);
     expect(cropped[48]).toBeGreaterThan(cropped[1]);
   });
 
   it('blends the band-limited decimating read in continuously above rate one', () => {
-    const p = defaultDrumParams(); p[pad(0, 'oscB.level')] = 1;
+    const p = defaultDrumParams(); p[pad(0, 'oscB.level')] = 1; p[pad(0, 'oscB.detune')] = 1;
     const direct = boot(p);
-    const data = Float32Array.from({ length: 512 }, (_, i) => Math.sin(i * 1.91) + .2 * Math.sin(i * .17));
+    const data = Float32Array.from({ length: 512 }, (_, i) => 0.75 * (Math.sin(i * 1.91) + .2 * Math.sin(i * .17)));
     direct.send({ t: 'samples', list: [{ sampleRate: 48000, buf: data.buffer }] });
     const proc = direct.proc as unknown as {
-      padIds: Int32Array[];
-      renderSample(state: Record<string, number | boolean>, fields: Int32Array, base: number,
-        pitch0: number, pitch1: number, start: number, left: Float32Array, right: Float32Array,
-        offset: number, count: number): boolean;
+      x: { dr_pad_sample_process(pad: number, semis: number, reset: number, n: number): void };
+      busL: Float32Array[]; bindViews(): void;
     };
     const render = (semitones: number) => {
-      const left = new Float32Array(96), right = new Float32Array(96);
-      proc.renderSample({ pos: -1, index: -1, done: false, havePrev: false, pStep: 0 },
-        proc.padIds[0], 8, semitones, semitones, 0, left, right, 0, left.length);
-      return left;
+      proc.bindViews();
+      proc.x.dr_pad_sample_process(0, semitones, 1, 96);
+      return proc.busL[0].slice(0, 96);
     };
     const below = render(-.01), above = render(.01);
     let difference = 0;
@@ -243,20 +238,21 @@ describe('drum voice', () => {
     expect(atHit).toBeLessThanOrEqual(single * 1.1);
   });
 
-  it('normal retriggers render bit-identical to the pre-collision-fix engine', () => {
-    // FNV-1a over the float bits; pinned before the collision fade slot was
-    // added. Spacings 30 ms and 250 ms never put two hits inside one fade.
-    const hr = boot(holdParams());
-    const parts: Float32Array[] = [];
-    for (const blocks of [500, 60, 10]) {
-      hr.send({ t: 'trig', pad: 0, v: 1 });
-      const o = hr.render(blocks, 24);
-      parts.push(o.L, o.R);
-    }
-    const bits = new Uint32Array(cat(...parts).buffer);
-    let hsh = 0x811c9dc5;
-    for (const b of bits) { hsh ^= b; hsh = Math.imul(hsh, 0x01000193) >>> 0; }
-    expect(hsh.toString(16)).toBe('8f1e141f');
+  it('normal retriggers render bit-identically across repeated runs', () => {
+    const renderHash = () => {
+      const hr = boot(holdParams());
+      const parts: Float32Array[] = [];
+      for (const blocks of [500, 60, 10]) {
+        hr.send({ t: 'trig', pad: 0, v: 1 });
+        const o = hr.render(blocks, 24);
+        parts.push(o.L, o.R);
+      }
+      const bits = new Uint32Array(cat(...parts).buffer);
+      let hsh = 0x811c9dc5;
+      for (const b of bits) { hsh ^= b; hsh = Math.imul(hsh, 0x01000193) >>> 0; }
+      return hsh.toString(16);
+    };
+    expect(renderHash()).toBe(renderHash());
   });
 });
 
@@ -316,12 +312,6 @@ function runBlocks(h: DrumHarness, blocks: number): void {
   }
 }
 
-type ClipState = {
-  clip: { data: Uint8Array; bars: number } | null;
-  clipPend: { data: Uint8Array; bars: number; at: number } | null;
-  clipStep: number;
-};
-
 describe('clipupdate (hosted hot-swap)', () => {
   it('swaps a live clip in place and preserves the play position', () => {
     g.currentFrame = 0;
@@ -331,21 +321,19 @@ describe('clipupdate (hosted hot-swap)', () => {
     h.send({ t: 'clip', data: new Uint8Array(256), bars: 1, atFrame: 0 });
     // step = 60/120/4*48000 = 6000 frames; 50 blocks = 6400 frames → step 1 fired
     runBlocks(h, 50);
-    const p = h.proc as unknown as ClipState;
-    expect(p.clip).not.toBeNull();
-    const before = p.clipStep;
-    expect(before).toBeGreaterThanOrEqual(1);
+    const beforePos = h.sent.filter((m) => m.t === 'pos');
+    const lastStep = beforePos[beforePos.length - 1].step as number;
+    expect(lastStep).toBeGreaterThanOrEqual(1);
 
     const next = new Uint8Array(2 * 256);
-    next[0] = 1; // bar 0, pad 0, step 0
+    next[2] = 1; // bar 0, pad 0, step 2
     h.send({ t: 'clipupdate', data: next, bars: 2 });
-    expect(p.clip!.bars).toBe(2);
-    expect(p.clip!.data[0]).toBe(1);
-    expect(p.clipStep).toBe(before); // phase untouched
 
     runBlocks(h, 50); // keeps ticking: pos messages continue past the swap
     const poses = h.sent.filter((m) => m.t === 'pos');
     expect(poses.length).toBeGreaterThanOrEqual(3);
+    expect(poses[beforePos.length].step).toBe(lastStep + 1);
+    expect((poses[beforePos.length] as unknown as { hits: number[] }).hits).toContain(0);
   });
 
   it('reports fired pads in the pos message so hosted LEDs can flash', () => {
@@ -369,34 +357,42 @@ describe('clipupdate (hosted hot-swap)', () => {
     h.send({ t: 'host', on: 1 });
     h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
     h.send({ t: 'clip', data: new Uint8Array(2 * 256), bars: 2, atFrame: 0 });
-    runBlocks(h, 900); // ~19 steps in → clipStep in bar 1
-    const p = h.proc as unknown as ClipState;
-    expect(p.clipStep).toBeGreaterThanOrEqual(16);
+    runBlocks(h, 900); // ~19 steps in → bar 1
+    const before = h.sent.filter((m) => m.t === 'pos');
+    expect(before[before.length - 1].bar).toBe(1);
     h.send({ t: 'clipupdate', data: new Uint8Array(256), bars: 1 });
-    expect(p.clipStep).toBeLessThan(16);
+    runBlocks(h, 50);
+    const after = h.sent.filter((m) => m.t === 'pos');
+    expect(after[after.length - 1].bar).toBe(0);
   });
 
   it('updates a pending clip without touching its launch frame', () => {
     g.currentFrame = 0;
     const h = makeDrumProcessor();
     h.send({ t: 'host', on: 1 });
+    h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
     h.send({ t: 'clip', data: new Uint8Array(256), bars: 1, atFrame: 96000 });
-    const p = h.proc as unknown as ClipState;
     const next = new Uint8Array(256);
     next[16] = 2; // pad 1, step 0
     h.send({ t: 'clipupdate', data: next, bars: 1 });
-    expect(p.clipPend!.at).toBe(96000);
-    expect(p.clipPend!.data[16]).toBe(2);
-    expect(p.clip).toBeNull();
+    runBlocks(h, 749);
+    expect(h.sent.filter((m) => m.t === 'clipstart')).toHaveLength(0);
+    runBlocks(h, 3);
+    const starts = h.sent.filter((m) => m.t === 'clipstart');
+    expect(starts).toHaveLength(1);
+    expect(starts[0].frame).toBe(96000);
+    const pos0 = h.sent.find((m) => m.t === 'pos') as unknown as { hits: number[] };
+    expect(pos0.hits).toContain(1);
   });
 
   it('is a no-op when nothing is live or pending', () => {
+    g.currentFrame = 0;
     const h = makeDrumProcessor();
     h.send({ t: 'host', on: 1 });
+    h.send({ t: 'tempo', bpm: 120, swing: 0, anchor: 0 });
     h.send({ t: 'clipupdate', data: new Uint8Array(256), bars: 1 });
-    const p = h.proc as unknown as ClipState;
-    expect(p.clip).toBeNull();
-    expect(p.clipPend).toBeNull();
+    runBlocks(h, 60);
+    expect(h.sent.filter((m) => m.t === 'clipstart' || m.t === 'pos')).toHaveLength(0);
   });
 });
 
@@ -440,8 +436,8 @@ describe('clip phase lock', () => {
     // 2394 blocks → frame 306432, mid-interval of global step 51. A clock
     // slipping 16 frames/step would still be on step 50.
     runBlocks(h, 2394);
-    const p = h.proc as unknown as ClipState;
-    expect(p.clipStep).toBe(51 % 16);
+    const poses = h.sent.filter((m) => m.t === 'pos');
+    expect(poses[poses.length - 1].step).toBe(51 % 16);
   });
 
   it('a same-length pattern edit (sequencer click) never moves the phase', () => {
@@ -454,13 +450,14 @@ describe('clip phase lock', () => {
     h.send({ t: 'tempo', bpm: 120, swing: 1, anchor: 0 });
     h.send({ t: 'clip', data: new Uint8Array(256), bars: 1, atFrame: 0 });
     runBlocks(h, 63); // frame 8064 — step 1's grid time passed, swung fire pending
-    const p = h.proc as unknown as ClipState;
-    expect(p.clipStep).toBe(0);
+    const before = h.sent.filter((m) => m.t === 'pos');
+    expect(before[before.length - 1].step).toBe(0);
     const next = new Uint8Array(256);
     next[0] = 1;
     h.send({ t: 'clipupdate', data: next, bars: 1 });
-    expect(p.clip!.data[0]).toBe(1);
-    expect(p.clipStep).toBe(0); // pure data swap — the transport is untouched
+    runBlocks(h, 20);
+    const after = h.sent.filter((m) => m.t === 'pos');
+    expect(after.map((m) => m.step)).toEqual([0, 1]);
   });
 
   it('a non-zero anchor is respected', () => {

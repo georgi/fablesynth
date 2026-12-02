@@ -1,17 +1,48 @@
 import { describe, expect, it } from 'vitest';
-import shared from './ott-worklet.js?raw';
-import lab from './lab-worklet.js?raw';
-import bass from '../bass/engine/worklet-bass.js?raw';
-import drum from '../drum/engine/worklet-drum.js?raw';
+import { makeBassProcessor } from '../bass/engine/bassHarness';
+import { makeDrumProcessor } from '../drum/engine/workletHarness';
 import { defaultBassParams } from '../bass/params';
-import { defaultDrumParams, DRUM_PARAM_DEFS } from '../drum/params';
+import { defaultDrumParams } from '../drum/params';
 import { EQ_BANDS, eqCoefficients, eqResponseDb, readEqBands } from './eqResponse';
 
-interface Fx { setParams(p: unknown, fields?: number[]): void; process(l: Float32Array, r: Float32Array, n: number, live?: boolean): void }
-function makeFx(machine: 'bass' | 'drum', sr: number) {
-  return new Function('sampleRate', 'AudioWorkletProcessor', 'registerProcessor',
-    `${shared}\n${lab}\n${machine === 'bass' ? bass : drum}\nreturn new ${machine === 'bass' ? 'BassFx' : 'PadFx'}(sampleRate);`
-  )(sr, class {}, () => {}) as Fx;
+interface Fx { setParams(p: unknown): void; process(l: Float32Array, r: Float32Array, n: number): void }
+function makeFx(machine: 'bass' | 'drum', sr: number): Fx {
+  if (machine === 'bass') {
+    const h = makeBassProcessor(sr);
+    const p = h.proc as unknown as {
+      x: { bl_fx_process(n: number): void };
+      outL: Float32Array;
+      outR: Float32Array;
+    };
+    return {
+      setParams: (params) => h.send({ t: 'init', params }),
+      process: (l, r, n) => {
+        p.outL.set(l.subarray(0, n));
+        p.outR.set(r.subarray(0, n));
+        p.x.bl_fx_process(n);
+        l.set(p.outL.subarray(0, n));
+        r.set(p.outR.subarray(0, n));
+      },
+    };
+  }
+  const h = makeDrumProcessor(sr);
+  const p = h.proc as unknown as {
+    x: { dr_pad_fx_process(pad: number, n: number): void };
+    busL: Float32Array[];
+    busR: Float32Array[];
+    bindViews(): void;
+  };
+  return {
+    setParams: (params) => h.send({ t: 'init', params }),
+    process: (l, r, n) => {
+      p.bindViews();
+      p.busL[0].set(l.subarray(0, n));
+      p.busR[0].set(r.subarray(0, n));
+      p.x.dr_pad_fx_process(7, n);
+      l.set(p.busL[0].subarray(0, n));
+      r.set(p.busR[0].subarray(0, n));
+    },
+  };
 }
 
 describe.each(['bass', 'drum'] as const)('%s four-band EQ', machine => {
@@ -27,17 +58,12 @@ describe.each(['bass', 'drum'] as const)('%s four-band EQ', machine => {
       p[prefix + keys.freq] = frequency;
       p[prefix + keys.type] = shape;
       p[prefix + keys.q] = 1.7;
-      if (machine === 'bass') fx.setParams(p);
-      else {
-        const values = DRUM_PARAM_DEFS.map(d => p[d.id]);
-        const fields = DRUM_PARAM_DEFS.flatMap((d, i) => d.id.startsWith(prefix) ? [i] : []);
-        fx.setParams(values, fields);
-      }
+      fx.setParams(p);
       let energy = 0, finite = true, rightPeak = 0;
       for (let offset = 0; offset < sr; offset += 127) {
         const n = Math.min(127, sr - offset), l = new Float32Array(n), r = new Float32Array(n);
         for (let i = 0; i < n; i++) l[i] = .01 * Math.sin(2 * Math.PI * frequency * (offset + i) / sr);
-        fx.process(l, r, n, true);
+        fx.process(l, r, n);
         for (let i = 0; i < n; i++) {
           finite &&= Number.isFinite(l[i]) && Number.isFinite(r[i]);
           rightPeak = Math.max(rightPeak, Math.abs(r[i]));

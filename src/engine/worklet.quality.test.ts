@@ -296,15 +296,20 @@ describe('WT-1 click detector', () => {
 describe('WT-1 steal burst', () => {
   it('keeps every note of a chord struck over releasing voices', () => {
     const h = bootWt({ ...PURE, 'env1.a': 0.001, 'env1.s': 0.9, 'env1.r': 1.5 });
-    const voices = (h.proc as unknown as { voices: Array<{ gate: boolean; pending: unknown }> }).voices;
-    const held = voices.length - 2, burst = voices.length - 1;
+    const x = (h.proc as unknown as {
+      x: { wt_voice_count(): number; wt_voice_gate(i: number): number; wt_voice_pending(i: number): number };
+    }).x;
+    const count = x.wt_voice_count();
+    const held = count - 2, burst = count - 1;
     for (let i = 0; i < held; i++) h.send({ t: 'on', n: 40 + i * 3, v: 1 });
     h.render(40);
     for (let i = 0; i < held; i++) h.send({ t: 'off', n: 40 + i * 3 });
     h.render(1);
     for (let i = 0; i < burst; i++) h.send({ t: 'on', n: 41 + i * 3, v: 1 });
     h.render(4); // 512 samples: past the steal fade
-    expect(voices.filter((v) => v.gate && !v.pending).length).toBe(burst);
+    let active = 0;
+    for (let i = 0; i < count; i++) if (x.wt_voice_gate(i) && !x.wt_voice_pending(i)) active++;
+    expect(active).toBe(burst);
   });
 });
 
@@ -314,11 +319,11 @@ describe('WT-1 ADAA enable transition', () => {
       'filter.res': 0, 'filter.drive': 0.0049 });
     h.send({ t: 'on', n: 96, v: .05 });
     h.render(30);
-    const voice = (h.proc as unknown as { voices: Array<{ f1: { adaaMix: number } }> }).voices[0];
-    const before = voice.f1.adaaMix;
+    const x = (h.proc as unknown as { x: { wt_voice_adaa_mix(i: number): number } }).x;
+    const before = x.wt_voice_adaa_mix(0);
     h.send({ t: 'p', k: 'filter.drive', v: 0.0051 });
     const { L } = h.render(1, 1);
-    const after = voice.f1.adaaMix;
+    const after = x.wt_voice_adaa_mix(0);
     expect(after).toBeGreaterThan(before);
     expect(after - before).toBeLessThan(.01);
     expect(Number.isFinite(L[0])).toBe(true);

@@ -57,6 +57,25 @@ struct DrumTable {
     TablePtr src;
 };
 
+// Standalone step-fire telemetry event (matches web worklet 'step' message).
+struct DrumStepEvent {
+    int      step = 0, pat = 0;
+    uint32_t hits = 0;
+    double   frame = 0.0;
+};
+
+struct DrumPolyEvent {
+    int      pad = 0;
+    uint64_t ordinal = 0;
+    bool     hit = false;
+    double   frame = 0.0;
+};
+
+struct DrumTriggerEvent {
+    int   pad = 0;
+    float vel = 0.0f;
+};
+
 class DrumEngine {
 public:
     void prepare(double sampleRate);
@@ -118,6 +137,21 @@ public:
     // automation move, and must land immediately.
     void setParam(int id, float v) noexcept { if (autoPlayer_.hold(id, v)) return; p_[(size_t)id] = v; snapSmoother(id); }
     void setParams(const DrumParamArray& p) noexcept { p_ = autoPlayer_.protect(p, p_); ps_ = p_; snapSmoothers(); }
+    void snapFxRamps() noexcept {
+        ps_ = p_;
+        snapSmoothers();
+        if (!padFxEnabled_) return;
+        for (int i = 0; i < DR_NPADS; ++i) {
+            const int b = dpid(i, DP_FXDRIVE_ON);
+            std::memcpy(&fxSeen_[(size_t)i][0], &ps_[(size_t)b], kNFxFields * sizeof(float));
+            padFx_[(size_t)i].setParams(ps_, i);
+            padFx_[(size_t)i].snapRamps();
+        }
+        const int groupBase = dgfx(DP_FXDRIVE_ON);
+        std::memcpy(groupFxSeen_.data(), &ps_[(size_t)groupBase], kNFxFields * sizeof(float));
+        for (auto& fx : groupFx_) { fx.setGroupParams(ps_); fx.snapRamps(); }
+        for (auto& bo : busOut_) bo.setParams(ps_);
+    }
     float automationValue(int id) const noexcept { return autoPlayer_.isHeld(id) ? p_[(size_t)id] : std::numeric_limits<float>::quiet_NaN(); }
     bool holdAutomatedParam(int id, float value) noexcept { return autoPlayer_.hold(id, value); }
     bool hasClipAutomation() const noexcept { return autoPlayer_.active(); }
@@ -141,6 +175,26 @@ public:
     void releaseAll() noexcept;                     // CC 123: smooth choke fade on sounding pads
     void panic() noexcept;                          // CC 120: immediate kill
     void selectPad(int i) noexcept;                 // viz target
+    void setSeed(uint32_t s) noexcept { rng_.s = s ? s : 0x9e3779b9u; }
+    void processPadFxForTest(int pad, float* L, float* R, int n) noexcept {
+        const int i = std::clamp(pad, 0, DR_NPADS - 1);
+        padFx_[(size_t)i].setParams(p_, i);
+        padFx_[(size_t)i].process(L, R, n);
+    }
+    void processPadFilterForTest(int pad, float* L, float* R, int n) noexcept {
+        const int i = std::clamp(pad, 0, DR_NPADS - 1);
+        auto& fs = voices_[(size_t)i].f;
+        setupFilter(fs, i, 0.0, 0.0, n);
+        runFilter(fs, L, R, L, R, param(dpid(i, DP_FLT_DRIVE)), n);
+    }
+    void processPadSampleForTest(int pad, double semis, bool reset, float* L, float* R, int n) noexcept {
+        const int i = std::clamp(pad, 0, DR_NPADS - 1);
+        auto& st = voices_[(size_t)i].sample;
+        if (reset) st = SampleState{};
+        std::fill(L, L + n, 0.0f);
+        std::fill(R, R + n, 0.0f);
+        renderSample(st, i, semis, 0.0, 0.0, 0.0, L, R, 0, n);
+    }
 
     // ---- sequencer (worklet onMsg 'play'/'stop'/'pats'/'chain' + fireStep) ----
     void play() noexcept;                           // step=-1, chainPos=0, samplesToNext=0
@@ -158,6 +212,39 @@ public:
     void setBpmOverride(double bpm) noexcept;                // host tempo; <= 0 clears the override
     int  currentStep() const noexcept { return step_; }      // -1 when stopped
     int  currentPattern() const noexcept { return chain_[(size_t)chainPos_]; }
+    int  takeStepEvents(DrumStepEvent* out, int max) noexcept {
+        if (max <= 0 || !out) return 0;
+        const int n = std::min(stepEventCount_, max);
+        for (int i = 0; i < n; ++i) out[i] = stepEvents_[(size_t)i];
+        if (n < stepEventCount_) {
+            for (int i = n; i < stepEventCount_; ++i) stepEvents_[(size_t)(i - n)] = stepEvents_[(size_t)i];
+        }
+        stepEventCount_ -= n;
+        return n;
+    }
+    int  takePolyEvents(DrumPolyEvent* out, int max) noexcept {
+        if (max <= 0 || !out) return 0;
+        const int n = std::min(polyEventCount_, max);
+        for (int i = 0; i < n; ++i) out[i] = polyEvents_[(size_t)i];
+        if (n < polyEventCount_) {
+            for (int i = n; i < polyEventCount_; ++i) polyEvents_[(size_t)(i - n)] = polyEvents_[(size_t)i];
+        }
+        polyEventCount_ -= n;
+        return n;
+    }
+    int  takeTriggerEvents(DrumTriggerEvent* out, int max) noexcept {
+        if (max <= 0 || !out) return 0;
+        const int n = std::min(triggerEventCount_, max);
+        for (int i = 0; i < n; ++i) out[i] = triggerEvents_[(size_t)i];
+        if (n < triggerEventCount_) {
+            for (int i = n; i < triggerEventCount_; ++i) triggerEvents_[(size_t)(i - n)] = triggerEvents_[(size_t)i];
+        }
+        triggerEventCount_ -= n;
+        return n;
+    }
+    bool padFxIsIdle(int pad) const noexcept {
+        return pad >= 0 && pad < DR_NPADS ? padFx_[(size_t)pad].isIdle() : true;
+    }
 
     // ---- host transport lock (the standard JUCE AudioPlayHead behavior) ----
     // Call once per block, before render(). While playing, the sequencer is
@@ -189,7 +276,9 @@ public:
     void hostTempo(double bpm, double swing, double anchorFrame) noexcept;
     void hostClip(const uint8_t* data, int bytes, int bars, double atFrame, int tag = 0, const DrumRhythm* rhythm = nullptr, const AutoBank* automation = nullptr) noexcept;
     void hostClipStop(double atFrame) noexcept { autoPlayer_.schedule(nullptr); clipHost_.scheduleStop(atFrame); }
-    void hostClipUpdate(const uint8_t* data, int bytes, int bars, const DrumRhythm* rhythm = nullptr, const AutoBank* automation = nullptr) noexcept;
+    void hostClipUpdate(const uint8_t* data, int bytes, int bars, const DrumRhythm* rhythm = nullptr, const AutoBank* automation = nullptr, bool keepAutomation = false, bool keepRhythm = false) noexcept;
+    void hostAutomation(const AutoBank* automation) noexcept { autoPlayer_.update(automation, clipHost_.hasPending()); }
+    void clearHostedTransport() noexcept { clipHost_.clear(); clearAutomation(); }
     void hostSetFrame(double blockStartFrame) noexcept { hostFrame_ = blockStartFrame; } // SQ-4 processor calls before render() each block
     // Lossless drain: copy up to `max`, erase only the copied prefix, keep the
     // rest for the next call (Finding 3 — the SeqProcessor loops until 0).
@@ -359,7 +448,7 @@ private:
     void runFilter(FilterState& fs, const float* inL, const float* inR,
                    float* outL, float* outR, double drive, int n) const noexcept;
     void renderPad(PadVoice& v, int padI, float* L, float* R, int off, int n) noexcept;
-    void fireStep() noexcept;               // js:493-518
+    void fireStep(double frame = 0.0) noexcept;               // js:493-518
     double effectiveBpm() const noexcept;   // DG_SEQ_BPM clamp, or bpmOverride_ when host-tempo'd
 
     // host-lock helpers
@@ -471,6 +560,27 @@ private:
 
     DrumParamArray p_ = defaultDrumParams();
     uint32_t hits_ = 0;
+    static constexpr int kMaxStepEvents = 16;
+    std::array<DrumStepEvent, kMaxStepEvents> stepEvents_{};
+    int stepEventCount_ = 0;
+    void pushStepEvent(int step, int pat, uint32_t hits, double frame) noexcept {
+        if (stepEventCount_ < kMaxStepEvents)
+            stepEvents_[(size_t)stepEventCount_++] = { step, pat, hits, frame };
+    }
+    static constexpr int kMaxPolyEvents = 64;
+    std::array<DrumPolyEvent, kMaxPolyEvents> polyEvents_{};
+    int polyEventCount_ = 0;
+    void pushPolyEvent(int pad, uint64_t ordinal, bool hit, double frame) noexcept {
+        if (polyEventCount_ < kMaxPolyEvents)
+            polyEvents_[(size_t)polyEventCount_++] = { pad, ordinal, hit, frame };
+    }
+    static constexpr int kMaxTriggerEvents = 64;
+    std::array<DrumTriggerEvent, kMaxTriggerEvents> triggerEvents_{};
+    int triggerEventCount_ = 0;
+    void pushTriggerEvent(int pad, float vel) noexcept {
+        if (triggerEventCount_ < kMaxTriggerEvents)
+            triggerEvents_[(size_t)triggerEventCount_++] = { pad, vel };
+    }
     // ---- Lock-free table publication (Findings 2 and J3) ------------------
     // Publication is a raw atomic pointer; the epoch protects the render-call
     // snapshot. Oscillator owners additionally protect cached data between calls

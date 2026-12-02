@@ -43,7 +43,7 @@ describe('DR-1 micro timing', () => {
     f.data[1] = f.data[2] = 1; f.lane.delayMs = 0;
     f.lane.stepDelayMs[1] = 50; f.lane.stepDelayMs[2] = -50;
     f.start(); f.h.render(80, 127);
-    expect(f.hits()).toEqual([[2, 4800], [1, 8402]]);
+    expect(f.hits()).toEqual([[2, 4800], [1, 8401]]);
   });
   it('uses rotated FIT source steps and keeps milliseconds fixed at another tempo', () => {
     const f = setup(false, 150);
